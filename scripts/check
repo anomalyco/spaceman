@@ -19,6 +19,6 @@ step ca roots; cargo build --locked --workspace --bins && scripts/check-ca-roots
 step replay; cargo run --locked -- replay fixtures/ghostty-tab-replacement.json
 step config; cargo run --locked -- config-check config.example.toml
 if [ "${1:-}" != "--no-web" ]; then
-  step website; (cd website && bun install --frozen-lockfile && bun audit && bun run build)
+  step website; (cd website && bun install --frozen-lockfile && bun audit && bun run build && bun test)
 fi
 step diff; git diff --check
