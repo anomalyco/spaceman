@@ -1,9 +1,10 @@
 // Serves Spaceman's static site (dist/) under /spaceman on anoma.ly. The route also matches
 // paths like /spacemanx, which aren't ours. /spaceman redirects to /spaceman/ so the page's
-// relative asset URLs resolve under it. Every host but anoma.ly (dev.anoma.ly and any preview) answers
+// relative asset URLs resolve under it. `bun run build` bundles this file and its imports into
+// website/worker.ts, the one file Deploy uploads beside dist/. Every host but anoma.ly (dev.anoma.ly and any preview) answers
 // X-Robots-Tag: noindex, nofollow, and the pages' canonicals name anoma.ly, so a preview is never the
 // indexed copy.
-import { parseTargetString, renderBounceHtml, resolveBounceRoute } from "./src/deepLinks.ts"
+import { parseTargetString, renderBounceHtml, resolveBounceRoute } from "./deepLinks.ts"
 
 const BASE = "/spaceman"
 const RELEASE_SERVICE = "https://anoma.ly/release"

@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { Glob } from "bun";
-import worker from "./worker.ts";
+import worker from "./src/worker.ts";
 import { CHECKED, COMPARISONS, comparisonUrl, renderComparison } from "./src/compare.ts";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -36,6 +36,13 @@ test("dev.anoma.ly and other preview hosts answer noindex on every response", as
   const production = await worker.fetch(new Request("https://anoma.ly/spaceman/"), page("<!doctype html>"));
   expect(production.status).toBe(200);
   expect(production.headers.get("X-Robots-Tag")).toBeNull();
+});
+
+test("the Worker bundles to one file, since Deploy uploads only worker.ts and dist/", async () => {
+  const build = await Bun.build({ entrypoints: [new URL("./src/worker.ts", import.meta.url).pathname], target: "browser", format: "esm" });
+  expect(build.success).toBe(true);
+  expect(build.outputs).toHaveLength(1);
+  expect(await build.outputs[0].text()).not.toMatch(/^\s*import\b|\bfrom\s*["']\.{1,2}\//m);
 });
 
 test("comparison pages are checked on every visit, like the home page", async () => {
