@@ -199,9 +199,9 @@ function Footer() {
 
 // the comparison pages (src/compare.ts), kept out of the page's bundle
 const COMPARE_LINKS = [
-  ["vs-aerospace", "AeroSpace"],
-  ["vs-yabai", "yabai"],
-  ["vs-amethyst", "Amethyst"],
+  ["vs-rectangle-pro", "Rectangle Pro"],
+  ["vs-magnet", "Magnet"],
+  ["vs-moom", "Moom"],
 ] as const;
 
 function Install() {

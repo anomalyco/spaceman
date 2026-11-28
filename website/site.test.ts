@@ -26,7 +26,7 @@ const text = (html: string) =>
     .trim();
 
 test("dev.anoma.ly and other preview hosts answer noindex on every response", async () => {
-  for (const url of ["https://dev.anoma.ly/spaceman/", "https://dev.anoma.ly/spaceman/vs-yabai", "https://spaceman-production-site.example.workers.dev/spaceman/"]) {
+  for (const url of ["https://dev.anoma.ly/spaceman/", "https://dev.anoma.ly/spaceman/vs-magnet", "https://spaceman-production-site.example.workers.dev/spaceman/"]) {
     const response = await worker.fetch(new Request(url), page("<!doctype html>"));
     expect([url, response.headers.get("X-Robots-Tag")]).toEqual([url, "noindex, nofollow"]);
   }
@@ -46,7 +46,7 @@ test("the Worker bundles to one file, since Deploy uploads only worker.ts and di
 });
 
 test("comparison pages are checked on every visit, like the home page", async () => {
-  const response = await worker.fetch(new Request("https://anoma.ly/spaceman/vs-aerospace"), page("<!doctype html>"));
+  const response = await worker.fetch(new Request("https://anoma.ly/spaceman/vs-rectangle-pro"), page("<!doctype html>"));
   expect(response.headers.get("Cache-Control")).toBe("public, max-age=0, must-revalidate");
 });
 

@@ -20,9 +20,9 @@ Spaceman uses macOS Accessibility APIs and needs no System Integrity Protection 
 
 ## Compare
 
-- [Spaceman vs AeroSpace](https://anoma.ly/spaceman/vs-aerospace): both keep SIP on and run their own workspaces; Spaceman is Rust, keeps native tabs in one tile, shows a Workspace HUD, and is notarized.
-- [Spaceman vs yabai](https://anoma.ly/spaceman/vs-yabai): Spaceman needs no SIP change for any feature, has shortcuts built in, and ships as a signed, notarized app.
-- [Spaceman vs Amethyst](https://anoma.ly/spaceman/vs-amethyst): nested split layouts you shape, workspaces that persist across restarts, and `spaceman doctor`.
+- [Spaceman vs Rectangle Pro](https://anoma.ly/spaceman/vs-rectangle-pro): paid manual window snapping against free automatic tiling workspaces, nested split trees, a Workspace HUD, and window recall after a reboot.
+- [Spaceman vs Magnet](https://anoma.ly/spaceman/vs-magnet): Mac App Store snapping against automatic tiling workspaces, nested splits, multi-display workspace pinning, and a live Workspace HUD.
+- [Spaceman vs Moom](https://anoma.ly/spaceman/vs-moom): saved layouts and a grid mover against persistent tiling trees, a live Workspace HUD, and the `spaceman doctor` CLI.
 
 ## Optional
 

@@ -1,7 +1,9 @@
-// The comparison pages: /spaceman/vs-aerospace, /spaceman/vs-yabai and /spaceman/vs-amethyst.
+// The comparison pages: /spaceman/vs-rectangle-pro, /spaceman/vs-magnet and /spaceman/vs-moom.
 // Spaceman's side is checked against README.md and docs/; the other manager's side against its own
-// public pages, which each page links under the table, read on CHECKED. Keep to what those pages
-// say, and update the date with the facts. scripts/prerender.mjs writes the pages at build.
+// public pages, which each page links under the table, read on CHECKED. Each competitor here is a
+// paid, closed-source app, so the table never pits Spaceman against a fellow free open-source
+// maintainer. Keep to what those pages say, and update the date with the facts.
+// scripts/prerender.mjs writes the pages at build.
 import { DOWNLOAD_URL, INSTALL, SITE_URL } from "./release.ts";
 
 export const CHECKED = "November 28, 2026";
@@ -37,170 +39,162 @@ export type Comparison = {
 const HOMEBREW_ANSWER =
   "No. Download it from anoma.ly/spaceman or run the curl command on this page. <code>brew install spaceman</code> installs a different app with the same name, Jaysce's Spaceman, which shows your Spaces in the menu bar and installs to the same <code>/Applications/Spaceman.app</code>.";
 
-const SPACEMAN_SIGNED = "Developer ID-signed and notarized by Anomaly, and updates itself in the app";
-const SPACEMAN_TABS = "A tab switch keeps the window's tile, size and place in the layout. Ghostty is the main target";
-const SPACEMAN_HUD = "A small Workspace HUD on each display, as numbers and app icons or as live layout previews. It never takes focus";
-const SPACEMAN_MEMORY = "Remembers where you put each app's windows, by bundle ID, and puts them back after a reboot or relaunch. Nothing to write in config";
-const SPACEMAN_SETTINGS = "A Settings window, or <code>config.toml</code>";
-const SPACEMAN_SWITCH = "Its own workspaces, switched at once with no slide animation";
+const SPACEMAN_TILING = "Opening a window tiles it into the focused workspace's split tree, and closing one reflows the rest";
+const SPACEMAN_TREE = "One nested split tree per workspace that you move, nest, drag or resize, and it stays that way";
+const SPACEMAN_WORKSPACES = "Ten numbered plus named A–Z workspaces of its own, switched with a keystroke and no macOS Spaces slide";
+const SPACEMAN_HUD = "A non-activating Workspace HUD on each display, as numbers and app icons or live layout previews";
+const SPACEMAN_RECALL = "Remembers each app's windows by bundle ID and puts them back after a reboot; layouts persist across restarts";
+const SPACEMAN_FREE = "Free, open source under the MIT license";
 
-export const AEROSPACE: Comparison = {
-  id: "aerospace",
-  name: "AeroSpace",
-  slug: "vs-aerospace",
-  title: "Spaceman vs AeroSpace: a native Rust tiling window manager for macOS",
+export const RECTANGLE_PRO: Comparison = {
+  id: "rectangle-pro",
+  name: "Rectangle Pro",
+  slug: "vs-rectangle-pro",
+  title: "Spaceman vs Rectangle Pro: automatic tiling against paid window snapping",
   description:
-    "Spaceman and AeroSpace are both free, open-source tiling window managers for macOS that keep SIP on. Spaceman is written in Rust, keeps native tabs in one tile, shows a Workspace HUD, and is signed and notarized.",
-  lede: "Both tile your windows into their own keyboard workspaces without touching System Integrity Protection. Spaceman is written in Rust, keeps a Ghostty window in one tile as you switch its tabs, and shows where you are with a Workspace HUD.",
+    "Rectangle Pro is a $9.99 closed-source Mac window snapper; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, nested split layouts, the Workspace HUD and what comes back after a reboot.",
+  lede: "Both arrange windows on macOS. Rectangle Pro snaps a window to a size and position you choose; Spaceman tiles windows into nested workspaces that keep their layout and come back after a reboot. Rectangle Pro is $9.99 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
-    ["Written in", "Rust", "Swift"],
-    ["Native tabs", SPACEMAN_TABS, 'Native tabs are treated as separate windows (<a href="https://github.com/nikitabobko/AeroSpace/issues/68">issue #68</a>, open). Its README lists tab support as work before 1.0'],
-    ["Where you are", SPACEMAN_HUD, "The active workspace's name in the menu bar icon"],
-    ["After a reboot", SPACEMAN_MEMORY, 'Windows return to a workspace only through rules in <code>aerospace.toml</code>. Remembering where you put them is an open request (<a href="https://github.com/nikitabobko/AeroSpace/issues/57">issue #57</a>)'],
-    ["Settings", SPACEMAN_SETTINGS, "<code>aerospace.toml</code> only"],
-    ["Signing", SPACEMAN_SIGNED, "Not notarized. Its Homebrew cask removes the quarantine attribute so it opens"],
+    ["How windows move", SPACEMAN_TILING, "You throw, snap or drag each window to one of 16 sizes and positions"],
+    ["Layout", SPACEMAN_TREE, "Windows keep the sizes you gave them; nothing reflows when one closes"],
+    ["Workspaces", SPACEMAN_WORKSPACES, "macOS Spaces, plus saved arrangements you restore yourself"],
+    ["After a reboot", SPACEMAN_RECALL, "You restore a saved workspace layout by hand, or when a display connects"],
+    ["Where you are", SPACEMAN_HUD, "A snap panel and menu bar menu for the window in front of you"],
+    ["Cost", SPACEMAN_FREE, "$9.99 one-time for a closed-source app, after a 10-day trial"],
   ],
   also:
-    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts, and you can drag a window onto another to swap or nest it. <code>spaceman doctor</code> summarizes a local journal of arrangements and anomalies, and a setup tour shows where your open windows will go before anything moves.",
+    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts, and remembers each app's windows by bundle ID through a reboot. It parks hidden windows only after saving their frames, so pause, quit and updates always put them back, and <code>spaceman doctor</code> summarizes what happened on your Mac without sending anything anywhere.",
   fits: [
-    "You're on macOS 13. Spaceman needs macOS 14 and a Mac with Apple silicon.",
-    "You want i3's model in full: binding modes, accordion layouts and commands you chain in config.",
-    "You script your setup with callbacks such as <code>on-window-detected</code> and <code>exec-on-workspace-change</code>.",
-    "You'd rather use a project with a longer record and a large community. AeroSpace has about 24,000 stars on GitHub.",
+    "You want manual, mouse-driven snapping — a throw, a drag to an edge or a modifier — rather than automatic tiling.",
+    "You're on an Intel Mac, or on macOS 13.5 (the oldest release Rectangle Pro supports). Spaceman needs Apple silicon and macOS 14.",
+    "You want your shortcuts and settings synced through iCloud across Macs.",
+    "You already use free Rectangle and want its Pro extras without changing how windows move.",
   ],
-  off: { command: "aerospace enable off" },
+  off: { step: "quit Rectangle Pro from its menu bar icon" },
   questions: [
     {
-      question: "Is Spaceman a free alternative to AeroSpace?",
+      question: "Is Spaceman a free alternative to Rectangle Pro?",
       answer:
-        "Yes. Spaceman is free and open source under the MIT license, signed with Anomaly's Developer ID and notarized by Apple. Like AeroSpace, it runs its own workspaces and needs no SIP change.",
+        "Yes. Spaceman is free and open source under the MIT license. It needs only the Accessibility permission, with System Integrity Protection left on.",
     },
     {
-      question: "Do Ghostty tabs work in Spaceman?",
+      question: "Does Spaceman snap windows to halves and quarters like Rectangle Pro?",
       answer:
-        "Yes. When you switch native tabs, macOS swaps the window underneath. Spaceman keeps the tile, its size and its place in the layout instead of adding a new one. Native tabs in Finder, Safari and Terminal keep their tile too when the switch is unambiguous.",
+        "Not by hand. Spaceman tiles every window automatically: opening a window adds it to the focused workspace's split tree, and you shape that tree with moves, nests, drags and resizes rather than fixed snap targets.",
     },
     {
-      question: "Can I run Spaceman and AeroSpace at the same time?",
+      question: "Does Spaceman remember my layout after a reboot?",
       answer:
-        "No. Two window managers move the same windows against each other. Run <code>aerospace enable off</code> before you open Spaceman, and quit Spaceman before you turn AeroSpace back on.",
+        "Yes. Each workspace's nested layout, tile order and weights are saved as they change. After a reboot, Spaceman remembers each app's windows by bundle ID and puts them back on its workspace, without a saved layout to restore.",
     },
     { question: "Is Spaceman on Homebrew?", answer: HOMEBREW_ANSWER },
   ],
   sources: [
-    ["README", "https://github.com/nikitabobko/AeroSpace"],
-    ["Guide", "https://nikitabobko.github.io/AeroSpace/guide"],
-    ["Native tabs issue", "https://github.com/nikitabobko/AeroSpace/issues/68"],
-    ["Placement memory issue", "https://github.com/nikitabobko/AeroSpace/issues/57"],
-    ["Homebrew cask", "https://github.com/nikitabobko/homebrew-tap/blob/main/Casks/aerospace.rb"],
+    ["Rectangle Pro", "https://rectangleapp.com/pro"],
+    ["Purchase and activation", "https://rectangleapp.com/pro/docs/purchase-activation/"],
+    ["Rectangle comparison", "https://www.rectangleapp.com/comparison"],
   ],
 };
 
-export const YABAI: Comparison = {
-  id: "yabai",
-  name: "yabai",
-  slug: "vs-yabai",
-  title: "Spaceman vs yabai: a macOS tiling window manager with SIP on",
+export const MAGNET: Comparison = {
+  id: "magnet",
+  name: "Magnet",
+  slug: "vs-magnet",
+  title: "Spaceman vs Magnet: automatic tiling or paid window snapping",
   description:
-    "Spaceman and yabai both tile windows on macOS. Spaceman gives every feature with System Integrity Protection on, ships as a signed, notarized app with built-in shortcuts, and is written in Rust.",
-  lede: "Both tile your windows on macOS. yabai's tiling works with System Integrity Protection on, but spaces, scratchpads, sticky windows and more need it partly disabled. Spaceman needs no SIP change for anything it does, workspaces included.",
+    "Magnet is a $4.99 closed-source Mac window snapper on the App Store; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, nested splits, the Workspace HUD and multi-display workspace pinning.",
+  lede: "Both arrange windows on macOS. Magnet snaps the window you drag to halves, quarters and thirds; Spaceman tiles windows automatically into nested workspaces, one set per display, and keeps their layout. Magnet is $4.99 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
-    ["SIP", "Stays on, for every feature", "Tiling works with SIP on. Moving, creating and destroying spaces, scratchpads, sticky windows, window layers, transparency and animations need it partly disabled"],
-    ["Workspaces", `${SPACEMAN_SWITCH}, ten numbered plus named A–Z`, "macOS Spaces, which switch with the system's slide"],
-    ["Shortcuts", "Built in, on Option, and editable in Settings", "None built in. Bind commands with skhd or another hotkey tool"],
-    ["Native tabs", SPACEMAN_TABS, "Its README says native tabs in apps such as Terminal and Finder don't behave correctly, and suggests floating them"],
-    ["Where you are", SPACEMAN_HUD, "None built in"],
-    ["Written in", "Rust", "C"],
-    ["Install", "One signed, notarized app: download it and open it", "<code>brew install asmvik/formulae/yabai</code> or an install script, then <code>yabai --start-service</code> and a hotkey daemon"],
-    ["Updates", "In the app, after putting every window back", "Upgrade, then update the sudoers hash for the scripting addition if you use it"],
-    ["Settings", SPACEMAN_SETTINGS, "<code>yabairc</code>, a shell script of yabai commands"],
+    ["How windows move", SPACEMAN_TILING, "Drag a window to an edge or press a shortcut to snap halves, quarters or thirds"],
+    ["Layout", SPACEMAN_TREE, "Preset zones and custom commands; each window stays independent"],
+    ["Workspaces", SPACEMAN_WORKSPACES + ", each pinned to a display", "macOS Spaces. Its FAQ says it cannot arrange windows across different Spaces"],
+    ["Displays", "Each workspace belongs to a display and falls back to the main one when that display disconnects", "Snaps on the display the window is already on; supports up to six external displays"],
+    ["Where you are", SPACEMAN_HUD, "A menu bar icon and configurable trigger areas"],
+    ["Cost", SPACEMAN_FREE, "$4.99 on the Mac App Store for a closed-source app"],
   ],
   also:
-    "Spaceman keeps each workspace's nested layout across its own restarts and remembers each app's workspace by bundle ID through a reboot. It parks hidden windows only after saving their frames, so pause, quit and updates always put them back, and <code>spaceman doctor</code> summarizes what happened on your Mac without sending anything anywhere.",
+    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts, and remembers each app's windows by bundle ID through a reboot. Switching native tabs, in Ghostty for one, keeps the window's tile and place. It parks hidden windows only after saving their frames, so pause, quit and updates always put them back.",
   fits: [
-    "You're on an Intel Mac or macOS 12 or 13. Spaceman needs Apple silicon and macOS 14.",
-    "You want window transparency, shadows off, window layers or picture-in-picture for any window, and you're fine partly disabling SIP for them.",
-    "You'd rather create, destroy and reorder real macOS Spaces than use a separate workspace system.",
-    "You script everything from the shell, with signals that run commands when windows and spaces change.",
-  ],
-  off: { command: "yabai --stop-service" },
-  questions: [
-    {
-      question: "Does Spaceman need SIP disabled?",
-      answer:
-        "No. Spaceman uses the macOS Accessibility permission and nothing else. Every feature, workspaces included, works with System Integrity Protection on, and Spaceman never asks you to change it.",
-    },
-    {
-      question: "How does Spaceman switch workspaces without macOS Spaces?",
-      answer:
-        "It keeps its own workspaces on one Space per display. Switching moves the old workspace's windows just off screen and brings the new one's back, so there is no slide animation. It saves each window's frame first, so pausing or quitting puts every window back.",
-    },
-    {
-      question: "Does Spaceman need skhd?",
-      answer:
-        "No. Shortcuts are built in: <code>⌥1</code>–<code>⌥0</code> switch workspaces, <code>⌥H</code> <code>J</code> <code>K</code> <code>L</code> move focus, and you can change them in Settings. The <code>spaceman ctl</code> command line covers the same actions for scripts.",
-    },
-    { question: "Is Spaceman on Homebrew?", answer: HOMEBREW_ANSWER },
-  ],
-  sources: [
-    ["README", "https://github.com/asmvik/yabai"],
-    ["Disabling SIP", "https://github.com/asmvik/yabai/wiki/Disabling-System-Integrity-Protection"],
-    ["Installing", "https://github.com/asmvik/yabai/wiki/Installing-yabai-(latest-release)"],
-    ["Documentation", "https://github.com/asmvik/yabai/blob/master/doc/yabai.asciidoc"],
-  ],
-};
-
-export const AMETHYST: Comparison = {
-  id: "amethyst",
-  name: "Amethyst",
-  slug: "vs-amethyst",
-  title: "Spaceman vs Amethyst: nested layouts and persistent workspaces for macOS",
-  description:
-    "Spaceman and Amethyst are both free, open-source tiling window managers for macOS. Spaceman builds nested split layouts you shape by hand, keeps its own workspaces across restarts, and shows a Workspace HUD.",
-  lede: "Both tile your windows automatically with nothing more than the Accessibility permission. Amethyst arranges windows with layouts you cycle through, on macOS Spaces. Spaceman keeps a nested split layout you shape yourself, in its own workspaces that come back after a restart.",
-  rows: [
-    ["Layout", "One nested split tree per workspace that you shape: move, nest, drag or resize any split, and it stays that way", "Preset layouts you cycle through, such as Tall, Wide, columns and BSP"],
-    ["Workspaces", `${SPACEMAN_SWITCH}, each assigned to a display`, "macOS Spaces, which switch with the system's slide"],
-    ["App placement", `Ordered rules send each app to its workspace. ${SPACEMAN_MEMORY}`, "Rules float or tile an app by bundle ID. Moving it to a Space is up to you"],
-    ["Where you are", SPACEMAN_HUD, "Shows the current layout's name when it changes"],
-    ["Diagnostics", "<code>spaceman doctor</code> summarizes a local arrangement journal", "A troubleshooting guide in its docs"],
-  ],
-  also:
-    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts. Switching native tabs, in Ghostty for one, keeps the window's tile and place. It saves each window's frame before hiding it, so pause, quit and updates always put it back, and it's signed with Anomaly's Developer ID, notarized, and updates itself.",
-  fits: [
+    "You want manual snapping from the Mac App Store with one $4.99 purchase.",
     "You're on an Intel Mac or a macOS older than 14. Spaceman needs Apple silicon and macOS 14.",
-    "You'd rather pick a layout than build one: Amethyst places every window by its layout, and you cycle layouts with a key.",
-    "You want to write your own layout algorithm in JavaScript.",
-    "You want to keep working with macOS Spaces and Mission Control as they are.",
+    "You want to keep macOS Spaces and Mission Control as they are.",
+    "You want one fixed set of snap zones across up to six external displays.",
   ],
-  off: { step: "quit Amethyst from its menu bar icon" },
+  off: { step: "quit Magnet from its menu bar icon" },
   questions: [
     {
-      question: "Is Spaceman a free alternative to Amethyst?",
+      question: "Is Spaceman a free alternative to Magnet?",
       answer:
-        "Yes. Spaceman is free and open source under the MIT license, and like Amethyst it needs only the Accessibility permission, with System Integrity Protection left on.",
+        "Yes. Spaceman is free and open source under the MIT license. It needs only the Accessibility permission, with System Integrity Protection left on.",
     },
     {
-      question: "Does Spaceman remember my layout after a restart?",
+      question: "Does Spaceman have Magnet's halves, quarters and thirds?",
       answer:
-        "Yes. Each workspace's nested layout, tile order and weights are saved as they change and come back when Spaceman restarts or updates. After a reboot, Spaceman remembers each app's workspace by bundle ID and puts its windows back there.",
+        "Not as snap targets. Spaceman tiles every window automatically: opening a window adds it to the focused workspace's split tree, and you nest, drag and resize tiles instead of sending a window to a preset zone.",
     },
     {
-      question: "Can Spaceman cycle layouts like Amethyst?",
+      question: "Can Spaceman pin workspaces to displays like Magnet supports multiple monitors?",
       answer:
-        "Not in the same way. Spaceman keeps one layout per workspace that you shape: <code>⌥/</code> flips the split, <code>⌥⇧H</code> <code>J</code> <code>K</code> <code>L</code> move and nest tiles, and <code>⌥⇧F</code> fills the screen with the focused window.",
+        "Yes. Each workspace can be assigned to <code>main</code>, <code>secondary</code>, a display UUID or an exact display name, and falls back to the main display when that display disconnects. Magnet snaps windows on the display they are already on.",
     },
     { question: "Is Spaceman on Homebrew?", answer: HOMEBREW_ANSWER },
   ],
   sources: [
-    ["README", "https://github.com/ianyh/Amethyst"],
-    ["Configuration", "https://github.com/ianyh/Amethyst/blob/development/docs/configuration-files.md"],
-    ["Custom layouts", "https://github.com/ianyh/Amethyst/blob/development/docs/custom-layouts.md"],
-    ["Troubleshooting", "https://github.com/ianyh/Amethyst/blob/development/docs/troubleshooting.md"],
+    ["Magnet", "https://magnet.crowdcafe.com"],
+    ["Magnet FAQ", "https://magnet.crowdcafe.com/faq.html"],
+    ["Mac App Store", "https://apps.apple.com/us/app/magnet/id441258766"],
   ],
 };
 
-export const COMPARISONS = [AEROSPACE, YABAI, AMETHYST];
+export const MOOM: Comparison = {
+  id: "moom",
+  name: "Moom",
+  slug: "vs-moom",
+  title: "Spaceman vs Moom: persistent tiling against saved window layouts",
+  description:
+    "Moom is a $15 closed-source Mac window manager built on saved layouts and a grid; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, a live Workspace HUD, persistent tiling trees and the spaceman doctor CLI.",
+  lede: "Both arrange windows on macOS. Moom moves and zooms the window in front of you from a grid, a saved layout or a pop-up palette; Spaceman tiles windows into nested workspaces that keep their layout and restore themselves. Moom is $15 and closed source; Spaceman is free and MIT-licensed.",
+  rows: [
+    ["How windows move", SPACEMAN_TILING, "Hover the green button or press a shortcut to move and zoom the window in front of you"],
+    ["Layout", SPACEMAN_TREE, "Saved layouts and an on-screen grid you apply to windows by hand"],
+    ["Workspaces", SPACEMAN_WORKSPACES, "macOS Spaces; Moom moves and resizes windows without a workspace system of its own"],
+    ["After a reboot", SPACEMAN_RECALL, "You activate a saved layout to put its windows back"],
+    ["Where you are", SPACEMAN_HUD, "A pop-up palette over the window's green button and a menu bar menu"],
+    ["Cost", SPACEMAN_FREE, "$15 one-time for a closed-source app, with at least a year of updates"],
+  ],
+  also:
+    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts, and remembers each app's windows by bundle ID through a reboot. <code>spaceman doctor</code> summarizes a local journal of arrangements, restores and anomalies, and <code>spaceman ctl</code> drives workspaces from a script. Moom's actions, grids and layouts stay in its app.",
+  fits: [
+    "You want a mouse-first grid, saved layouts and chained actions rather than automatic tiling.",
+    "You're on an Intel Mac, or on macOS 10.13 (the oldest release Moom supports). Spaceman needs Apple silicon and macOS 14.",
+    "You want to share custom actions between Macs with import and export.",
+    "You want a $15 license that is valid forever, with at least a year of updates.",
+  ],
+  off: { step: "quit Moom from its menu bar icon or Dock icon" },
+  questions: [
+    {
+      question: "Is Spaceman a free alternative to Moom?",
+      answer:
+        "Yes. Spaceman is free and open source under the MIT license. It needs only the Accessibility permission, with System Integrity Protection left on.",
+    },
+    {
+      question: "Does Spaceman save layouts like Moom?",
+      answer:
+        "Yes, but automatically. Each workspace's nested layout, tile order and weights are saved as they change and come back when Spaceman restarts. After a reboot, Spaceman remembers each app's windows by bundle ID and puts them back; Moom restores a layout when you activate it.",
+    },
+    {
+      question: "Does Spaceman have Moom's grid and saved snapshots?",
+      answer:
+        "Not in the same way. Spaceman keeps one nested split tree per workspace: <code>⌥/</code> flips the split, <code>⌥⇧H</code> <code>J</code> <code>K</code> <code>L</code> move and nest tiles, and <code>⌥⇧F</code> fills the screen with the focused window. Moom's grid and saved layouts place windows by hand.",
+    },
+    { question: "Is Spaceman on Homebrew?", answer: HOMEBREW_ANSWER },
+  ],
+  sources: [
+    ["Moom", "https://manytricks.com/moom/"],
+  ],
+};
+
+export const COMPARISONS = [RECTANGLE_PRO, MAGNET, MOOM];
 
 export const comparisonUrl = (comparison: Comparison) => `${SITE_URL}${comparison.slug}`;
 
