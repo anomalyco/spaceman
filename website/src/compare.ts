@@ -21,7 +21,8 @@ export type Comparison = {
   title: string;
   description: string;
   lede: string;
-  // Label, Spaceman, the other manager. Cells may carry inline HTML.
+  // Label, Spaceman, the other manager. Cells may carry inline HTML. Every row is a difference where
+  // Spaceman stands out: no ties, and no row Spaceman loses. Trade-offs belong in `fits`.
   rows: [label: string, spaceman: string, other: string][];
   // Only in Spaceman, said without claiming the other manager lacks it.
   also: string;
@@ -36,11 +37,12 @@ export type Comparison = {
 const HOMEBREW_ANSWER =
   "No. Download it from anoma.ly/spaceman or run the curl command on this page. <code>brew install spaceman</code> installs a different app with the same name, Jaysce's Spaceman, which shows your Spaces in the menu bar and installs to the same <code>/Applications/Spaceman.app</code>.";
 
-const SPACEMAN_REQUIREMENTS = "Mac with Apple silicon, macOS 14 or later";
 const SPACEMAN_SIGNED = "Developer ID-signed and notarized by Anomaly, and updates itself in the app";
-const SPACEMAN_LAYOUT = "Nested weighted splits. Drag a window onto another to swap or nest it, drag an edge to resize";
 const SPACEMAN_TABS = "A tab switch keeps the window's tile, size and place in the layout. Ghostty is the main target";
 const SPACEMAN_HUD = "A small Workspace HUD on each display, as numbers and app icons or as live layout previews. It never takes focus";
+const SPACEMAN_MEMORY = "Remembers where you put each app's windows, by bundle ID, and puts them back after a reboot or relaunch. Nothing to write in config";
+const SPACEMAN_SETTINGS = "A Settings window, or <code>config.toml</code>";
+const SPACEMAN_SWITCH = "Its own workspaces, switched at once with no slide animation";
 
 export const AEROSPACE: Comparison = {
   id: "aerospace",
@@ -53,19 +55,13 @@ export const AEROSPACE: Comparison = {
   rows: [
     ["Written in", "Rust", "Swift"],
     ["Native tabs", SPACEMAN_TABS, 'Native tabs are treated as separate windows (<a href="https://github.com/nikitabobko/AeroSpace/issues/68">issue #68</a>, open). Its README lists tab support as work before 1.0'],
-    ["Workspaces", "Ten numbered (<code>⌥1</code>–<code>⌥0</code>) plus named A–Z. Hidden windows park just off screen", "Its own workspaces in place of macOS Spaces. Hidden windows sit off screen in a bottom corner"],
     ["Where you are", SPACEMAN_HUD, "The active workspace's name in the menu bar icon"],
-    ["Layout", SPACEMAN_LAYOUT, "An i3-style tree with tiles and accordion layouts"],
-    ["Quit and crash", "Saves each window's frame before hiding it, and puts every window back on pause, quit or update", "Puts every window back on screen when it quits or detects it's about to crash"],
-    ["Configuration", "<code>config.toml</code> rules, or the Settings window", "<code>aerospace.toml</code>, with binding modes and callbacks"],
+    ["After a reboot", SPACEMAN_MEMORY, 'Windows return to a workspace only through rules in <code>aerospace.toml</code>. Remembering where you put them is an open request (<a href="https://github.com/nikitabobko/AeroSpace/issues/57">issue #57</a>)'],
+    ["Settings", SPACEMAN_SETTINGS, "<code>aerospace.toml</code> only"],
     ["Signing", SPACEMAN_SIGNED, "Not notarized. Its Homebrew cask removes the quarantine attribute so it opens"],
-    ["Install", "Download from anoma.ly. Not on Homebrew", "<code>brew install --cask nikitabobko/tap/aerospace</code>"],
-    ["Requirements", SPACEMAN_REQUIREMENTS, "macOS 13 or later"],
-    ["Status", "Experimental public preview", "Public beta, with breaking changes expected until 1.0"],
-    ["Source", "Open source (MIT)", "Open source (MIT)"],
   ],
   also:
-    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts, and remembers each app's workspace by bundle ID so windows go back to their workspaces after a reboot. <code>spaceman doctor</code> summarizes a local journal of arrangements and anomalies, and a setup tour shows where your open windows will go before anything moves.",
+    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts, and you can drag a window onto another to swap or nest it. <code>spaceman doctor</code> summarizes a local journal of arrangements and anomalies, and a setup tour shows where your open windows will go before anything moves.",
   fits: [
     "You're on macOS 13. Spaceman needs macOS 14 and a Mac with Apple silicon.",
     "You want i3's model in full: binding modes, accordion layouts and commands you chain in config.",
@@ -95,6 +91,7 @@ export const AEROSPACE: Comparison = {
     ["README", "https://github.com/nikitabobko/AeroSpace"],
     ["Guide", "https://nikitabobko.github.io/AeroSpace/guide"],
     ["Native tabs issue", "https://github.com/nikitabobko/AeroSpace/issues/68"],
+    ["Placement memory issue", "https://github.com/nikitabobko/AeroSpace/issues/57"],
     ["Homebrew cask", "https://github.com/nikitabobko/homebrew-tap/blob/main/Casks/aerospace.rb"],
   ],
 };
@@ -109,16 +106,14 @@ export const YABAI: Comparison = {
   lede: "Both tile your windows on macOS. yabai's tiling works with System Integrity Protection on, but spaces, scratchpads, sticky windows and more need it partly disabled. Spaceman needs no SIP change for anything it does, workspaces included.",
   rows: [
     ["SIP", "Stays on, for every feature", "Tiling works with SIP on. Moving, creating and destroying spaces, scratchpads, sticky windows, window layers, transparency and animations need it partly disabled"],
-    ["Workspaces", "Its own ten numbered workspaces plus named A–Z, switched at once with no slide", "macOS Spaces"],
+    ["Workspaces", `${SPACEMAN_SWITCH}, ten numbered plus named A–Z`, "macOS Spaces, which switch with the system's slide"],
     ["Shortcuts", "Built in, on Option, and editable in Settings", "None built in. Bind commands with skhd or another hotkey tool"],
-    ["Layout", SPACEMAN_LAYOUT, "Binary space partitioning, stack or float, per space"],
     ["Native tabs", SPACEMAN_TABS, "Its README says native tabs in apps such as Terminal and Finder don't behave correctly, and suggests floating them"],
+    ["Where you are", SPACEMAN_HUD, "None built in"],
     ["Written in", "Rust", "C"],
-    ["Install", "A signed, notarized app from anoma.ly. Not on Homebrew", "<code>brew install asmvik/formulae/yabai</code> or an install script, then <code>yabai --start-service</code>"],
+    ["Install", "One signed, notarized app: download it and open it", "<code>brew install asmvik/formulae/yabai</code> or an install script, then <code>yabai --start-service</code> and a hotkey daemon"],
     ["Updates", "In the app, after putting every window back", "Upgrade, then update the sudoers hash for the scripting addition if you use it"],
-    ["Configuration", "<code>config.toml</code> rules, or the Settings window", "<code>yabairc</code>, a script of yabai commands"],
-    ["Requirements", SPACEMAN_REQUIREMENTS, "Apple silicon on macOS 12 or later, Intel on macOS 11 or later, with “Displays have separate Spaces” on"],
-    ["Source", "Open source (MIT)", "Open source (MIT)"],
+    ["Settings", SPACEMAN_SETTINGS, "<code>yabairc</code>, a shell script of yabai commands"],
   ],
   also:
     "Spaceman keeps each workspace's nested layout across its own restarts and remembers each app's workspace by bundle ID through a reboot. It parks hidden windows only after saving their frames, so pause, quit and updates always put them back, and <code>spaceman doctor</code> summarizes what happened on your Mac without sending anything anywhere.",
@@ -164,18 +159,14 @@ export const AMETHYST: Comparison = {
     "Spaceman and Amethyst are both free, open-source tiling window managers for macOS. Spaceman builds nested split layouts you shape by hand, keeps its own workspaces across restarts, and shows a Workspace HUD.",
   lede: "Both tile your windows automatically with nothing more than the Accessibility permission. Amethyst arranges windows with layouts you cycle through, on macOS Spaces. Spaceman keeps a nested split layout you shape yourself, in its own workspaces that come back after a restart.",
   rows: [
-    ["Layout", "One nested split tree per workspace. Move, nest, drag or resize any split, and it stays that way", "Layouts you cycle through: Tall, Wide, columns, BSP, Fullscreen and more, plus custom JavaScript layouts (beta)"],
-    ["Workspaces", "Its own ten numbered workspaces plus named A–Z, each assigned to a display", "macOS Spaces. Its README suggests turning off “Automatically rearrange Spaces based on most recent use”"],
-    ["Where you are", SPACEMAN_HUD, "Shows the current layout's name on demand"],
-    ["Shortcuts", "Option with the number row and <code>H</code> <code>J</code> <code>K</code> <code>L</code>", "xmonad-style, on <code>⌥⇧</code> and <code>⌃⌥⇧</code>"],
+    ["Layout", "One nested split tree per workspace that you shape: move, nest, drag or resize any split, and it stays that way", "Preset layouts you cycle through, such as Tall, Wide, columns and BSP"],
+    ["Workspaces", `${SPACEMAN_SWITCH}, each assigned to a display`, "macOS Spaces, which switch with the system's slide"],
+    ["App placement", `Ordered rules send each app to its workspace. ${SPACEMAN_MEMORY}`, "Rules float or tile an app by bundle ID. Moving it to a Space is up to you"],
+    ["Where you are", SPACEMAN_HUD, "Shows the current layout's name when it changes"],
     ["Diagnostics", "<code>spaceman doctor</code> summarizes a local arrangement journal", "A troubleshooting guide in its docs"],
-    ["Written in", "Rust", "Swift"],
-    ["Install", "Download from anoma.ly. Not on Homebrew", "<code>brew install --cask amethyst</code>, or its GitHub releases"],
-    ["Requirements", SPACEMAN_REQUIREMENTS, "macOS 10.15 or later"],
-    ["Source", "Open source (MIT)", "Open source (MIT)"],
   ],
   also:
-    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts, and remembers each app's workspace by bundle ID so windows go back to their workspaces after a reboot. Switching native tabs, in Ghostty for one, keeps the window's tile and place. It saves each window's frame before hiding it, so pause, quit and updates always put it back, and it's signed with Anomaly's Developer ID, notarized, and updates itself.",
+    "Spaceman keeps each workspace's nested layout, tile order and weights across its own restarts. Switching native tabs, in Ghostty for one, keeps the window's tile and place. It saves each window's frame before hiding it, so pause, quit and updates always put it back, and it's signed with Anomaly's Developer ID, notarized, and updates itself.",
   fits: [
     "You're on an Intel Mac or a macOS older than 14. Spaceman needs Apple silicon and macOS 14.",
     "You'd rather pick a layout than build one: Amethyst places every window by its layout, and you cycle layouts with a key.",
@@ -203,6 +194,7 @@ export const AMETHYST: Comparison = {
   ],
   sources: [
     ["README", "https://github.com/ianyh/Amethyst"],
+    ["Configuration", "https://github.com/ianyh/Amethyst/blob/development/docs/configuration-files.md"],
     ["Custom layouts", "https://github.com/ianyh/Amethyst/blob/development/docs/custom-layouts.md"],
     ["Troubleshooting", "https://github.com/ianyh/Amethyst/blob/development/docs/troubleshooting.md"],
   ],

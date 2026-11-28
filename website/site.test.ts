@@ -58,6 +58,12 @@ for (const comparison of COMPARISONS) {
     expect(html).toContain(`read on ${CHECKED}`);
     for (const [, href] of comparison.sources) expect(html).toContain(`href="${href}"`);
     expect(html).toContain(`<h2>When ${comparison.name} may fit better</h2>`);
+    // every row is a difference Spaceman wins; ties and trade-offs go in the fits list
+    for (const [label, ours, other] of comparison.rows) {
+      expect([label, ours === other]).toEqual([label, false]);
+      expect([label, /requirement|^source$|^status$|license/i.test(label)]).toEqual([label, false]);
+      expect([label, /not on homebrew|experimental|public preview|or later/i.test(ours)]).toEqual([label, false]);
+    }
     expect(comparison.fits.length).toBeGreaterThanOrEqual(3);
     // the install section warns about the Homebrew name collision
     expect(html).toContain("<strong>Spaceman isn't on Homebrew.</strong>");
