@@ -3,7 +3,7 @@
 //! square inset `ceil(icon / 32)` into the selected icon (33.28 pt corners) that springs between
 //! apps, its window dots tucked inside the square's bottom, and the app's name 8 pt above the
 //! pill's bottom edge, centred under it (never a window title, nothing else on the line). Also
-//! the stage geometry that floats the desk dock [`look::PILL_GAP`] below.
+//! the stage geometry that floats the row of desk capsules and float orbs [`look::PILL_GAP`] below.
 
 use rune::{Cursor, El, el, row, text};
 use spaceman::app::{UiSwitcherApp, UiSwitcherSelection, UiSwitcherState};
@@ -20,7 +20,7 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PillLayout {
     pub width: f32,
-    /// The inset before the first icon: [`look::PILL_PAD`], more when widened to the dock.
+    /// The inset before the first icon: [`look::PILL_PAD`].
     pub pad: f32,
     pub height: f32,
     /// One app's icon image, and its column.
@@ -73,16 +73,6 @@ impl PillLayout {
         self.pad + index as f32 * (self.icon + look::ICON_GAP)
     }
 
-    /// This row widened to `width`, its icons centred.
-    #[must_use]
-    pub fn widened(self, width: f32) -> Self {
-        Self {
-            pad: self.pad + (width - self.width).max(0.0) / 2.0,
-            width: width.max(self.width),
-            ..self
-        }
-    }
-
     /// The selection square behind app `index`.
     #[must_use]
     pub fn square(&self, index: usize) -> [f32; 4] {
@@ -123,45 +113,38 @@ impl PillLayout {
     }
 }
 
-/// Both pills: the app row on top, the desk dock centred under it.
+/// The app pill on top and the desk row centred under it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StageLayout {
     pub width: f32,
     pub height: f32,
     pub pill_x: f32,
     pub pill: PillLayout,
-    /// The dock, `[x, y, w, h]`; while a drag opens its drop pocket it grows rightward only,
-    /// so nothing already on screen moves.
-    pub tray: [f32; 4],
-    /// The dock canvas's top-left in stage space.
+    /// The desk row's box, `[x, y, w, h]`: no glass of its own, only where the pointer wakes it.
+    /// While a drag opens its drop orb it grows rightward only, so nothing on screen moves.
+    pub dock: [f32; 4],
+    /// The desk row canvas's top-left in stage space.
     pub canvas_origin: (f32, f32),
     pub canvas: CanvasLayout,
 }
 
 impl StageLayout {
-    /// The stage, with the Floating drop pocket open when `dragging`.
+    /// The stage, with the float drop orb open when `dragging`.
     #[must_use]
-    pub fn build(state: &UiSwitcherState, hair: f32, dragging: bool) -> Self {
-        let mut pill = PillLayout::build(state.apps.len());
-        let canvas = CanvasLayout::build(&state.snapshot, hair, dragging);
+    pub fn build(state: &UiSwitcherState, dragging: bool) -> Self {
+        let pill = PillLayout::build(state.apps.len());
+        let canvas = CanvasLayout::build(&state.snapshot, dragging);
         let rest_w = canvas.width - canvas.pocket_w;
-        let mut tray_w = rest_w + 2.0 * look::TRAY_PAD;
-        // Two pills a few points apart read as a mistake: square them up.
-        if (pill.width - tray_w).abs() <= look::MATCH_W {
-            tray_w = tray_w.max(pill.width);
-            pill = pill.widened(tray_w);
-        }
-        let tray_h = canvas.height + 2.0 * look::TRAY_PAD;
-        let width = pill.width.max(tray_w);
-        let tray_x = (width - tray_w) / 2.0;
-        let tray_y = pill.height + look::PILL_GAP;
+        let width = pill.width.max(rest_w);
+        let dock_x = (width - rest_w) / 2.0;
+        let dock_y = pill.height + look::PILL_GAP;
         Self {
             width,
-            height: tray_y + tray_h,
+            height: dock_y + canvas.height,
             pill_x: (width - pill.width) / 2.0,
             pill,
-            tray: [tray_x, tray_y, tray_w + canvas.pocket_w, tray_h],
-            canvas_origin: (tray_x + (tray_w - rest_w) / 2.0, tray_y + look::TRAY_PAD),
+            dock: [dock_x, dock_y, canvas.width, canvas.height],
+            canvas_origin: (dock_x, dock_y),
             canvas,
         }
     }
@@ -169,8 +152,8 @@ impl StageLayout {
 
 impl StageLayout {
     /// How far to drop the stage inside a box `room` tall so that, centred there, the pill
-    /// lands at the box's vertical centre (where macOS draws `⌘Tab`) with the dock under it;
-    /// short of room it rises only as far as keeps the dock inside.
+    /// lands at the box's vertical centre (where macOS draws `⌘Tab`) with the desks under it;
+    /// short of room it rises only as far as keeps the desks inside.
     #[must_use]
     pub fn centring_lift(&self, room: f32) -> f32 {
         (self.height - self.pill.height)

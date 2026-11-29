@@ -1,8 +1,8 @@
-//! Playground & headless `--snap` scenes for the Desk Switcher: renders the real Two Pills
-//! stage over a dusk wallpaper with a dark editor and a bright white page, where a backdrop blur
-//! stands in for Liquid Glass, so contrast, glass rims, concentric radii, proportions, the
-//! selection square, focus ring, Floating section and drag feedback can be verified visually in
-//! Dark and Light (the `switcher-light*` scenes) via `scripts/snap-set.sh`.
+//! Playground & headless `--snap` scenes for the Desk Switcher: renders the real stage over a
+//! dusk wallpaper with a dark editor and a bright white page, where a backdrop blur stands in for
+//! Liquid Glass, so contrast, glass, concentric radii and corner badges, proportions, the selection
+//! square, focus ring, float orbs and drag feedback can be verified visually in Dark and Light (the
+//! `switcher-light*` scenes) via `scripts/snap-set.sh`.
 
 use std::collections::HashMap;
 
@@ -77,9 +77,9 @@ impl SwitcherPreview {
         }
     }
 
-    /// Holds a drag of `selection` over `target`: a desk screen or the Floating section.
+    /// Holds a drag of `selection` over `target`: a desk or the float orbs.
     fn dragging(mut self, selection: UiSwitcherSelection, target: DropTarget) -> Self {
-        let stage = StageLayout::build(&self.state, 0.5, true);
+        let stage = StageLayout::build(&self.state, true);
         let rect = match target {
             DropTarget::Desk(workspace) => stage
                 .canvas
@@ -87,11 +87,15 @@ impl SwitcherPreview {
                 .iter()
                 .find(|card| card.workspace == workspace)
                 .map(|card| card.screen),
-            DropTarget::Float => stage.canvas.floats.as_ref().map(|floats| floats.well),
+            DropTarget::Float => stage.canvas.floats.as_ref().and_then(|floats| {
+                floats
+                    .pocket
+                    .or_else(|| floats.orbs.first().map(|orb| orb.rect))
+            }),
         };
         let point = rect.map_or((0.0, 0.0), |[x, y, w, h]| {
             let (cx, cy) = stage.canvas_origin;
-            (cx + x + w * 0.62, cy - look::TRAY_LIFT + y + h * 0.58)
+            (cx + x + w * 0.62, cy - look::DOCK_LIFT + y + h * 0.58)
         });
         let bundle = self
             .state
@@ -430,8 +434,8 @@ fn multi_display_preview() -> SwitcherPreview {
     SwitcherPreview::new(snapshot, slot(ws_a, 601))
 }
 
-/// Floating and Scratchpad windows from two desks in the Floating section past the hairline,
-/// an empty workspace, and the ring on a float tile.
+/// Floating and Scratchpad windows from two desks, one orb each past the desks, an empty
+/// workspace, and the ring on a float orb.
 fn floats_preview() -> SwitcherPreview {
     let (w, h) = (HUD_PREVIEW_RECT.width, HUD_PREVIEW_RECT.height);
     let recent = vec![
@@ -546,7 +550,7 @@ fn multi_window_preview() -> SwitcherPreview {
     SwitcherPreview::new(snapshot, slot(ws(2), 201))
 }
 
-/// `→` walked onto empty workspace 4: the dock is awake, the selection square steps aside and
+/// `→` walked onto empty workspace 4: the desk row is awake, the selection square steps aside and
 /// the name reads the workspace.
 fn desks_preview() -> SwitcherPreview {
     let mut preview = floats_preview();
@@ -569,13 +573,13 @@ fn dragging_preview() -> SwitcherPreview {
     basic_preview().dragging(slot(ws(1), 102), DropTarget::Desk(ws(3)))
 }
 
-/// Messages' window dragged from workspace 4 past the hairline into the Floating section.
+/// Messages' window dragged from workspace 4 onto the drop orb past the desks, to float.
 fn dragging_float_preview() -> SwitcherPreview {
     multi_window_preview().dragging(slot(ws(4), 401), DropTarget::Float)
 }
 
 /// Full-window Playground stage: a dusk wallpaper with a dark editor and a bright white page
-/// behind the centred Two Pills, so the glass visibly blurs both and the seam between them.
+/// behind the centred stage, so the glass visibly blurs both and the seam between them.
 /// `dark` is the window's appearance, unless the scene forces one.
 pub fn stage(preview: &SwitcherPreview, hair: f32, dark: bool, reduce_motion: bool) -> El {
     let view = StageView {
@@ -589,7 +593,7 @@ pub fn stage(preview: &SwitcherPreview, hair: f32, dark: bool, reduce_motion: bo
         hair,
         pal: look::Palette::new(preview.dark.unwrap_or(dark)),
         live: false,
-        tray_hovered: false,
+        dock_hovered: false,
         drag: preview.drag.as_ref(),
         room: f32::INFINITY,
     };

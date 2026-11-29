@@ -256,29 +256,33 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 │   next launch turns them on when the record is left (src/input_supervisor/symbolic_guard.rs)
 ├── Session (src/switcher.rs): Closed -> Armed on ⌘Tab -> ⌘ up within 120 ms: switch-target to
 │   the most recent other window, nothing shown; held 120 ms or a 2nd Tab -> Open, tap on ->
-│   Tab/⇧Tab (apps), backtick (the app's windows), ←→/HL (desks), ↓/J (into the tray, then the
+│   Tab/⇧Tab (apps), backtick (the app's windows), ←→/HL (desks), ↓/J (into the desks, then the
 │   desk's windows), ↑/K (back to apps), 1-9, D (this desk only), M (bring), F (float/tile in
 │   place, on-screen workspaces only), Q/⇧H (quit/hide app), Esc -> ⌘ up commits; a ⌘ release
 │   heard before the press, a lost release (the tick reads ⌘), a tap timeout and a hold all end
 │   it. The row keeps its order while a session runs and the selection follows the window
 │   number across moves and floats. Covered by src/switcher/tests.rs
 ├── Drag and drop (Action::SwitcherDrop -> SwitcherCommand::Place -> WorkerAction::SwitcherPlace):
-│   a tile, float tile or app icon dropped on a desk moves (and tiles) the window, past the dock's
-│   hairline (the Floating section, or the drop pocket a drag opens) floats it on its own
+│   a tile, float orb or app icon dropped on a desk moves (and tiles) the window, on the float
+│   orbs (or the drop orb a drag opens when none float) floats it on its own
 │   workspace; floats and tiles before the move when its own desk shows,
 │   after it otherwise, refused when neither shows; the switcher stays open
 │   (src/app/switcher.rs switcher_place)
 └── Desk Switcher UI (agent/src/switcher/): prewarmed KeyPolicy::None non-activating Rune NSPanel
-    driven by UiNews::switcher; two Liquid Glass pills and drag ghost (look.rs: SystemMaterial::Glass
-    live, backdrop blur in Playground, Dark/Light Palette from Cx::system_dark, sRGB blending):
+    driven by UiNews::switcher; every surface its own Liquid Glass view, up to 32 per panel
+    (look.rs: SystemMaterial::Glass live, backdrop blur in Playground, Dark/Light Palette from
+    Cx::system_dark, sRGB blending; mod.rs: OverlaySpec::max_native_materials(32)):
     an MRU app row at Tahoe ⌘Tab's geometry, centred on the active display (pill.rs: 128 pt icons
     6 pt apart in 24 pt of padding, a flat selection square inset ceil(icon/32) on a critically
     damped spring, 58/33.28 pt corners, window pips inside it, the app name alone 8 pt above the
-    bottom edge) and a concentric desk dock (cards.rs,
-    layout.rs: one row of miniature desks via hud::grow::scale_tile_in under their numerals,
-    landscape and portrait screens, displays a wider gap apart, Fullscreen stack decks, then a
-    Dock-style hairline and one Floating section of every float tagged with its workspace,
-    springing focus ring, same-app outline); drag
+    bottom edge) and, 18 pt below with no tray, a row of separate glass desk capsules on one
+    22 / 15 / 7 concentric system (cards.rs, layout.rs: 160 × 98 pt landscape and portrait
+    capsules, 22 pt corners, borderless tiles via hud::grow::scale_tile_in 7 pt in with 15 pt
+    corners and 4 pt gaps, a 20 pt workspace badge centred on the (22, 22) corner arc centre of
+    each occupied desk, an empty desk's numeral centred, displays a wider gap apart, Fullscreen
+    stack decks), then, 20 pt on, one 44 pt round glass orb per float with its 30 pt icon (one row
+    up to three, two rows beyond, a +N orb past five columns; tiles.rs), a springing focus ring
+    and same-app outline; drag
     ghost and drop targets (drag.rs); pointer hover & click-to-commit, zero window titles, and
     clean Workspace HUD handoff. Playground scenes in stage.rs (switcher-light* force Light),
     layout tests in tests.rs

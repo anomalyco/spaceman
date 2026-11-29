@@ -1,10 +1,10 @@
-//! The dock's miniature windows: plain frosted rounded rectangles with the app's icon centred,
-//! no window chrome, Fullscreen stack decks, and the Floating section's tiles, each tagged with
-//! its workspace. The selected window gets the focus ring and a brighter frost; the selected
-//! app's other windows a soft outline. Each is keyed by its window, so a window moved to another
-//! desk, or floated, flies there on the reflow spring.
+//! The desk row's miniature windows: calm translucent rounded rectangles straight on each desk's
+//! glass with the app's icon centred, no border or window chrome, Fullscreen stack decks, and each
+//! floating window's icon dead centre in its orb. The selected window gets the focus ring's crisp
+//! highlight and a brighter fill; the selected app's other windows a soft outline. Each is keyed
+//! by its window, so a window moved to another desk, or floated, flies there on the reflow spring.
 
-use rune::{Color, Cursor, El, Shadow, el, row, text};
+use rune::{Color, Cursor, El, el, row};
 use spaceman::{SlotId, WorkspaceId, app::UiSwitcherSelection, window_mru::SwitchWindowTarget};
 
 use super::{
@@ -15,24 +15,26 @@ use super::{
     pill::StageLayout,
 };
 
-/// Tiny floating-window glyph (two overlapping rounded squares).
-pub(super) fn float_glyph(hair: f32, color: Color) -> El {
+/// The floating-window glyph, `size` wide: two overlapping rounded sheets.
+pub(super) fn float_glyph(size: f32, color: Color) -> El {
+    let unit = size / 10.0;
+    let (w, h, r, stroke) = (6.5 * unit, 6.0 * unit, 1.5 * unit, (unit * 1.1).max(1.0));
     el().key("float-glyph")
-        .size(10.0, 9.0)
+        .size(size, 9.0 * unit)
         .child(
             el().key("float-glyph-back")
                 .absolute(0.0, 0.0)
-                .size(6.5, 6.0)
-                .radius(1.5)
-                .border(hair.max(1.0), color.alpha(color.a * 0.6)),
+                .size(w, h)
+                .radius(r)
+                .border(stroke, color.alpha(color.a * 0.6)),
         )
         .child(
             el().key("float-glyph-front")
-                .absolute(3.5, 3.0)
-                .size(6.5, 6.0)
-                .radius(1.5)
+                .absolute(3.5 * unit, 3.0 * unit)
+                .size(w, h)
+                .radius(r)
                 .fill(color.alpha(color.a * 0.3))
-                .border(hair.max(1.0), color),
+                .border(stroke, color),
         )
         .a11y_hidden()
 }
@@ -69,30 +71,29 @@ fn lit(view: &StageView<'_>, selection: UiSwitcherSelection, bundle: Option<&str
 
 /// Every window drawn on `card`: its tiles or Fullscreen deck.
 pub(super) fn windows(view: &StageView<'_>, card: &CardLayout, stage: &StageLayout) -> Vec<El> {
-    let ws = card.workspace;
     match &card.content {
         CardContent::Empty => Vec::new(),
         CardContent::Split(tiles) => tiles
             .iter()
-            .map(|tile| tile_el(view, ws, tile, stage, false))
+            .map(|tile| tile_el(view, card, tile, stage, false))
             .collect(),
-        CardContent::FullscreenSingle(tile) => vec![tile_el(view, ws, tile, stage, false)],
+        CardContent::FullscreenSingle(tile) => vec![tile_el(view, card, tile, stage, false)],
         CardContent::FullscreenDeck { hero_rect, chips } => {
-            let mut out = vec![hero(view, ws, *hero_rect, chips)];
+            let mut out = vec![hero(view, card, *hero_rect, chips)];
             out.extend(
                 chips
                     .iter()
-                    .map(|chip| tile_el(view, ws, chip, stage, true)),
+                    .map(|chip| tile_el(view, card, chip, stage, true)),
             );
             out
         }
     }
 }
 
-/// Every float tile in the Floating section.
+/// Every float's icon, each dead centre in its orb.
 pub(super) fn floats(view: &StageView<'_>, section: &FloatSection, stage: &StageLayout) -> Vec<El> {
     section
-        .tiles
+        .orbs
         .iter()
         .map(|float| float_el(view, float, stage))
         .collect()
@@ -105,27 +106,17 @@ fn tile_key(ws: WorkspaceId, slot: u64, window: Option<u32>) -> String {
     )
 }
 
-/// A window's frosted body: plain, brighter when selected, softly outlined as a sibling.
-fn body(element: El, lit: Lit, pal: look::Palette, hair: f32, radius: f32) -> El {
+/// A window's body straight on the glass: a calm translucent fill and no border, brighter when
+/// selected (the focus ring draws its highlight), softly outlined as a sibling.
+fn body(element: El, lit: Lit, pal: look::Palette, radius: f32) -> El {
     let element = element
         .radius(radius)
         .continuous_corners()
-        .fill(pal.sheet(lit == Lit::Selected))
-        .box_shadow(Shadow {
-            y: hair.max(0.5),
-            color: pal.sheet_light(),
-            inset: true,
-            ..Shadow::default()
-        })
-        .box_shadow(Shadow::core_animation(
-            0.0,
-            0.5,
-            1.5,
-            look::black(pal.pick(0.22, 0.08)),
-        ));
-    match lit {
-        Lit::Sibling => element.border(1.0, pal.sibling()),
-        Lit::Selected | Lit::Plain => element.border(hair, pal.sheet_rim()),
+        .fill(pal.sheet(lit == Lit::Selected));
+    if lit == Lit::Sibling {
+        element.border(1.0, pal.sibling())
+    } else {
+        element
     }
 }
 
@@ -161,18 +152,54 @@ fn finish(
     )
 }
 
-/// A canvas point in stage space, the dock's lift included.
+/// A canvas point in stage space, the desk row's lift included.
 fn view_origin(view: &StageView<'_>, (x, y): (f32, f32)) -> (f32, f32) {
-    (x, y - view.tray_lift())
+    (x, y - view.dock_lift())
+}
+
+/// Where an icon `want` points across sits in a tile at `[x, y, w, h]` (canvas space), as
+/// `[left, top, size]` in the tile's own space: centred, unless that would slide it under the
+/// desk's corner badge, which then keeps it in the larger free strip beside or below the badge,
+/// shrunk to fit.
+#[must_use]
+pub(super) fn icon_spot([x, y, w, h]: [f32; 4], want: f32, card: &CardLayout) -> [f32; 3] {
+    const CLEAR: f32 = 2.0;
+    let centred = [(w - want) / 2.0, (h - want) / 2.0, want];
+    let (bx, by) = card.badge_origin();
+    let (bx, by) = (bx - x, by - y);
+    let [ix, iy, _] = centred;
+    let badge_end = (bx + look::BADGE_D + CLEAR, by + look::BADGE_D + CLEAR);
+    let clear_of_badge =
+        ix >= badge_end.0 || iy >= badge_end.1 || ix + want <= bx || iy + want <= by;
+    if matches!(card.content, CardContent::Empty) || clear_of_badge {
+        return centred;
+    }
+    let right = [badge_end.0.max(0.0), 0.0, w - badge_end.0.max(0.0), h];
+    let below = [0.0, badge_end.1.max(0.0), w, h - badge_end.1.max(0.0)];
+    let fit = |[sx, sy, sw, sh]: [f32; 4]| {
+        let size = want.min(sw - 2.0 * CLEAR).min(sh - 2.0 * CLEAR).floor();
+        [sx + (sw - size) / 2.0, sy + (sh - size) / 2.0, size]
+    };
+    let (a, b) = (fit(right), fit(below));
+    if a[2] >= b[2] { a } else { b }
+}
+
+/// `icon` placed at `spot` (from [`icon_spot`]) inside its tile.
+fn placed_icon(key: String, icons: &crate::hud::Icons, bundle: &str, [x, y, size]: [f32; 3]) -> El {
+    el().key(key)
+        .absolute(x, y)
+        .size(size, size)
+        .child(app_icon(icons, bundle, size))
 }
 
 fn tile_el(
     view: &StageView<'_>,
-    ws: WorkspaceId,
+    card: &CardLayout,
     tile: &TileBox,
     stage: &StageLayout,
     chip: bool,
 ) -> El {
+    let ws = card.workspace;
     let [x, y, w, h] = tile.rect;
     let selection = UiSwitcherSelection {
         workspace: ws,
@@ -190,7 +217,6 @@ fn tile_el(
         el().key(key.clone()).absolute(x, y).size(w, h),
         lit,
         view.pal,
-        view.hair,
         radius,
     );
     if let Some(bundle) = bundle {
@@ -199,13 +225,12 @@ fn tile_el(
         } else {
             (w * 0.42).min(h * 0.56).clamp(12.0, 28.0).round()
         };
-        tile_el = tile_el.child(
-            row()
-                .key(format!("{key}-icon"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .child(app_icon(view.icons, bundle, icon)),
-        );
+        tile_el = tile_el.child(placed_icon(
+            format!("{key}-icon"),
+            view.icons,
+            bundle,
+            icon_spot(tile.rect, icon, card),
+        ));
     }
     let (cx, cy) = stage.canvas_origin;
     finish(
@@ -219,12 +244,9 @@ fn tile_el(
 }
 
 /// A Fullscreen deck's hero sheet, previewing the selected stacked window, else the front one.
-fn hero(
-    view: &StageView<'_>,
-    ws: WorkspaceId,
-    [hx, hy, hw, hh]: [f32; 4],
-    chips: &[TileBox],
-) -> El {
+fn hero(view: &StageView<'_>, card: &CardLayout, hero_rect: [f32; 4], chips: &[TileBox]) -> El {
+    let ws = card.workspace;
+    let [hx, hy, hw, hh] = hero_rect;
     let slot_of = |chip: &TileBox| UiSwitcherSelection {
         workspace: ws,
         target: Some(SwitchWindowTarget::Slot(SlotId(chip.slot))),
@@ -246,73 +268,51 @@ fn hero(
             .size(hw, hh),
         lit,
         view.pal,
-        view.hair,
         look::TILE_RADIUS,
     )
     .opacity(if view.dims(ws) { 0.38 } else { 1.0 })
     .a11y_hidden();
     if let Some(bundle) = bundle {
-        hero = hero.child(
-            row()
-                .key(format!("fs-hero-icon-{ws}"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .child(app_icon(view.icons, bundle, (hh * 0.56).clamp(16.0, 28.0))),
-        );
+        hero = hero.child(placed_icon(
+            format!("fs-hero-icon-{ws}"),
+            view.icons,
+            bundle,
+            icon_spot(hero_rect, (hh * 0.56).clamp(16.0, 28.0).round(), card),
+        ));
     }
     hero
 }
 
-/// A floating window: a frosted square with its icon and, at its corner, its workspace.
+/// A floating window: its app's icon dead centre in its orb (the glass is drawn below), the
+/// orb's whole circle its target.
 fn float_el(view: &StageView<'_>, float: &FloatBox, stage: &StageLayout) -> El {
     let [x, y, w, h] = float.rect;
-    let ws = float.workspace;
     let selection = UiSwitcherSelection {
-        workspace: ws,
+        workspace: float.workspace,
         target: Some(SwitchWindowTarget::Window(float.window_id)),
     };
-    let bundle = float.bundle.as_deref();
-    let lit = lit(view, selection, bundle);
     let key = format!("win-{}", float.window_id);
-    let mut tile = body(
-        el().key(key.clone()).absolute(x, y).size(w, h),
-        lit,
-        view.pal,
-        view.hair,
-        look::FLOAT_RADIUS,
-    );
-    if let Some(bundle) = bundle {
-        tile = tile.child(
+    let mut orb = el()
+        .key(key.clone())
+        .absolute(x, y)
+        .size(w, h)
+        .radius(look::ORB_RADIUS);
+    if lit(view, selection, float.bundle.as_deref()) == Lit::Sibling {
+        orb = orb.border(1.0, view.pal.sibling());
+    }
+    if let Some(bundle) = float.bundle.as_deref() {
+        orb = orb.child(
             row()
                 .key(format!("{key}-icon"))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
-                .child(app_icon(view.icons, bundle, look::FLOAT_ICON)),
+                .child(app_icon(view.icons, bundle, look::ORB_ICON)),
         );
     }
-    let (fill, ink) = view.pal.tag();
-    let side = look::FLOAT_TAG;
-    tile = tile.child(
-        row()
-            .key(format!("{key}-tag"))
-            .absolute(w - side - 1.5, h - side - 1.5)
-            .size(side, side)
-            .radius(side / 2.0)
-            .fill(fill)
-            .border(view.hair, view.pal.sheet_rim())
-            .center()
-            .a11y_hidden()
-            .child(
-                text(ws.to_string())
-                    .key(format!("{key}-tag-num"))
-                    .font(look::tag_style())
-                    .color(ink),
-            ),
-    );
     let (cx, cy) = stage.canvas_origin;
     finish(
         view,
-        tile,
+        orb,
         selection,
         float.bundle.clone(),
         (cx + x, cy + y),
@@ -333,7 +333,7 @@ fn wire_window(
     let element = element
         .role("button")
         .label(format!("{name} on workspace {}", selection.workspace))
-        .help("Click to switch, or drag to another workspace or past the line to float it");
+        .help("Click to switch, or drag to another workspace or onto the floating windows to float it");
     if !view.live {
         return element;
     }

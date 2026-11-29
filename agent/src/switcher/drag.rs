@@ -1,7 +1,6 @@
-//! Live drag-and-drop inside the open Desk Switcher: any tile, float tile or app icon can be
-//! dragged onto another workspace's desk (tiled there) or past the dock's hairline into the
-//! Floating section (floated on its own workspace), which opens as a drop pocket while dragging
-//! when nothing floats yet. Built on Rune's `on_drag` (Down, Move, Up): a press that
+//! Live drag-and-drop inside the open Desk Switcher: any tile, float orb or app icon can be
+//! dragged onto another workspace's desk (tiled there) or onto the float orbs (floated on its own
+//! workspace), where a round glass drop orb opens while dragging when nothing floats yet. Built on Rune's `on_drag` (Down, Move, Up): a press that
 //! travels less than [`look::DRAG_SLOP`] is a click and commits as before; a drag shows a lifted
 //! Liquid Glass ghost with the app and where it would land, lights the target, and on release asks
 //! the worker to move the window while the switcher stays open on it.
@@ -124,7 +123,7 @@ impl DragState {
 }
 
 impl SwitcherOverlay {
-    /// One phase of a press on a tile, float tile or app icon whose top-left sits at `origin` in
+    /// One phase of a press on a tile, float orb or app icon whose top-left sits at `origin` in
     /// stage space; `start` is the press in the element's own points.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn drag_step(
@@ -160,12 +159,12 @@ impl SwitcherOverlay {
                 let travelled = delta.0.abs().max(delta.1.abs()) >= look::DRAG_SLOP;
                 drag.moved |= travelled && source.selection.target.is_some();
                 if drag.moved {
-                    let stage = StageLayout::build(&self.state, 0.5, true);
+                    let stage = StageLayout::build(&self.state, true);
                     let (x, y) = drag.point();
-                    // The dock is awake, so lifted, with its drop pocket open, while anything
+                    // The desk row is awake, so lifted, with its drop orb open, while anything
                     // drags.
                     let (cx, cy) = stage.canvas_origin;
-                    drag.target = stage.canvas.drop_at(x - cx, y - (cy - look::TRAY_LIFT));
+                    drag.target = stage.canvas.drop_at(x - cx, y - (cy - look::DOCK_LIFT));
                 }
             }
             Phase::Up => {

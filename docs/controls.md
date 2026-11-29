@@ -252,7 +252,7 @@ selected window. While it is open:
 | `Tab` / `⇧Tab` | Next or previous app, most recent first, at its most recent window |
 | backtick / `⇧` backtick | Next or previous window of the selected app |
 | `←` `→` or `H` `L` | The previous or next workspace (an empty one switches with no window to focus) |
-| `↓` or `J` | Into the desk dock, then the next window on the selected workspace |
+| `↓` or `J` | Into the desks, then the next window on the selected workspace |
 | `↑` or `K` | Back up to the app row |
 | `1`-`9` | That workspace |
 | `D` | Only the current workspace's windows, or every window again |
@@ -261,24 +261,27 @@ selected window. While it is open:
 | `Q` / `⇧H` | Quit or hide the selected window's app |
 | `Esc` | Close without switching |
 
-The switcher is two clear Liquid Glass pills (macOS 26 and later; the popover material before)
-that follow the system's Dark or Light appearance. The top one is laid out like macOS's own
-`⌘Tab`: one large icon per app in the order you last used them, a plain frosted square that
-springs to the selected app with dots inside it under an app with more than one window, and the
-app's name alone centred beneath. The desk dock below is one row: every workspace as a miniature
-desk under its number (several displays side by side, a wider gap apart, or stacked when they
-don't fit; portrait displays drawn upright), with app icons on plain frosted window rectangles in
-each tile's real layout geometry and a stacked deck for multi-window Fullscreen Layout workspaces.
-Past a thin vertical line at its right end, like the Dock's, sits every floating / Scratchpad
-window, each tagged with its workspace number; with none, nothing is there. The dock rests a
-little dimmed while you flick through apps and wakes under the pointer, on `↓`, or while you
-drag. A focus ring springs to the selected window or workspace, and the selected app's other
+The switcher is clear Liquid Glass (macOS 26 and later; the popover material before) that follows
+the system's Dark or Light appearance. The top pill is laid out like macOS's own `⌘Tab`: one
+large icon per app in the order you last used them, a plain frosted square that springs to the
+selected app with dots inside it under an app with more than one window, and the app's name alone
+centred beneath. Below it, in one row with no tray around it, every workspace is its own glass
+desk (several displays side by side, a wider gap apart, or stacked when they don't fit; portrait
+displays drawn upright), with app icons on calm translucent window rectangles in each tile's real
+layout geometry, set in from the desk's edges so their corners follow its corners, and a stacked
+deck for multi-window Fullscreen Layout workspaces. A small round badge in each occupied desk's
+top-left corner gives its number (solid on the desk holding the selection); an empty desk shows
+its number faintly in the middle instead. Past the last desk, each floating / Scratchpad window
+is its own round glass orb with its app's icon (one row for up to three, two rows beyond, and a
+`+N` orb once they would run past five columns); with none, nothing is there. The desks rest a
+little dimmed while you flick through apps and wake under the pointer, on `↓`, or while you
+drag. A crisp highlight springs to the selected window or workspace, and the selected app's other
 windows get a soft outline. Clicking any app, window or workspace switches straight to it without
 stealing focus, and the Workspace HUD hands off cleanly once the switcher closes.
 
-Drag a window or an app icon onto a desk to move that window there, or past the line into the
-floating windows (a `Float` pocket opens there while you drag when none float yet) to float it on
-its own workspace; dropping a floating window on a desk tiles it there. A ghost beside the pointer
+Drag a window or an app icon onto a desk to move that window there, or onto the floating windows'
+orbs (a round drop orb opens past the desks while you drag when none float yet) to float it on its
+own workspace; dropping a floating window on a desk tiles it there. A ghost beside the pointer
 names the app and where it would land, the target lights up, and the switcher stays open with the
 moved window still selected; floating or tiling needs the window's own workspace or the target on
 screen. The switcher shows only app icons and app names,

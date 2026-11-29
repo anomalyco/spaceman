@@ -1,11 +1,12 @@
-//! Non-activating `⌘Tab` Desk Switcher overlay, Two Pills: a prewarmed `KeyPolicy::None` Rune
-//! `NSPanel` whose two pills (and drag ghost) are clear Liquid Glass (`NSGlassEffectView`), Dark
-//! or Light with the system: a native-speed `⌘Tab` app pill at macOS's own proportions (one big
-//! icon per app, MRU order, window dots, one neutral springing selection square) and, below it, a
-//! desk dock: one row of miniature workspace desks (`hud::grow::scale_tile_in`) and, past a
-//! Dock-style hairline, every floating window, under a springing focus ring. Hover selects, a
-//! click commits, and any window or app icon drags onto another desk or past the hairline to
-//! float while the switcher stays open. Never shows window titles or steals keyboard focus.
+//! Non-activating `⌘Tab` Desk Switcher overlay: a prewarmed `KeyPolicy::None` Rune `NSPanel`
+//! drawn in clear Liquid Glass (`NSGlassEffectView`), Dark or Light with the system: a
+//! native-speed `⌘Tab` app pill at macOS's own proportions (one big icon per app, MRU order,
+//! window dots, one neutral springing selection square) and, below it, one row of separate glass
+//! desk capsules (miniature windows straight on the glass via `hud::grow::scale_tile_in`, a
+//! concentric corner badge on each occupied desk) and one round glass orb per floating window,
+//! under a springing focus ring. Hover selects, a click commits, and any window or app icon drags
+//! onto another desk or onto the orbs to float while the switcher stays open. Never shows window
+//! titles or steals keyboard focus.
 
 mod backdrop;
 mod cards;
@@ -42,13 +43,14 @@ use crate::{
 
 /// Generous fixed panel size, centred on the active display (still below a 1440 × 900 laptop
 /// screen so hidden prewarming never affects Mission Control Space thumbnails, while keeping the
-/// GPU swapchain warm for < 4 ms reveals). Wide enough for ten full 128 pt apps (1,382 pt) and
-/// tall enough that the pill sits at its exact centre with a desk row and its shadow below.
+/// GPU swapchain warm for < 4 ms reveals). Wide enough for ten full 128 pt apps (1,382 pt) or the
+/// widest desk row and its orbs with their shadows, and tall enough that the pill sits at its
+/// exact centre with the desks and their shadows below.
 const PANEL_SIZE: (f32, f32) = (1440.0, 760.0);
 /// Native Liquid Glass views the panel may host: the pill, every desk capsule, every float orb
 /// and the drag ghost.
 const MAX_GLASS: usize = 32;
-/// What each pill's Core Animation shadow needs past its edge (14 pt drop, 32 pt blur).
+/// What each glass surface's Core Animation shadow needs past its edge (14 pt drop, 32 pt blur).
 const SHADOW_REACH: f32 = 48.0;
 /// Brief fade (>= 33 ms) so AppKit marks the panel visible before Rune's occlusion check runs
 /// (avoiding its 250 ms retry), while the stage's own entrance spring carries the motion.
@@ -63,7 +65,7 @@ const FRESH_MS: u64 = 16;
 pub enum SwitcherAction {
     Hover(UiSwitcherSelection),
     Commit(UiSwitcherSelection),
-    /// A window dropped on a desk or the Floating section; the switcher stays open.
+    /// A window dropped on a desk or the float orbs; the switcher stays open.
     Drop(UiSwitcherDrop),
 }
 
@@ -76,8 +78,8 @@ pub(super) struct SwitcherOverlay {
     shown: bool,
     fresh: bool,
     hovered: Option<UiSwitcherSelection>,
-    /// The pointer is over the desk dock, which wakes it.
-    tray_hovered: bool,
+    /// The pointer is over the desk row, which wakes it.
+    dock_hovered: bool,
     drag: Option<drag::DragState>,
     icons: Icons,
     names: HashMap<String, String>,
@@ -93,7 +95,7 @@ impl SwitcherOverlay {
             shown: false,
             fresh: true,
             hovered: None,
-            tray_hovered: false,
+            dock_hovered: false,
             drag: None,
             icons: Icons::new(),
             names: HashMap::new(),
@@ -136,8 +138,8 @@ impl SwitcherOverlay {
         }
     }
 
-    pub(super) fn on_tray_hover(&mut self, inside: bool) {
-        self.tray_hovered = inside && self.shown;
+    pub(super) fn on_dock_hover(&mut self, inside: bool) {
+        self.dock_hovered = inside && self.shown;
     }
 
     pub(super) fn on_click(&mut self, selection: UiSwitcherSelection) {
@@ -146,7 +148,7 @@ impl SwitcherOverlay {
         }
         self.shown = false;
         self.hovered = None;
-        self.tray_hovered = false;
+        self.dock_hovered = false;
         self.drag = None;
         if let Some(handle) = &self.handle {
             handle.fade_out(LEAVE_FADE);
@@ -236,7 +238,7 @@ impl SwitcherDriver {
             inner.handle.update(move |overlay, _| {
                 overlay.shown = false;
                 overlay.hovered = None;
-                overlay.tray_hovered = false;
+                overlay.dock_hovered = false;
                 overlay.drag = None;
                 if let Some(handle) = &overlay.handle {
                     handle.fade_out(LEAVE_FADE);
@@ -377,14 +379,14 @@ fn overlay_view(overlay: &SwitcherOverlay, cx: &mut Cx<SwitcherOverlay>) -> El {
         hair,
         pal: look::Palette::new(cx.system_dark()),
         live: true,
-        tray_hovered: overlay.tray_hovered,
+        dock_hovered: overlay.dock_hovered,
         drag: overlay.drag.as_ref(),
         room: PANEL_SIZE.1 - 2.0 * SHADOW_REACH,
     };
     let content = (overlay.shown || !overlay.state.snapshot.displays.is_empty())
         .then(|| cards::render_stage(&view));
-    // While dragging, the whole panel takes the pointer, so crossing the gap between the pills
-    // (or their shadows) never drops the drag to the window below.
+    // While dragging, the whole panel takes the pointer, so crossing the air between the pill,
+    // the desks and the orbs (or their shadows) never drops the drag to the window below.
     let capture = overlay.dragging().then(|| {
         rune::el()
             .key("switcher-drag-capture")
