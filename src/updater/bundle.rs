@@ -8,12 +8,12 @@
 //! staging folder until the next launch removes it. A read-only or translocated
 //! location never stages an update; it is offered as a download instead.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 const BUNDLE_ID: &str = "anomaly.spaceman";
 const TEAM_ID: &str = "5NZ4Q7NXJ4";
@@ -107,38 +107,61 @@ fn unpack(archive: &Path, staging: &Path) -> Result<PathBuf, String> {
     Ok(staging.join(APP))
 }
 
-/// Checks the bundle's identifier, code signature against `requirement`, and
+/// Checks the bundle's code signature against `requirement`, its identifier, and its
 /// signing team before anything runs from it.
 fn verify_bundle(bundle: &Path, requirement: &str, team: Option<&str>) -> Result<(), String> {
-    let output = Command::new("/usr/libexec/PlistBuddy")
-        .args(["-c", "Print :CFBundleIdentifier"])
-        .arg(bundle.join("Contents/Info.plist"))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("couldn't run PlistBuddy: {error}"))?;
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != BUNDLE_ID {
-        return Err(format!("the update is not {BUNDLE_ID}"));
-    }
-    let output = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(format!("-R={}", requirement.trim()))
-        .arg(bundle)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("couldn't run codesign: {error}"))?;
+    verify_bundle_with(bundle, requirement, team, &mut |program, args| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+    })
+}
+
+/// [`verify_bundle`] with the tool runner passed in. The signature is checked first:
+/// `--strict` seals `Contents/Info.plist`, so `PlistBuddy` only ever reads a plist the
+/// signature vouches for, never one an unsigned or tampered bundle supplies.
+fn verify_bundle_with(
+    bundle: &Path,
+    requirement: &str,
+    team: Option<&str>,
+    run: &mut dyn FnMut(&str, &[OsString]) -> std::io::Result<Output>,
+) -> Result<(), String> {
+    let output = run(
+        "/usr/bin/codesign",
+        &[
+            "--verify".into(),
+            "--deep".into(),
+            "--strict".into(),
+            format!("-R={}", requirement.trim()).into(),
+            bundle.into(),
+        ],
+    )
+    .map_err(|error| format!("couldn't run codesign: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "the update's code signature is not Anomaly's notarized Developer ID: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
+    let output = run(
+        "/usr/libexec/PlistBuddy",
+        &[
+            "-c".into(),
+            "Print :CFBundleIdentifier".into(),
+            bundle.join("Contents/Info.plist").into(),
+        ],
+    )
+    .map_err(|error| format!("couldn't run PlistBuddy: {error}"))?;
+    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != BUNDLE_ID {
+        return Err(format!("the update is not {BUNDLE_ID}"));
+    }
     if let Some(team) = team {
-        let output = Command::new("/usr/bin/codesign")
-            .args(["--display", "--verbose=2"])
-            .arg(bundle)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("couldn't run codesign: {error}"))?;
+        let output = run(
+            "/usr/bin/codesign",
+            &["--display".into(), "--verbose=2".into(), bundle.into()],
+        )
+        .map_err(|error| format!("couldn't run codesign: {error}"))?;
         let expected = format!("TeamIdentifier={team}");
         if !String::from_utf8_lossy(&output.stderr)
             .lines()
@@ -301,6 +324,56 @@ mod tests {
         fs::write(app.join(EXECUTABLE), b"tampered").unwrap();
         assert!(verify_bundle(&app, identifier, None).is_err());
         drop(fs::remove_dir_all(root));
+    }
+
+    /// Runs nothing: records the tool and its first argument, and answers `code` and `stdout`.
+    fn record(
+        calls: &std::cell::RefCell<Vec<String>>,
+        program: &str,
+        args: &[OsString],
+        code: i32,
+    ) -> std::io::Result<Output> {
+        use std::os::unix::process::ExitStatusExt;
+        let first = args.first().map(|arg| arg.to_string_lossy().into_owned());
+        calls
+            .borrow_mut()
+            .push(format!("{program} {}", first.unwrap_or_default()));
+        Ok(Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: BUNDLE_ID.as_bytes().to_vec(),
+            stderr: format!("TeamIdentifier={TEAM_ID}").into_bytes(),
+        })
+    }
+
+    #[test]
+    fn the_signature_is_verified_before_the_plist_is_read() {
+        let bundle = Path::new("/nonexistent/Spaceman.app");
+        let calls = std::cell::RefCell::new(Vec::new());
+        verify_bundle_with(bundle, REQUIREMENT, Some(TEAM_ID), &mut |program, args| {
+            record(&calls, program, args, 0)
+        })
+        .unwrap();
+        assert_eq!(
+            calls.take(),
+            [
+                "/usr/bin/codesign --verify",
+                "/usr/libexec/PlistBuddy -c",
+                "/usr/bin/codesign --display",
+            ]
+        );
+
+        // A bad signature stops before anything reads the bundle's own plist.
+        let error = verify_bundle_with(bundle, REQUIREMENT, Some(TEAM_ID), &mut |program, args| {
+            record(
+                &calls,
+                program,
+                args,
+                i32::from(program == "/usr/bin/codesign"),
+            )
+        })
+        .unwrap_err();
+        assert!(error.contains("code signature"), "{error}");
+        assert_eq!(calls.take(), ["/usr/bin/codesign --verify"]);
     }
 
     #[test]

@@ -130,6 +130,11 @@ This file is the current engineering contract. README and `docs/` describe curre
   metadata back in memory if persistence fails.
 - Pause, quit, restart-for-install, hotkey failure, and worker failure must favor restoration. Never
   recommend deleting `parked-windows.json` as the first recovery step.
+- Every exit's restoration is bounded: quit and AppKit termination retry for 15 s, then exit with
+  the unrestored records still in `parked-windows.json` (at once if the worker is gone); restart
+  and Install & restart cancel after 45 s and keep running (`src/app/app_loop/exit.rs`,
+  `restart.rs`). A damaged `parked-windows.json` that is still a JSON array keeps its valid
+  entries and quarantines the rest to a `0600` `parked-windows.corrupt*.json` before rewriting.
 - `workspace-state.json` must validate before restoration. Invalid config/state may be ignored so
   parked recovery can proceed; malformed parked state must not be silently discarded.
 - Persist workspace/layout mutations atomically. Keep backward migration only for actual persisted

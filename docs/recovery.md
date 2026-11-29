@@ -19,8 +19,11 @@ the only record of where an off-screen window belongs.
 4. Wait for `pgrep -x spaceman-agent` to return no process.
 5. Check that formerly hidden windows are visible before changing state files.
 
-Pause and quit retry failed restorations. Do not kill the process while the menu says `Restoring
-windows` unless it is irrecoverably stuck.
+Pause retries failed restorations until they succeed. Quit (and a macOS logout, restart or
+shutdown) retries for 15 s, then exits with whatever is still parked left in
+`parked-windows.json`; reopening Spaceman restores it. So a finished quit alone does not prove
+every window came back: pause first and wait for `paused` when that matters. Do not kill the
+process while the menu says `Restoring windows` unless it is irrecoverably stuck.
 
 ## After A Crash
 
@@ -38,6 +41,11 @@ park and persisting its new workspace ownership. A failed or unconfirmed recover
 and prevents automatic reconciliation until a retry succeeds. Then use `spaceman ctl pause` if the
 goal is to return all windows and stop tiling. If Accessibility permission or startup hotkey
 registration is unavailable, startup remains paused and attempts to restore all parked windows.
+
+If `parked-windows.json` is damaged but still a JSON array, startup keeps every entry that still
+reads, restores those windows, and moves the rest to `parked-windows.corrupt.json` (mode `0600`;
+an existing one is never replaced, the next is `parked-windows.corrupt.2.json`), with a line in
+`agent.log`. A file that isn't a JSON array at all stops startup and is left as it is.
 
 If the app will not stay open, preserve a copy of the whole state directory before manual diagnosis:
 

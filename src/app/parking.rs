@@ -1,7 +1,9 @@
 use super::*;
 
 mod restore;
+mod salvage;
 mod table;
+pub(super) use salvage::load_parked_file;
 pub(super) use table::{ParkRecord, ParkTable};
 
 /// Accessibility lookups fail transiently, notably right after Spaceman or an

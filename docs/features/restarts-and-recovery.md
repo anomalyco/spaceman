@@ -18,12 +18,21 @@ Pause / auto-pause on built-in display / quit / update / macOS termination   // 
 │   └── Accessibility says "gone" but the window server still lists it -> entry kept, retried
 │       for as long as it lasts (a window on another macOS desktop restores once that desktop
 │       is shown); only the window server dropping it or its app quitting retires the entry
-└── Restoration fails -> exit blocked, menu shows "Restoring windows · N failed", retries
+├── Restoration fails -> menu shows "Restoring windows · N failed", retries every second
+│   ├── pause: retries until it succeeds
+│   ├── quit / macOS termination: exits after 15 s (5 s more for a restore still running),
+│   │   logs it, and leaves the rest in parked-windows.json to restore at the next launch;
+│   │   a logout is never held forever
+│   │   (a logout during a quit joins it rather than being cancelled)
+│   └── Install & restart: cancels the update after 45 s and keeps running (see below)
+└── Worker gone -> quit / macOS termination exit at once, parked-windows.json kept for next
+    launch; restart and update stay blocked ("Exit blocked · restoration unavailable")
 
 Install & restart (in-app update)                          // recover.update
 ├── Update downloaded and verified first (size, SHA-256, anomaly.spaceman, Developer ID, team)
 ├── Same exit as quit: tiling stops, every parked window restored
 ├── Only after restoration fully succeeds -> signature re-checked, bundles swapped, relaunch
+├── Restoration not done after 45 s -> update cancelled, no swap or relaunch, tiling resumes
 └── Install fails after restoration -> Spaceman keeps running, tiling resumes, menu says why
 
 Quit with an update ready                                  // recover.update
@@ -42,6 +51,9 @@ Install & restart (development updater)                    // recover.dev-update
 Crash or hard kill                                         // recover.crash
 ├── Next launch, valid state   -> parked windows reveal as their workspaces become visible
 ├── Next launch, invalid/missing state -> every parked window restored first
+├── parked-windows.json damaged but still a JSON array -> valid entries kept and restored, the
+│   rest moved to parked-windows.corrupt.json (0600, never overwritten), logged; anything else
+│   is refused and left untouched
 └── Parked entry with no owner -> restored before automatic tiling resumes
 
 Placement recall (reboot, fresh start, or app relaunch)     // recover.memory
@@ -104,8 +116,15 @@ See [Recovery](../recovery.md) for the safe manual procedure; never delete `park
   no desktop windows or installed app are touched.
 - Unit, `src/app/app_loop/restart.rs` and `src/app/tests/dispatch.rs`: `ctl restart` cancels
   restoration after its 45 s deadline (both while waiting to retry and while a restore is in flight)
-  and resumes automatic tiling (or stays paused when started paused), without cancelling `Quit`,
-  `Terminate`, or `Update`.
+  and resumes automatic tiling (or stays paused when started paused); Install & restart cancels
+  the same way; `Quit` and `Terminate` are left to the quit deadline.
+- Unit, `src/app/app_loop/exit.rs`: `Quit` and `Terminate` exit after their 15 s deadline,
+  give a restore in flight 5 s more, exit at once when the worker is gone, and never apply to
+  restart or update. `src/termination.rs`: a second `applicationShouldTerminate:` after
+  termination was granted terminates now.
+- Unit, `src/app/parking/salvage.rs`: a damaged `parked-windows.json` keeps its valid entries,
+  quarantines the rest to a `0600` file without replacing an earlier one, and a file that isn't a
+  JSON array is refused unchanged.
 
 - Unit, `src/status_item.rs`, `src/macos/displays.rs`, `src/app/app_loop/builtin_display.rs`, `src/cli/tests/builtin_display.rs`, `agent/src/hud/tests.rs`, `agent/src/panes/general.rs`:
   dimmed paused menu bar glyph and full-brightness restoration on resume; `CGDisplayIsBuiltin`

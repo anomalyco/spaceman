@@ -332,9 +332,12 @@ notch, or by a menu-bar manager): `Pause & restore windows` (shown while tiling)
 `Pause Tiling` does, and `Quit` what `Quit Spaceman` does.
 
 Pausing, quitting, and external macOS termination requests restore parked windows before completing.
-Restoration retries are visible in the menu status. Installing an update uses the same restoration
+Restoration retries are visible in the menu status. A quit or termination stops retrying after 15 s
+and exits, leaving the windows still parked in `parked-windows.json` for the next launch, so
+logging out never hangs on a window that won't move. Installing an update uses the same restoration
 gate: Spaceman swaps in the new bundle and relaunches only after every parked window is restored and
-its recovery metadata is durably removed. If the install then fails, Spaceman keeps running and
+its recovery metadata is durably removed; if that takes longer than 45 s the update is cancelled
+and Spaceman keeps running. If the install then fails, Spaceman keeps running and
 resumes tiling. Quitting with an update ready installs it the same way, after the restore, for the
 next launch. `Settings > General > Updates` shows the running version and the updater's state,
 and picks the release channel (`Stable` or `Dev`, `[settings] update_channel`, default `Stable`).

@@ -74,6 +74,10 @@ impl MainThreadAgent {
         while let Ok(action) = self.actions.try_recv() {
             if self.exit_intent.is_some() {
                 match action {
+                    // A logout during a quit joins it: the quit exits anyway, within its deadline.
+                    Action::Terminate if self.exit_intent == Some(ExitIntent::Quit) => {
+                        self.exit_intent = Some(ExitIntent::Terminate);
+                    }
                     Action::Terminate => termination::cancel_pending(),
                     Action::Hotkey(id) => self.input.refuse_hotkey(id, "Spaceman is quitting"),
                     _ => {}
@@ -223,8 +227,13 @@ impl MainThreadAgent {
                     permission_guide::close();
                     let was_automatic = self.automatic;
                     self.resume_after_update = intent == ExitIntent::Update && was_automatic;
-                    self.pending_restart = (intent == ExitIntent::Restart)
-                        .then(|| restart::PendingRestart::new(Instant::now(), was_automatic));
+                    let now = Instant::now();
+                    // Restart and update cancel at their deadline; quit and terminate exit.
+                    self.pending_restart =
+                        matches!(intent, ExitIntent::Restart | ExitIntent::Update)
+                            .then(|| restart::PendingRestart::new(now, was_automatic));
+                    self.pending_quit = matches!(intent, ExitIntent::Quit | ExitIntent::Terminate)
+                        .then(|| exit::PendingQuit::new(now));
                     self.exit_intent = Some(intent);
                     self.stop_automatic_and_restore(RestoreKind::Restore);
                     if self.worker.is_busy() {

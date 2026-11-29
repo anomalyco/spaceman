@@ -8,6 +8,7 @@ mod builtin_display;
 mod command_tab;
 mod controls;
 mod dispatch;
+mod exit;
 mod hover;
 mod input;
 mod live_shortcuts;
@@ -103,6 +104,7 @@ pub struct MainThreadAgent {
     return_from_settings: permission_guide::ReturnFromSettings,
     exit_intent: Option<ExitIntent>,
     pending_restart: Option<restart::PendingRestart>,
+    pending_quit: Option<exit::PendingQuit>,
     next_restore_retry: Option<Instant>,
     active_workspaces: Vec<WorkspaceId>,
     last_error: Option<String>,
@@ -227,6 +229,7 @@ impl MainThreadAgent {
             return_from_settings: permission_guide::ReturnFromSettings::default(),
             exit_intent: None,
             pending_restart: None,
+            pending_quit: None,
             next_restore_retry: None,
             active_workspaces: init.scope.initial_workspaces().to_vec(),
             last_error: hotkey_error,
@@ -470,7 +473,11 @@ impl MainThreadAgent {
     }
 
     pub fn tick(&mut self) -> TickOutcome {
-        self.check_restart_deadline(Instant::now());
+        let now = Instant::now();
+        self.check_restart_deadline(now);
+        if let Some(outcome) = self.check_quit_deadline(now) {
+            return outcome;
+        }
         if let Some(outcome) = self.drain_results() {
             return outcome;
         }
@@ -549,42 +556,6 @@ impl MainThreadAgent {
         self.ui_dirty = true;
         self.worker.request_restore(kind);
         status_item::set_automatic(false);
-    }
-
-    fn cancel_unavailable_exit(&mut self) {
-        self.pending_restart = None;
-        self.resume_after_update = false;
-        if self.exit_intent.take() == Some(ExitIntent::Terminate) {
-            termination::cancel_pending();
-        }
-        self.last_error = Some("Exit blocked because window restoration is unavailable".into());
-        self.ui_dirty = true;
-        status_item::set_status("Exit blocked · restoration unavailable");
-    }
-
-    /// Quitting with an update ready installs it for the next launch. Called
-    /// only once every parked window is restored; a failure never holds the quit.
-    fn install_update_on_quit(&self) {
-        match self.updater.install_on_quit() {
-            Some(Ok(version)) => log_event!("update {version} installed; it starts next launch"),
-            Some(Err(error)) => log_event!("update install at quit failed: {error}"),
-            None => {}
-        }
-    }
-
-    /// The update couldn't be installed after windows were restored: stay
-    /// running and resume tiling as it was.
-    fn update_failed(&mut self, error: &str) {
-        log_event!("update install failed: {error}");
-        self.worker.finish_restore();
-        self.exit_intent = None;
-        let message = format!("{UPDATE_FAILED_PREFIX}{error}");
-        self.last_error = Some(message.clone());
-        self.ui_dirty = true;
-        status_item::set_status(&message);
-        if std::mem::take(&mut self.resume_after_update) {
-            self.pending_automatic_start = true;
-        }
     }
 
     pub(super) fn clear_update_failed_error(&mut self) {

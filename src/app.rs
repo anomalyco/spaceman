@@ -735,7 +735,7 @@ pub fn allow_immediate_termination() {
 }
 
 pub fn finish_appkit_termination() {
-    termination::reply(true);
+    termination::finish();
 }
 
 #[cfg(test)]

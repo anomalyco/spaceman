@@ -503,8 +503,7 @@ fn workspace_state_path() -> Option<PathBuf> {
 
 pub(super) fn load_parked() -> Result<HashMap<crate::PhysicalWindowId, crate::Rect>, String> {
     let path = parked_path().ok_or("HOME is unavailable")?;
-    load_json::<ParkedWindows>(&path, "parked-window")
-        .map(|parked| parked.map_or_else(HashMap::new, |parked| parked.0))
+    super::parking::load_parked_file(&path)
 }
 
 fn persist_parked(parked: &HashMap<crate::PhysicalWindowId, crate::Rect>) -> Result<(), String> {

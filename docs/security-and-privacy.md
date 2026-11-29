@@ -42,10 +42,10 @@ HTTPS with the system's TLS and trusted roots and no redirects. The only thing a
 the install is `User-Agent: spaceman/<channel>/<version>` (the channel and version the build was
 released as), plus `If-None-Match` with the manifest's last ETag and `Range` to resume an
 interrupted download. A newer release's zip is downloaded only
-from `https://anoma.ly/release/spaceman/files/`, and is used only once its size and SHA-256 match the
-manifest and the `Spaceman.app` inside it is `anomaly.spaceman`, passes
-`codesign --verify --deep --strict` against Anomaly's notarized Developer ID requirement
-(`app/update-requirement.txt`), and carries team `5NZ4Q7NXJ4`. Automatic installation is off: the
+from `https://anoma.ly/release/spaceman/files/`, and is used only once its size (at most 256 MiB) and SHA-256 match the
+manifest and the `Spaceman.app` inside it passes `codesign --verify --deep --strict` against
+Anomaly's notarized Developer ID requirement (`app/update-requirement.txt`; checked before its
+`Info.plist` is read), is `anomaly.spaceman`, and carries team `5NZ4Q7NXJ4`. Automatic installation is off: the
 update waits for `Install & restart` or a quit, either of which restores every parked window before
 the bundle is swapped (`renamex_np`); only `Install & restart` relaunches. Downloads, the install's
 rollout bucket (a random 0–99 that never leaves the Mac) and `installed.json` (which release the

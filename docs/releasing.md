@@ -75,11 +75,13 @@ launch, then hourly (every 15 minutes on dev) and on `Check for Updates...`. The
 `[settings] update_channel` (`stable` by default, or `dev`), picked in `Settings > General > Updates`.
 When the channel's current release isn't the running build, it downloads the `macos-arm64` target
 (only from `https://anoma.ly/release/spaceman/files/`, no redirects), checks its size and SHA-256
-against the manifest, unpacks it beside the installed bundle as `.Spaceman-update-<version>-<sha>`,
-and requires exactly `Spaceman.app`, bundle ID `anomaly.spaceman`, `codesign --verify --deep --strict`
-against `app/update-requirement.txt` (Anomaly's Developer ID, notarized) and `TeamIdentifier=5NZ4Q7NXJ4`.
+against the manifest (which may declare at most 256 MiB), unpacks it beside the installed bundle as `.Spaceman-update-<version>-<sha>`,
+and requires exactly `Spaceman.app`, `codesign --verify --deep --strict` against
+`app/update-requirement.txt` (Anomaly's Developer ID, notarized), checked before anything reads the
+bundle's `Info.plist`, then bundle ID `anomaly.spaceman` and `TeamIdentifier=5NZ4Q7NXJ4`.
 `Install & restart` (Settings sidebar, `General > Updates`, or the menu) then runs the same exit as
-quit: tiling stops and every parked window is restored, and only once restoration fully succeeds
+quit: tiling stops and every parked window is restored (or, after 45 s, the update is cancelled and
+Spaceman keeps running), and only once restoration fully succeeds
 does Spaceman check the signature again, swap the bundles in one `renamex_np(RENAME_SWAP)` and open
 the new one after it exits. Quitting (or restarting, or a macOS logout) with an update ready installs
 it the same way after the restore, without relaunching; the next launch runs it. The next launch

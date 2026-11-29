@@ -216,8 +216,9 @@ spaceman displays
 
 ## Recover Or Remove
 
-Use `spaceman ctl pause` or `spaceman ctl quit` and wait for `spaceman ctl status` or process exit to
-confirm that restoration completed **before** removing the app or state. Do not delete
+Use `spaceman ctl pause` and wait for `spaceman ctl status` to report `paused` to confirm that
+restoration completed **before** removing the app or state. A quit that can't restore every window
+within 15 s still exits, leaving the rest in `parked-windows.json` for the next launch. Do not delete
 `parked-windows.json` as an early troubleshooting step: it records where off-screen parked windows
 must return.
 
