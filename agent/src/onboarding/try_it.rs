@@ -172,6 +172,7 @@ fn on_input(ui: &mut Ui, event: &PhysicalInput, tx: &mut Tx) -> bool {
             mods,
             pressed: true,
             repeat,
+            ..
         } => {
             let Some(mv) = asked(ui, key, mods) else {
                 return false;

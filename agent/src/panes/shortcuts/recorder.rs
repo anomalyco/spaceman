@@ -389,6 +389,7 @@ pub fn on_input(ui: &mut Ui, event: &PhysicalInput) -> bool {
             mods,
             pressed: true,
             repeat: false,
+            ..
         } => {
             let outcome = press(key, mods, layout_character);
             record(ui, id, outcome);

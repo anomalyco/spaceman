@@ -51,6 +51,8 @@ impl Tour {
                 mods,
                 pressed: true,
                 repeat: false,
+                text: None,
+                consumed_mods: Mods::default(),
             });
         });
         self.run.rec.frames - 1
@@ -223,12 +225,16 @@ fn only_the_keyboard_makes_a_move() {
             mods: option_shift(),
             pressed: true,
             repeat: true,
+            text: None,
+            consumed_mods: Mods::default(),
         });
         rt.physical_input(PhysicalInput::Key {
             key: PhysicalKeyCode::Space,
             mods: option_shift(),
             pressed: false,
             repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
         });
     });
     assert_eq!(tour.demo().mode(0), Mode::Floated);

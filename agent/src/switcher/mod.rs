@@ -45,6 +45,9 @@ use crate::{
 /// GPU swapchain warm for < 4 ms reveals). Wide enough for ten full 128 pt apps (1,382 pt) and
 /// tall enough that the pill sits at its exact centre with a desk row and its shadow below.
 const PANEL_SIZE: (f32, f32) = (1440.0, 760.0);
+/// Native Liquid Glass views the panel may host: the pill, every desk capsule, every float orb
+/// and the drag ghost.
+const MAX_GLASS: usize = 32;
 /// What each pill's Core Animation shadow needs past its edge (14 pt drop, 32 pt blur).
 const SHADOW_REACH: f32 = 48.0;
 /// Brief fade (>= 33 ms) so AppKit marks the panel visible before Rune's occlusion check runs
@@ -190,6 +193,9 @@ pub fn install<S: 'static>(
     })
     // Blend in sRGB, as Core Animation does, so the frost over Liquid Glass reads as a CALayer's.
     .srgb_blend(true)
+    // Every desk and float orb is its own NSGlassEffectView: lift Rune's default cap of 4, past
+    // which desks would silently fall back to flat fills.
+    .max_native_materials(MAX_GLASS)
     .animate_reveal()
     .poll(overlay_poll);
 
