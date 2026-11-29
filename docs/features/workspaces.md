@@ -268,12 +268,15 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 │   after it otherwise, refused when neither shows; the switcher stays open
 │   (src/app/switcher.rs switcher_place)
 └── Desk Switcher UI (agent/src/switcher/): prewarmed KeyPolicy::None non-activating Rune NSPanel
-    driven by UiNews::switcher; two pills: an MRU app row (pill.rs: icon-tinted pedestal on a
+    driven by UiNews::switcher; two Liquid Glass pills and drag ghost (look.rs: SystemMaterial::Glass
+    live, backdrop blur in Playground, Dark/Light Palette from Cx::system_dark, sRGB blending):
+    an MRU app row (pill.rs: icon-tinted glass selection lens on a
     critically damped spring, window pips, name label) and a desk tray (cards.rs, layout.rs:
     miniature desks via hud::grow::scale_tile_in, landscape and portrait screens, Display N
     labels, Fullscreen stack decks, Float Shelves, springing focus ring, same-app glow); drag
     ghost and drop targets (drag.rs); pointer hover & click-to-commit, zero window titles, and
-    clean Workspace HUD handoff. Playground scenes in stage.rs, layout tests in tests.rs
+    clean Workspace HUD handoff. Playground scenes in stage.rs (switcher-light* force Light),
+    layout tests in tests.rs
 
 Focus follows                                              // ws.focus-follow
 ├── Focusing a window that lives on a hidden workspace (Dock, Cmd+Tab, notification)

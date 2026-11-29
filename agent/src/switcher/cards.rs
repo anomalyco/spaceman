@@ -2,8 +2,8 @@
 //! desk tray of miniature workspace cards (`hud::grow::scale_tile_in`), each with its Float
 //! Shelf, under one critically damped springing focus ring. The tray's contents rest at
 //! [`look::TRAY_REST_OPACITY`] while Tab flicks through apps and wake (full strength, a
-//! [`look::TRAY_LIFT`] lift) under the pointer, from the arrow keys or while dragging; its glass
-//! stays opaque so a bright page behind never greys it. No footer, never a window title.
+//! [`look::TRAY_LIFT`] lift) under the pointer, from the arrow keys or while dragging; both pills
+//! are Liquid Glass ([`look::glass`]). No footer, never a window title.
 //! Shared between the live overlay and Playground scenes.
 
 use std::collections::HashMap;
@@ -40,6 +40,8 @@ pub struct StageView<'a> {
     pub names: &'a HashMap<String, String>,
     pub tints: &'a HashMap<String, [f32; 3]>,
     pub hair: f32,
+    /// Dark or Light appearance.
+    pub pal: look::Palette,
     pub live: bool,
     /// The pointer is over the tray.
     pub tray_hovered: bool,
@@ -111,6 +113,8 @@ fn render_tray(view: &StageView<'_>, stage: &StageLayout) -> El {
         el().key("switcher-tray").absolute(x, y).size(w, h),
         look::TRAY_RADIUS,
         view.hair,
+        view.pal,
+        view.live,
     )
     .offset(0.0, -view.tray_lift())
     .offset_motion(look::WAKE);
@@ -181,22 +185,29 @@ fn display_label(view: &StageView<'_>, display: &DisplayLayout, (x, y): (f32, f3
         .h(look::DISPLAY_LABEL_H)
         .gap(6.0)
         .center_y()
-        .child(display_glyph(view.hair, display.portrait, here))
+        .child(display_glyph(view, display.portrait, here))
         .child(
             text(format!("Display {}", display.number))
                 .key(format!("display-name-{}", display.number))
                 .font(look::display_label_style())
-                .color(if here { look::quiet() } else { look::faint() }),
+                .color(if here {
+                    view.pal.quiet()
+                } else {
+                    view.pal.faint()
+                }),
         )
         .label(format!("Display {}, {shape}", display.number))
 }
 
 /// A tiny monitor outline, on its side for a portrait display.
-fn display_glyph(hair: f32, portrait: bool, bright: bool) -> El {
+fn display_glyph(view: &StageView<'_>, portrait: bool, bright: bool) -> El {
     let (w, h) = if portrait { (7.0, 10.0) } else { (11.0, 7.5) };
     el().size(w, h)
         .radius(1.5)
-        .border(hair.max(1.0), look::white(if bright { 0.62 } else { 0.38 }))
+        .border(
+            view.hair.max(1.0),
+            view.pal.ink(if bright { 0.62 } else { 0.38 }),
+        )
         .a11y_hidden()
 }
 
@@ -222,15 +233,16 @@ fn desk_card(
             .size(sw, sh),
         look::SCREEN_RADIUS,
         view.hair,
+        view.pal,
         selected_here || card.visible,
     )
     .opacity(opacity)
     .opacity_motion(look::HOVER);
     if hot {
         screen = screen
-            .fill(look::white(0.07))
-            .border(1.5, look::white(0.62))
-            .outline(3.0, 1.0, look::white(0.10));
+            .fill(view.pal.ink(0.07))
+            .border(1.5, view.pal.ink(0.62))
+            .outline(3.0, 1.0, view.pal.ink(0.10));
     }
     if matches!(card.content, super::layout::CardContent::Empty) {
         let selection = UiSwitcherSelection {
@@ -248,7 +260,7 @@ fn desk_card(
                 .absolute((sw - 5.0) / 2.0 - view.hair, (sh - 5.0) / 2.0 - view.hair)
                 .size(5.0, 5.0)
                 .radius(2.5)
-                .fill(look::white(if selected_here { 0.55 } else { 0.20 })),
+                .fill(view.pal.ink(if selected_here { 0.55 } else { 0.22 })),
         );
     }
     parts.push(screen);
@@ -261,12 +273,15 @@ fn desk_card(
                 .size(fw, fh),
             look::SHELF_RADIUS,
             view.hair,
+            view.pal,
             false,
         )
         .opacity(opacity)
         .a11y_hidden();
         if hot {
-            shelf = shelf.fill(look::white(0.08)).border(1.5, look::white(0.62));
+            shelf = shelf
+                .fill(view.pal.ink(0.08))
+                .border(1.5, view.pal.ink(0.62));
         }
         parts.push(shelf);
     }
@@ -287,20 +302,29 @@ fn header(
     current: Option<WorkspaceId>,
 ) -> El {
     let ws = card.workspace;
+    let pal = view.pal;
+    // In Dark, every number sits on a dark etched chip, so it stays legible where the glass
+    // greys over a bright page.
     let (fill, ink) = if selected_here {
-        (look::text(), look::ink_on_bright())
+        (pal.solid(), pal.on_solid())
     } else if card.visible {
-        (look::white(0.14), look::text())
+        (pal.pick(look::black(0.36), pal.ink(0.10)), pal.text())
     } else {
-        (look::white(0.06), look::quiet())
+        (pal.pick(look::black(0.24), pal.ink(0.0)), pal.quiet())
+    };
+    let rim = if card.visible && !selected_here {
+        pal.pick(look::white(0.16), pal.ink(0.08))
+    } else {
+        look::white(0.0)
     };
     let badge = row()
         .key(format!("ws-badge-{ws}"))
         .h(18.0)
         .min_w(20.0)
         .px(6.0)
-        .radius(6.0)
+        .radius(9.0)
         .fill(fill)
+        .border(view.hair, rim)
         .center()
         .child(
             text(ws.to_string())
@@ -315,19 +339,11 @@ fn header(
             text("Only this desk")
                 .key(format!("ws-only-{ws}"))
                 .font(look::whisper_style())
-                .color(look::quiet()),
+                .color(pal.quiet()),
         );
     }
     if card.fullscreen && !view.dragging() {
-        cues = cues.child(tiles::fullscreen_glyph(view.hair, selected_here));
-    }
-    if card.visible && !view.dragging() {
-        cues = cues.child(
-            el().key(format!("ws-vis-{ws}"))
-                .size(5.0, 5.0)
-                .radius(2.5)
-                .fill(look::white(if selected_here { 0.85 } else { 0.50 })),
-        );
+        cues = cues.child(tiles::fullscreen_glyph(view, selected_here));
     }
     row()
         .key(format!("ws-head-{ws}"))
@@ -343,18 +359,22 @@ fn header(
 /// The header's Float drop pill, only while dragging: floats the window on this desk.
 fn float_drop(view: &StageView<'_>, card: &CardLayout, hot: bool) -> El {
     let [x, y, w, h] = card.float_drop;
-    let ink = if hot {
-        look::ink_on_bright()
-    } else {
-        look::quiet()
-    };
+    let pal = view.pal;
+    let ink = if hot { pal.on_solid() } else { pal.quiet() };
     let mut pill = row()
         .key(format!("float-drop-{}", card.workspace))
         .absolute(x, y)
         .size(w, h)
         .radius(h / 2.0)
-        .fill(if hot { look::text() } else { look::black(0.22) })
-        .border(view.hair, look::white(if hot { 0.0 } else { 0.14 }))
+        .fill(if hot { pal.solid() } else { pal.well() })
+        .border(
+            view.hair,
+            if hot {
+                look::white(0.0)
+            } else {
+                pal.well_rim(true)
+            },
+        )
         .center()
         .gap(4.0)
         .transition(Transition::opacity().springs(SETTLE))
@@ -386,15 +406,16 @@ fn focus_ring(view: &StageView<'_>, ring: RingTarget, selection: UiSwitcherSelec
         .absolute(ring.x - outset, ring.y - outset)
         .size(ring.w + 2.0 * outset, ring.h + 2.0 * outset)
         .radius(ring.radius + outset)
-        .border(look::RING_STROKE, look::ring_stroke())
+        .continuous_corners()
+        .border(look::RING_STROKE, view.pal.ring())
         .box_shadow(Shadow {
-            blur: 12.0,
-            color: look::white(0.20),
+            blur: view.pal.pick(12.0, 6.0),
+            color: view.pal.pick(look::white(0.22), look::black(0.10)),
             ..Shadow::default()
         })
         .box_shadow(Shadow {
             spread: 1.0,
-            color: look::black(0.30),
+            color: view.pal.pick(look::black(0.30), look::white(0.75)),
             ..Shadow::default()
         })
         .opacity(if view.dragging() { 0.0 } else { 1.0 })
@@ -464,12 +485,13 @@ pub(super) fn app_icon(icons: &Icons, bundle: &str, size: f32) -> El {
                 .map(String::from)
                 .unwrap_or_default();
             base.radius(size * 0.24)
-                .fill(look::white(0.16))
+                .continuous_corners()
+                .fill(rune::oklch(0.62, 0.02, 255.0))
                 .center()
                 .child(
                     text(initial)
                         .font(rune::TextStyle::new((size * 0.58).max(7.0), 600.0))
-                        .color(look::text()),
+                        .color(look::white(0.95)),
                 )
         }
     }

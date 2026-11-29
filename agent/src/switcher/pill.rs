@@ -1,6 +1,7 @@
-//! The top pill: a native-speed `⌘Tab` capsule with one icon per app in MRU order, window pips
-//! under the apps with more than one, a lit pedestal that springs behind the selected app with
-//! its icon's tint, and the app's name riding under it (never a window title). Also the stage
+//! The top pill: a native-speed `⌘Tab` Liquid Glass capsule with one icon per app in MRU order,
+//! window pips under the apps with more than one, a frosted glass selection lens that springs
+//! behind the selected app kissed with its icon's tint, and the app's name riding under it (never
+//! a window title). Also the stage
 //! geometry that floats the desk tray [`look::PILL_GAP`] below.
 
 use rune::{Cursor, El, Shadow, el, row, text};
@@ -149,6 +150,8 @@ pub fn render_pill(view: &StageView<'_>, stage: &StageLayout) -> El {
             .size(layout.width, layout.height),
         look::PILL_RADIUS,
         view.hair,
+        view.pal,
+        view.live,
     );
     if view.live {
         pill = pill.hit();
@@ -157,7 +160,7 @@ pub fn render_pill(view: &StageView<'_>, stage: &StageLayout) -> El {
     for (index, app) in view.state.apps.iter().enumerate() {
         pill = pill.child(cell(view, stage, index, app, selected == Some(index)));
     }
-    pill.child(label(view, &layout, selected))
+    pill.children(label(view, &layout, selected))
 }
 
 fn pedestal(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> El {
@@ -168,23 +171,35 @@ fn pedestal(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) 
         .and_then(|app| app.bundle.as_deref());
     let tint = look::tint(view.tints, bundle);
     let lit = selected.is_some();
+    let pal = view.pal;
+    let (top, bottom) = pal.pick(
+        (look::white(0.24), look::white(0.10)),
+        (look::white(0.80), look::white(0.46)),
+    );
     let mut pedestal = el()
         .key("switcher-pedestal")
         .absolute(x, y)
         .size(w, h)
         .radius(look::PEDESTAL_RADIUS)
         .continuous_corners()
-        .fill(look::white(0.10))
-        .gradient(look::white(0.13), look::white(0.03))
+        .fill(bottom)
+        .gradient(top, bottom)
         .radial_gradient(
-            [0.5, 1.12],
-            [w * 0.62, h * 0.62],
-            [(0.0, tint.alpha(0.42)), (1.0, tint.alpha(0.0))],
+            [0.5, 1.1],
+            [w * 0.66, h * 0.6],
+            [
+                (0.0, tint.alpha(pal.pick(0.34, 0.30))),
+                (1.0, tint.alpha(0.0)),
+            ],
         )
-        .border_gradient(view.hair, look::white(0.44), look::white(0.10))
+        .border_gradient(
+            view.hair,
+            pal.pick(look::white(0.58), look::white(1.0)),
+            pal.pick(look::white(0.12), look::black(0.06)),
+        )
         .box_shadow(Shadow {
             y: 1.0,
-            color: look::white(0.22),
+            color: pal.pick(look::white(0.30), look::white(0.95)),
             inset: true,
             ..Shadow::default()
         })
@@ -192,15 +207,15 @@ fn pedestal(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) 
             y: 8.0,
             blur: 22.0,
             spread: -6.0,
-            color: tint.alpha(0.40),
+            color: tint.alpha(pal.pick(0.34, 0.26)),
             ..Shadow::default()
         })
-        .box_shadow(Shadow {
-            y: 2.0,
-            blur: 6.0,
-            color: look::black(0.25),
-            ..Shadow::default()
-        })
+        .box_shadow(Shadow::core_animation(
+            0.0,
+            1.0,
+            2.5,
+            look::black(pal.pick(0.22, 0.10)),
+        ))
         .opacity(match (lit, view.drag.is_some()) {
             (false, _) => 0.0,
             (true, true) => 0.4,
@@ -306,12 +321,12 @@ fn pips(view: &StageView<'_>, layout: &PillLayout, app: &UiSwitcherApp, on: bool
                 )
                 .size(look::PIP, look::PIP)
                 .radius(look::PIP / 2.0)
-                .fill(look::white(if bright {
-                    1.0
+                .fill(view.pal.ink(if bright {
+                    view.pal.pick(1.0, 0.85)
                 } else if on {
                     0.55
                 } else {
-                    0.34
+                    0.36
                 }))
                 .scale(if bright { 1.25 } else { 1.0 })
                 .scale_motion(look::HOVER)
@@ -336,13 +351,31 @@ pub fn text_width(text: &str, size: f32, weight: f32) -> f32 {
     em * size * (1.0 + (weight - 500.0).max(0.0) / 2000.0)
 }
 
-fn label(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> El {
+fn label(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> Vec<El> {
     let (name, meta) = label_text(view);
     let mut text_w = text_width(&name, 13.0, 600.0);
     if let Some(meta) = meta {
         text_w += 5.0 + text_width(&format!("· {meta}"), 13.0, 460.0);
     }
     let [x, w] = layout.label(selected, text_w);
+    // A feathered backing under the name: dark in Dark, light in Light, invisible where the
+    // glass already contrasts and just enough where it greys over the opposite extreme.
+    let (sw, sh) = (w + 36.0, look::LABEL_H + 10.0);
+    let backing = view.pal.pick(look::black(0.34), look::white(0.42));
+    let mut scrim = el()
+        .key("switcher-name-scrim")
+        .absolute(x - 18.0, look::PILL_PAD_TOP + look::PEDESTAL_H - 5.0)
+        .size(sw, sh)
+        .radial_gradient(
+            [0.5, 0.5],
+            [sw / 2.0, sh / 2.0],
+            [
+                (0.0, backing),
+                (0.55, backing.alpha(backing.a * 0.6)),
+                (1.0, backing.alpha(0.0)),
+            ],
+        )
+        .a11y_hidden();
     let mut line = row()
         .key("switcher-name")
         .absolute(x, look::PILL_PAD_TOP + look::PEDESTAL_H)
@@ -353,7 +386,7 @@ fn label(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> 
             text(name)
                 .key("switcher-name-app")
                 .font(look::app_label_style())
-                .color(look::text())
+                .color(view.pal.text())
                 .shrink()
                 .truncate(),
         );
@@ -362,13 +395,14 @@ fn label(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> 
             text(format!("· {meta}"))
                 .key("switcher-name-meta")
                 .font(look::app_label_meta_style())
-                .color(look::quiet()),
+                .color(view.pal.quiet()),
         );
     }
     if !view.still && !view.fresh {
         line = line.motion(look::PEDESTAL);
+        scrim = scrim.motion(look::PEDESTAL);
     }
-    line
+    vec![scrim, line]
 }
 
 /// The app's name and what kind of window is selected (`Floating`, `Fullscreen`), or the

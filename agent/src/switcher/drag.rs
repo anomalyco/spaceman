@@ -2,7 +2,7 @@
 //! can be dragged onto another workspace's desk (tiled there) or onto a Float Shelf or header
 //! Float pill (floated there). Built on Rune's `on_drag` (Down, Move, Up): a press that
 //! travels less than [`look::DRAG_SLOP`] is a click and commits as before; a drag shows a lifted
-//! glass ghost with the app and where it would land, lights the target, and on release asks
+//! Liquid Glass ghost with the app and where it would land, lights the target, and on release asks
 //! the worker to move the window while the switcher stays open on it.
 
 use rune::{Cursor, Drag, El, Phase, Shadow, col, row, text};
@@ -221,6 +221,7 @@ pub fn ghost(view: &StageView<'_>, drag: &DragState, stage_w: f32) -> El {
         |bundle| app_icon(view.icons, bundle, look::GHOST_ICON),
     );
     let hot = drag.target.is_some() && drag.drop().is_some();
+    let pal = view.pal;
     let ghost = row()
         .key("switcher-ghost")
         .absolute(gx, y + look::GHOST_OFFSET * 0.6)
@@ -230,6 +231,16 @@ pub fn ghost(view: &StageView<'_>, drag: &DragState, stage_w: f32) -> El {
         .gap(10.0)
         .center_y()
         .cursor(Cursor::Grabbing)
+        .a11y_hidden()
+        .raise();
+    look::glass(ghost, look::GHOST_RADIUS, view.hair, pal, view.live)
+        .box_shadow(Shadow {
+            y: 6.0,
+            blur: 28.0,
+            spread: -6.0,
+            color: tint.alpha(pal.pick(0.42, 0.30)),
+            ..Shadow::default()
+        })
         .child(icon.key("switcher-ghost-icon"))
         .child(
             col()
@@ -239,22 +250,13 @@ pub fn ghost(view: &StageView<'_>, drag: &DragState, stage_w: f32) -> El {
                     text(name)
                         .key("switcher-ghost-name")
                         .font(look::ghost_title_style())
-                        .color(look::text()),
+                        .color(pal.text()),
                 )
                 .child(
                     text(label)
                         .key("switcher-ghost-label")
                         .font(look::ghost_meta_style())
-                        .color(if hot { look::text() } else { look::quiet() }),
+                        .color(if hot { pal.text() } else { pal.quiet() }),
                 ),
         )
-        .a11y_hidden()
-        .raise();
-    look::glass(ghost, look::GHOST_RADIUS, view.hair).box_shadow(Shadow {
-        y: 6.0,
-        blur: 28.0,
-        spread: -6.0,
-        color: tint.alpha(0.42),
-        ..Shadow::default()
-    })
 }

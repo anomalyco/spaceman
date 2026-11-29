@@ -1,4 +1,4 @@
-//! The tray's miniature windows: split tiles with a little depth (a lit gradient body, a title
+//! The tray's miniature windows: frosted translucent window sheets (a top-edge highlight, a title
 //! strip with traffic lights when there's room, a soft drop shadow), Fullscreen stack decks,
 //! and Float Shelf chips. The selected window lights up in its app's tint and the app's other
 //! windows glow softly, so every place the app lives reads at a glance. Each is keyed by its
@@ -16,8 +16,9 @@ use super::{
 };
 
 /// Minimal geometric icon representing Fullscreen Layout (stacked outer + inner frame).
-pub(super) fn fullscreen_glyph(hair: f32, bright: bool) -> El {
-    let color = look::white(if bright { 0.72 } else { 0.40 });
+pub(super) fn fullscreen_glyph(view: &StageView<'_>, bright: bool) -> El {
+    let hair = view.hair;
+    let color = view.pal.ink(if bright { 0.72 } else { 0.42 });
     el().key("fs-glyph")
         .size(11.0, 8.0)
         .radius(2.0)
@@ -127,41 +128,46 @@ fn tile_key(ws: WorkspaceId, slot: u64, window: Option<u32>) -> String {
 }
 
 /// The paint for a window's body: neutral, its app's tint lit, or a sibling's soft glow.
-fn body(element: El, lit: Lit, tint: Color, hair: f32, radius: f32) -> El {
+fn body(element: El, lit: Lit, tint: Color, pal: look::Palette, hair: f32, radius: f32) -> El {
+    let (top, bottom) = pal.sheet();
     let element = element
         .radius(radius)
         .continuous_corners()
-        .fill(look::tile_bottom())
+        .fill(bottom)
         .box_shadow(Shadow {
             y: hair.max(0.5),
-            color: look::white(0.10),
+            color: pal.sheet_light(),
             inset: true,
             ..Shadow::default()
         })
-        .box_shadow(look::tile_drop());
+        .box_shadow(pal.sheet_drop());
     match lit {
-        Lit::Selected => element
-            .gradient(tint.alpha(0.44), tint.alpha(0.20))
-            .border(hair.max(1.0), tint.mix(Color::WHITE, 0.55).alpha(0.80))
-            .box_shadow(Shadow {
-                y: 3.0,
-                blur: 16.0,
-                spread: -2.0,
-                color: tint.alpha(0.50),
-                ..Shadow::default()
-            }),
-        Lit::Sibling => element
-            .gradient(tint.alpha(0.16), tint.alpha(0.06))
-            .border(1.25, tint.alpha(0.70))
-            .box_shadow(Shadow {
-                blur: 12.0,
-                spread: -3.0,
-                color: tint.alpha(0.40),
-                ..Shadow::default()
-            }),
-        Lit::Plain => element
-            .gradient(look::tile_top(), look::tile_bottom())
-            .border(hair, look::white(0.11)),
+        Lit::Selected => {
+            let (wash_top, wash_bottom, rim) = pal.lit(tint);
+            element
+                .gradient(wash_top, wash_bottom)
+                .border(hair.max(1.0), rim)
+                .box_shadow(Shadow {
+                    y: 3.0,
+                    blur: 16.0,
+                    spread: -2.0,
+                    color: tint.alpha(pal.pick(0.50, 0.38)),
+                    ..Shadow::default()
+                })
+        }
+        Lit::Sibling => {
+            let (wash_top, wash_bottom, rim) = pal.sibling(tint);
+            element
+                .gradient(wash_top, wash_bottom)
+                .border(1.25, rim)
+                .box_shadow(Shadow {
+                    blur: 12.0,
+                    spread: -3.0,
+                    color: tint.alpha(pal.pick(0.40, 0.30)),
+                    ..Shadow::default()
+                })
+        }
+        Lit::Plain => element.gradient(top, bottom).border(hair, pal.sheet_rim()),
     }
 }
 
@@ -191,12 +197,13 @@ fn tile_el(
         el().key(key.clone()).absolute(x, y).size(w, h),
         lit,
         tint,
+        view.pal,
         view.hair,
         radius,
     );
     let bar = !chip && h >= look::TILE_BAR_MIN_H && w >= 30.0;
     if bar {
-        tile_el = tile_el.child(title_strip(&key, w, lit == Lit::Selected));
+        tile_el = tile_el.child(title_strip(view.pal, &key, w, lit == Lit::Selected));
     }
     if let Some(bundle) = bundle {
         let room = if bar { h - look::TILE_BAR_H } else { h };
@@ -227,7 +234,7 @@ fn tile_el(
                 .absolute((w - 4.0) / 2.0, h - 7.0)
                 .size(4.0, 4.0)
                 .radius(2.0)
-                .fill(look::white(0.70)),
+                .fill(view.pal.ink(0.70)),
         );
     }
     let lifted = view.drag.is_some_and(|drag| drag.lifts(selection));
@@ -258,7 +265,7 @@ fn tile_el(
 }
 
 /// A miniature title bar: a lit strip with three traffic lights, coloured when selected.
-fn title_strip(key: &str, w: f32, selected: bool) -> El {
+fn title_strip(pal: look::Palette, key: &str, w: f32, selected: bool) -> El {
     let lights = [
         oklch(0.68, 0.19, 25.0),
         oklch(0.83, 0.16, 85.0),
@@ -267,10 +274,10 @@ fn title_strip(key: &str, w: f32, selected: bool) -> El {
     el().key(format!("{key}-bar"))
         .absolute(0.0, 0.0)
         .size(w, look::TILE_BAR_H)
-        .fill(look::white(0.045))
+        .fill(pal.pick(look::white(0.05), look::white(0.50)))
         .box_shadow(Shadow {
             y: 0.5,
-            color: look::black(0.28),
+            color: look::black(pal.pick(0.24, 0.07)),
             ..Shadow::default()
         })
         .children(lights.into_iter().enumerate().map(|(index, color)| {
@@ -278,7 +285,7 @@ fn title_strip(key: &str, w: f32, selected: bool) -> El {
                 .absolute(4.0 + index as f32 * 4.5, 2.25)
                 .size(2.5, 2.5)
                 .radius(1.25)
-                .fill(if selected { color } else { look::white(0.22) })
+                .fill(if selected { color } else { pal.ink(0.22) })
         }))
         .a11y_hidden()
 }
@@ -306,7 +313,7 @@ fn deck(
         .absolute(hx + 10.0, hy - 3.5)
         .size((hw - 20.0).max(16.0), 2.0)
         .radius(1.0)
-        .fill(look::white(0.14))
+        .fill(view.pal.ink(0.16))
         .opacity(opacity);
     let bundle = hero_chip.and_then(|chip| chip.bundle.as_deref());
     let lit = hero_chip.map_or(Lit::Plain, |chip| lit(view, slot_of(chip), bundle));
@@ -316,6 +323,7 @@ fn deck(
             .size(hw, hh),
         lit,
         look::tint(view.tints, bundle),
+        view.pal,
         view.hair,
         look::TILE_RADIUS,
     )
@@ -352,12 +360,10 @@ fn chip_el(
         el().key(key.clone()).absolute(x, y).size(w, h),
         lit,
         look::tint(view.tints, bundle),
+        view.pal,
         view.hair,
         look::CHIP_RADIUS,
     );
-    if lit == Lit::Plain {
-        chip = chip.gradient(oklch(0.39, 0.009, 255.0), oklch(0.31, 0.009, 255.0));
-    }
     if let Some(bundle) = bundle {
         chip = chip.child(
             row()
@@ -373,7 +379,7 @@ fn chip_el(
                 .absolute(w - 6.0, 2.5)
                 .size(3.5, 3.5)
                 .radius(1.75)
-                .fill(look::white(0.75)),
+                .fill(view.pal.ink(0.75)),
         );
     }
     let lifted = view.drag.is_some_and(|drag| drag.lifts(selection));

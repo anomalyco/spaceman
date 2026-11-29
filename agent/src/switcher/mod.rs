@@ -1,5 +1,6 @@
 //! Non-activating `⌘Tab` Desk Switcher overlay, Two Pills: a prewarmed `KeyPolicy::None` Rune
-//! `NSPanel` with a native-speed `⌘Tab` app pill (one icon per app, MRU order, window pips, a
+//! `NSPanel` whose two pills (and drag ghost) are Liquid Glass (`NSGlassEffectView`), Dark or
+//! Light with the system, with a native-speed `⌘Tab` app pill (one icon per app, MRU order, window pips, a
 //! springing lit pedestal) and, below it, a detached desk tray of miniature workspace cards
 //! (`hud::grow::scale_tile_in`) with Float Shelves and a springing focus ring. Hover selects,
 //! a click commits, and any window or app icon drags onto another desk or shelf while the
@@ -184,6 +185,8 @@ pub fn install<S: 'static>(
         prewarm,
         ..Default::default()
     })
+    // Blend in sRGB, as Core Animation does, so the frost over Liquid Glass reads as a CALayer's.
+    .srgb_blend(true)
     .animate_reveal()
     .poll(overlay_poll);
 
@@ -365,6 +368,7 @@ fn overlay_view(overlay: &SwitcherOverlay, cx: &mut Cx<SwitcherOverlay>) -> El {
         names: &overlay.names,
         tints: &overlay.tints,
         hair,
+        pal: look::Palette::new(cx.system_dark()),
         live: true,
         tray_hovered: overlay.tray_hovered,
         drag: overlay.drag.as_ref(),

@@ -64,7 +64,12 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         ));
     }
     if let Some(preview) = &ui.switcher_preview {
-        layer.push(switcher::stage(preview, p.hair, cx.is_reduced_motion()));
+        layer.push(switcher::stage(
+            preview,
+            p.hair,
+            cx.system_dark(),
+            cx.is_reduced_motion(),
+        ));
     }
     rune_kit::root(window, layer)
 }

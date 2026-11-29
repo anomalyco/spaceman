@@ -261,13 +261,15 @@ selected window. While it is open:
 | `Q` / `⇧H` | Quit or hide the selected window's app |
 | `Esc` | Close without switching |
 
-The switcher is two obsidian pills. The top one holds one icon per app in the order you last used
-them, dots under an app with more than one window, and a lit pedestal tinted from the app's icon
-that springs to the selected app, its name beneath (`Calculator · Floating`). The desk tray below
+The switcher is two Liquid Glass pills (macOS 26 and later; the popover material before) that
+follow the system's Dark or Light appearance. The top one holds one icon per app in the order you
+last used them, dots under an app with more than one window, and a frosted glass selection lens
+tinted from the app's icon that springs to the selected app, its name beneath
+(`Calculator · Floating`). The desk tray below
 shows every workspace as a miniature desk (side by side, or stacked under `Display 1`, `Display 2`,
 … labels when several displays hold windows, portrait displays drawn upright), with app icons in
-each tile's real layout geometry, a stacked deck for multi-window Fullscreen Layout workspaces,
-and a recessed Float Shelf of floating / Scratchpad window chips under a desk that has them. The
+each tile's real layout geometry on frosted window sheets in etched glass wells, a stacked deck for
+multi-window Fullscreen Layout workspaces, and a recessed Float Shelf of floating / Scratchpad window chips under a desk that has them. The
 tray rests dimmed while you flick through apps and wakes under the pointer, on `↓`, or while you
 drag. A focus ring springs to the selected tile, chip or workspace, and the selected app's other
 windows glow. Clicking any app, tile, chip or workspace switches straight to it without stealing
