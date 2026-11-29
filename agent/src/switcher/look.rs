@@ -202,18 +202,6 @@ impl Palette {
         )
     }
 
-    /// The whisper of tint over live Liquid Glass, top and bottom: the native view does the
-    /// rest.
-    fn frost(self) -> (Color, Color) {
-        self.pick(
-            (
-                oklch(0.20, 0.010, HUE).alpha(0.03),
-                oklch(0.18, 0.010, HUE).alpha(0.08),
-            ),
-            (Color::WHITE.alpha(0.08), Color::WHITE.alpha(0.16)),
-        )
-    }
-
     /// What Liquid Glass lays over its blur, for renders without the native view.
     fn glass_stand_in(self) -> Color {
         self.pick(
@@ -377,29 +365,27 @@ pub fn glass(surface: El, radius: f32, hair: f32, pal: Palette, live: bool) -> E
             32.0,
             black(pal.pick(0.32, 0.14)),
         ));
-    let (surface, (top, bottom)) = if live {
-        (surface.system_material(SystemMaterial::Glass), pal.frost())
-    } else {
-        (
-            surface.backdrop_blur(GLASS_BLUR).fill(pal.glass_stand_in()),
-            (white(0.0), white(0.0)),
+    if live {
+        // Let macOS's native NSGlassEffectView draw its own refractive rim, specular edge, and
+        // vibrancy without a synthetic border or tint fighting it.
+        return surface.system_material(SystemMaterial::Glass);
+    }
+    surface
+        .backdrop_blur(GLASS_BLUR)
+        .fill(pal.glass_stand_in())
+        .child(
+            el().key("glass-rim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(radius)
+                .continuous_corners()
+                .border_gradient(hair, rim_top, rim_bottom)
+                .outline(hair, 0.0, pal.edge())
+                .box_shadow(Shadow {
+                    y: 1.0,
+                    color: pal.catchlight(),
+                    inset: true,
+                    ..Shadow::default()
+                })
+                .a11y_hidden(),
         )
-    };
-    surface.child(
-        el().key("glass-rim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .radius(radius)
-            .continuous_corners()
-            .fill(bottom)
-            .gradient(top, bottom)
-            .border_gradient(hair, rim_top, rim_bottom)
-            .outline(hair, 0.0, pal.edge())
-            .box_shadow(Shadow {
-                y: 1.0,
-                color: pal.catchlight(),
-                inset: true,
-                ..Shadow::default()
-            })
-            .a11y_hidden(),
-    )
 }
