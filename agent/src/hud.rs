@@ -11,7 +11,7 @@ pub(crate) mod grow;
 mod icons;
 mod menu;
 #[cfg(test)]
-mod motion_tests;
+pub(crate) mod motion_tests;
 mod pill;
 mod stage;
 #[cfg(test)]

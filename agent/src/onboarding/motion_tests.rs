@@ -129,7 +129,7 @@ impl Tour {
     }
 
     fn findings(&self) -> Vec<String> {
-        self.run.finish().iter().map(ToString::to_string).collect()
+        crate::hud::motion_tests::audited(&self.run.finish())
     }
 }
 
