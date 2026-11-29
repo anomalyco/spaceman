@@ -82,6 +82,11 @@ const GROUPS: [(&str, &str, &[Lab]); 4] = [
                 "Four-finger swipe",
                 "Swipe with 4 fingers to switch workspaces, leaving 3 to macOS",
             ),
+            (
+                LabFeature::CommandTab,
+                "⌘Tab switcher",
+                "⌘Tab goes to windows on every workspace, most recent first",
+            ),
         ],
     ),
     (

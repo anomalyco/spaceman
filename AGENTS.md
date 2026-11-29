@@ -76,6 +76,11 @@ This file is the current engineering contract. README and `docs/` describe curre
   fake port and clock in `src/input_supervisor/tests.rs`.
 - `src/macos.rs`, `src/macos/`: Accessibility/Core Graphics observation and writes, display
   discovery, native event monitor, and native handle cache.
+- `src/switcher.rs`, `src/app/app_loop/command_tab.rs`, `src/input_supervisor/symbolic_guard.rs`,
+  `src/macos/symbolic_hotkeys.rs`, `src/macos/switcher_tap.rs`, `src/hotkeys/command_tab.rs`:
+  `[labs] command_tab` — the pure `⌘Tab` session, the main thread's hold on `⌘Tab`, the
+  `pipe()`-EOF watchdog guard (`spaceman-agent --symbolic-hotkey-watchdog`), SkyLight's symbolic
+  hotkeys, the HID tap that is on only while the switcher shows, and Carbon `⌘Tab`.
 - `src/observation.rs`, `src/model.rs`, `src/reconcile.rs`: immutable observations, stable logical slots,
   and conservative physical-window reconciliation.
 - `src/workspace.rs`, `src/runtime.rs`, `src/layout_tree.rs`, `src/layout_tree/`, `src/navigation.rs`:
@@ -144,7 +149,10 @@ This file is the current engineering contract. README and `docs/` describe curre
 - Keep `control.sock` and `control.lock` at mode `0600`, bound under the user's Application Support
   directory, with bounded requests and single-agent locking.
 - Treat `_AXUIElementGetWindow` as private, optional, dynamically resolved compatibility risk. Do not
-  expand private API usage casually or claim Mac App Store support.
+  expand private API usage casually or claim Mac App Store support. SkyLight's
+  `CGSSetSymbolicHotKeyEnabled`/`CGSIsSymbolicHotKeyEnabled` (`src/macos/symbolic_hotkeys.rs`) are the
+  same kind of risk: only `SymbolicHotKeyGuard` turns the Dock's `⌘Tab` off, and only after its
+  watchdog says it is ready; never turn a symbolic hotkey off in tests or on a desk Mac.
 
 ## Thread And FFI Invariants
 

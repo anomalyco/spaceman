@@ -723,6 +723,13 @@ fn preview_mode() -> bool {
 }
 
 fn main() {
+    // The ⌘Tab switcher Lab's watchdog: no app, no window, only a wait for the agent to end.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some(spaceman::macos::symbolic_hotkeys::WATCHDOG_FLAG)
+    {
+        spaceman::macos::symbolic_hotkeys::run_watchdog();
+        return;
+    }
     if preview_mode() {
         base_app().run();
         return;

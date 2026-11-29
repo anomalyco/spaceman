@@ -582,6 +582,7 @@ fn doctor_reports_secure_input_counts_and_live_state() {
         secure_input: "active (pid 812, 1Password)".into(),
         modifier_immune: Some(false),
         paused_bindings: 2,
+        command_tab: "active (watchdog pid 9102)".into(),
     };
     let report = summarize_with_input(&lines, 0, base + 100_000, 0, &live);
     assert!(
@@ -596,6 +597,10 @@ fn doctor_reports_secure_input_counts_and_live_state() {
         report.contains("  bindings_paused_by_secure_input: 2 "),
         "{report}"
     );
+    assert!(
+        report.contains("  symbolic_cmd_tab_override: active (watchdog pid 9102)\n"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -608,9 +613,14 @@ fn doctor_shows_live_input_with_an_empty_journal_and_hides_the_section_otherwise
         secure_input: "off".into(),
         modifier_immune: Some(true),
         paused_bindings: 0,
+        command_tab: "off".into(),
     };
     let report = summarize_with_input(&[], 0, 10, 0, &live);
     assert!(report.contains("  secure_input: off\n"), "{report}");
+    assert!(
+        report.contains("  symbolic_cmd_tab_override: off\n"),
+        "{report}"
+    );
     assert!(
         report.contains("  modifier_secure_input_immune: true ("),
         "{report}"

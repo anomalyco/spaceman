@@ -17,6 +17,7 @@
 mod delivery;
 mod hold;
 pub(crate) mod secure_input;
+pub(crate) mod symbolic_guard;
 #[cfg(test)]
 mod tests;
 
@@ -289,6 +290,8 @@ impl<P: InputPort> InputSupervisor<P> {
                 self.option_down(now, modifiers);
                 None
             }
+            // The ⌘Tab switcher's, handled beside the supervisor.
+            KeyEvent::CommandUp => None,
             KeyEvent::TapDisabled(reason) => {
                 self.tap_disabled(now, reason);
                 None

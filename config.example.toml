@@ -163,6 +163,9 @@ monitor = "main"
 # window_overlay = true dims the window under the pointer while Option+Shift is
 # held on its own and shows a card on it: float, pin, Fullscreen Layout, swap and
 # send-to-workspace buttons that act on that window without focusing it.
+# command_tab = true gives Command+Tab to Spaceman while tiling runs: a quick press
+# goes to the previous window on any workspace; native Command+Tab comes back the
+# moment Spaceman pauses, quits or crashes (spaceman ctl restore-command-tab, too).
 #
 # [labs]
 # scratchpad = false
@@ -180,3 +183,4 @@ monitor = "main"
 # menu_bar_icon_style = false
 # focus_follows_mouse = false
 # window_overlay = false
+# command_tab = false

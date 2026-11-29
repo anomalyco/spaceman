@@ -5,6 +5,7 @@ use super::*;
 mod actions;
 mod automatic;
 mod builtin_display;
+mod command_tab;
 mod controls;
 mod dispatch;
 mod hover;
@@ -50,6 +51,8 @@ pub(super) struct AppLoopInit {
     pub(super) focus_follows_mouse: bool,
     /// `[labs] window_overlay` as loaded at startup; the config probe keeps it current.
     pub(super) window_overlay: bool,
+    /// `[labs] command_tab` as loaded at startup; the config probe keeps it current.
+    pub(super) command_tab: bool,
     /// `settings.pause_on_builtin_display` as loaded at startup; the config probe keeps it current.
     pub(super) pause_on_builtin_display: bool,
     pub(super) trusted: bool,
@@ -64,6 +67,7 @@ pub(super) struct AppLoopInit {
 pub struct MainThreadAgent {
     actions: Receiver<Action>,
     actions_sender: Sender<Action>,
+    hotkey_wake: HotkeyWake,
     worker: WorkerDispatch,
     results: Receiver<WorkerResult>,
     cancelled: Arc<AtomicBool>,
@@ -86,6 +90,8 @@ pub struct MainThreadAgent {
     hover: hover::HoverTracker,
     /// What the worker read for the Window overlay Lab.
     window_overlay: window_overlay::WindowOverlay,
+    /// The `⌘Tab` switcher Lab: Spaceman's hold on `⌘Tab` and the session under way.
+    command_tab: command_tab::CommandTab,
     pause_on_builtin_display: bool,
     builtin_display: builtin_display::BuiltinDisplayPolicy,
     last_display_topology_check: Instant,
@@ -153,7 +159,7 @@ impl MainThreadAgent {
                 .should_start_auto_paused(init.pause_on_builtin_display, initial_topology);
         let port = input::CarbonPort::new(
             init.actions_sender.clone(),
-            init.hotkey_wake,
+            Arc::clone(&init.hotkey_wake),
             init.bridge.clone(),
         );
         let mut input = input::Input::new(
@@ -191,6 +197,7 @@ impl MainThreadAgent {
         let mut agent = Self {
             actions: init.actions,
             actions_sender: init.actions_sender,
+            hotkey_wake: init.hotkey_wake,
             worker,
             results: init.results,
             cancelled: init.cancelled,
@@ -208,6 +215,7 @@ impl MainThreadAgent {
             focus_follows_mouse: init.focus_follows_mouse,
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
+            command_tab: command_tab::CommandTab::new(init.command_tab),
             pause_on_builtin_display: init.pause_on_builtin_display,
             builtin_display,
             last_display_topology_check: Instant::now(),
@@ -338,6 +346,7 @@ impl MainThreadAgent {
                     self.cancelled.store(false, Ordering::Release);
                     self.latest_debug = Some(*debug);
                     self.bridge.publish_switcher(*switcher);
+                    self.refresh_switcher();
                     // Newer input routinely cancels background work; only
                     // genuine failures are worth a log line.
                     if let Err(error) = &result
@@ -469,6 +478,7 @@ impl MainThreadAgent {
         self.drain_controls();
         self.drain_actions();
         self.tick_input();
+        self.tick_command_tab();
 
         if self.worker.is_restoring()
             && !self.worker.is_busy()
@@ -532,6 +542,7 @@ impl MainThreadAgent {
         self.builtin_display.clear_auto_pause();
         self.cancelled.store(true, Ordering::Release);
         self.release_hotkeys();
+        self.sync_command_tab();
         self.pending_inputs.clear();
         self.retile_before_input = false;
         self.gesture_tracker.clear();
@@ -662,6 +673,9 @@ impl MainThreadAgent {
                     }
                     if let Some(on) = probe.window_overlay {
                         self.input.set_overlay_lab(on);
+                    }
+                    if let Some(on) = probe.command_tab {
+                        self.set_command_tab_lab(on);
                     }
                     if let Some(on) = probe.pause_on_builtin_display {
                         self.set_pause_on_builtin_display(on);

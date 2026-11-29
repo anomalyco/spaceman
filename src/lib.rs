@@ -45,6 +45,7 @@ pub mod state_file;
 #[allow(unsafe_code)]
 mod status_item;
 pub mod swipe;
+pub mod switcher;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod termination;

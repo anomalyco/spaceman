@@ -38,6 +38,8 @@ impl MainThreadAgent {
     pub fn hold_hotkeys(&mut self, recording: bool, practicing: bool) {
         let upkeep = self.input.hold(Instant::now(), recording, practicing);
         self.upkeep(upkeep);
+        // A hold gives ⌘Tab back to macOS too, so the recorder and the tour hear it.
+        self.sync_command_tab();
     }
 
     /// Whether the previous table still runs after the saved one was rejected: tiling is on and

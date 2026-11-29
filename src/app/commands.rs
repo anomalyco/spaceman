@@ -30,6 +30,7 @@ impl CommandOrigin {
         match action {
             WorkerAction::SwitchWorkspace(_)
             | WorkerAction::SwitchTarget { .. }
+            | WorkerAction::SwitcherBring { .. }
             | WorkerAction::WorkspaceBackAndForth
             | WorkerAction::MoveWorkspaceToDisplay(_)
             | WorkerAction::CycleFocus

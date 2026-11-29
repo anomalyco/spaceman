@@ -24,7 +24,7 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(6);
 
-pub const COMMAND_USAGE: &str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restart|quit";
+pub const COMMAND_USAGE: &str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Command {
@@ -40,6 +40,8 @@ pub(crate) enum Command {
     Resume,
     Restart,
     Quit,
+    /// Give native `⌘Tab` back, whatever the `⌘Tab` switcher Lab says.
+    RestoreCommandTab,
 }
 
 pub(crate) struct Request {
@@ -214,6 +216,7 @@ fn parse_line(line: &str) -> Result<Command, String> {
         ["resume"] => return Ok(Command::Resume),
         ["restart"] => return Ok(Command::Restart),
         ["quit"] => return Ok(Command::Quit),
+        ["restore-command-tab"] => return Ok(Command::RestoreCommandTab),
         ["switch", target] => match WorkspaceStep::parse(target) {
             Some(step) => WorkerAction::StepWorkspace(step),
             None => WorkerAction::SwitchWorkspace(WorkspaceId::parse(target)?),

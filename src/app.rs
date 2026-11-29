@@ -76,8 +76,8 @@ pub use bridge::{
     UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
-    UiSwitcherDisplay, UiSwitcherFloat, UiSwitcherSnapshot, UiSwitcherTile, UiSwitcherWindow,
-    UiSwitcherWorkspace,
+    UiSwitcherDisplay, UiSwitcherFloat, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState,
+    UiSwitcherTile, UiSwitcherWindow, UiSwitcherWorkspace,
 };
 pub use window_overlay::{
     UiWindowOverlay, UiWindowOverlayDisplay, UiWindowOverlayWindow, UiWindowOverlayWorkspace,
@@ -250,6 +250,12 @@ pub(crate) enum Action {
     /// What the passive key tap heard: an Option chord, Option going down (heard even under
     /// Secure Event Input), or macOS turning the tap off.
     Key(crate::macos::KeyEvent),
+    /// Carbon delivered `⌘Tab` (`backward`: `⌘⇧Tab`) for the `⌘Tab` switcher Lab.
+    CommandTab {
+        backward: bool,
+    },
+    /// What the `⌘Tab` switcher's scoped key tap heard while the switcher showed.
+    SwitcherTap(crate::macos::switcher_tap::SwitcherTapEvent),
     ToggleAutomatic,
     /// The first-run setup tour finished, so its hold on tiling ends.
     FinishSetup,
@@ -288,6 +294,12 @@ pub(crate) enum WorkerAction {
     SwitchTarget {
         workspace: WorkspaceId,
         target: Option<crate::window_mru::SwitchWindowTarget>,
+    },
+    /// The `⌘Tab` switcher's `M`: move `target` from `workspace` to `to` and focus it there.
+    SwitcherBring {
+        workspace: WorkspaceId,
+        target: crate::window_mru::SwitchWindowTarget,
+        to: WorkspaceId,
     },
     /// Pointer-initiated workspace selection from the status menu or Workspace HUD:
     /// switches and focuses without triggering mouse-follows-focus warping.
@@ -362,6 +374,9 @@ impl WorkerAction {
                 workspace,
                 target: None,
             } => format!("switch to workspace {workspace} queued"),
+            Self::SwitcherBring { target, to, .. } => {
+                format!("bring {target} to workspace {to} queued")
+            }
             Self::WorkspaceBackAndForth => "workspace back-and-forth queued".into(),
             Self::MoveWorkspaceToDisplay(_) => "move workspace to display queued".into(),
             Self::Swipe(..) => "swipe queued".into(),
@@ -517,6 +532,7 @@ pub struct PreparedAgent {
     menu_bar_icon: crate::config::MenuBarIcon,
     focus_follows_mouse: bool,
     window_overlay: bool,
+    command_tab: bool,
     pause_on_builtin_display: bool,
     controls: Receiver<ControlRequest>,
     control_server: control::Server,
@@ -539,6 +555,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let menu_bar_icon = config.menu_bar_icon();
     let focus_follows_mouse = config.labs().focus_follows_mouse;
     let window_overlay = config.labs().window_overlay;
+    let command_tab = config.labs().command_tab;
     let pause_on_builtin_display = config.pause_on_builtin_display();
     let shortcuts = config.shortcuts().clone();
     let mut configured_workspaces = Workspaces::default();
@@ -561,6 +578,12 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let (actions_sender, actions) = channel();
     let (control_requests, controls) = channel();
     let control_server = control::listen(control_requests)?;
+    // Only the one agent holding the lock: a ⌘Tab an earlier agent left off comes back on,
+    // whatever the Lab says.
+    macos::symbolic_hotkeys::install_panic_hook();
+    if let Some(line) = macos::symbolic_hotkeys::recover_at_startup() {
+        log_event!("{line}");
+    }
     let signal_actions = actions_sender.clone();
     ctrlc::set_handler(move || {
         // Receiver disconnection means the main loop has already exited.
@@ -593,6 +616,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             menu_bar_icon,
             focus_follows_mouse,
             window_overlay,
+            command_tab,
             pause_on_builtin_display,
             controls,
             control_server,
@@ -662,6 +686,7 @@ impl PreparedAgent {
                 swipe_fingers: self.swipe_fingers,
                 focus_follows_mouse: self.focus_follows_mouse,
                 window_overlay: self.window_overlay,
+                command_tab: self.command_tab,
                 pause_on_builtin_display: self.pause_on_builtin_display,
                 trusted,
                 setup_tour_open,

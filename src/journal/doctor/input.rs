@@ -13,6 +13,9 @@ pub struct LiveInput {
     pub modifier_immune: Option<bool>,
     /// `[shortcuts]` bindings that pause during Secure Input.
     pub paused_bindings: usize,
+    /// Spaceman's hold on the Dock's `⌘Tab` (`[labs] command_tab`): `off`, or
+    /// `active (watchdog pid 9102)`.
+    pub command_tab: String,
 }
 
 /// The name a journaled Secure Input line counts under.
@@ -77,6 +80,12 @@ pub(super) fn append_section(out: &mut String, summary: &Summary<'_>, live: Opti
                 "  modifier_secure_input_immune: false (⌥ shortcuts pause while any app holds Secure Input; ctrl+alt, cmd+alt or ctrl+alt+cmd keep working)\n",
             ),
             None => out.push_str("  modifier_secure_input_immune: unknown (config unreadable)\n"),
+        }
+        if !live.command_tab.is_empty() {
+            out.push_str(&format!(
+                "  symbolic_cmd_tab_override: {}\n",
+                live.command_tab
+            ));
         }
         if live.paused_bindings > 0 {
             out.push_str(&format!(

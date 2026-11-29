@@ -1,3 +1,4 @@
+mod command_tab;
 mod table;
 
 use std::{
@@ -7,6 +8,7 @@ use std::{
     sync::{Arc, mpsc::Sender},
 };
 
+pub(crate) use command_tab::CommandTabKeys;
 pub(crate) use table::HotkeyTable;
 
 use crate::{
@@ -30,6 +32,8 @@ pub(crate) const fn pauses_under_secure_input(modifiers: u32) -> bool {
     modifiers & (COMMAND_KEY | CONTROL_KEY) == 0
 }
 const SIGNATURE: u32 = u32::from_be_bytes(*b"SPMN");
+/// Carbon's `eventNotHandledErr`: the next handler on the target gets the event.
+const EVENT_NOT_HANDLED: i32 = -9874;
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -632,9 +636,11 @@ unsafe extern "C" fn hotkey_handler(
             (&raw mut hotkey_id).cast(),
         )
     };
-    if status == 0 && hotkey_id.signature == SIGNATURE {
-        context.dispatch(hotkey_id.id);
+    if status != 0 || hotkey_id.signature != SIGNATURE {
+        // Another registration's (the ⌘Tab switcher's): its own handler takes it.
+        return EVENT_NOT_HANDLED;
     }
+    context.dispatch(hotkey_id.id);
     0
 }
 

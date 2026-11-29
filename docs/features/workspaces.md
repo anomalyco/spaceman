@@ -241,6 +241,24 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
     minimized, dismissed panels (even with a live AXWindow), missing and zero-size windows never
     are. Covered by src/app/tests/window_overlay.rs
 
+⌘Tab switcher ([labs] command_tab, off)                    // ws.command-tab
+├── Taking ⌘Tab (src/app/app_loop/command_tab.rs): Lab on, tiling on, Accessibility, no hold, not
+│   exiting -> start spaceman-agent --symbolic-hotkey-watchdog on a pipe whose only write end is
+│   the agent's and record it in command-tab.json; once it says ready, turn symbolic hotkeys 1
+│   and 2 off (src/macos/symbolic_hotkeys.rs), register Carbon ⌘Tab/⌘⇧Tab
+│   (src/hotkeys/command_tab.rs) and create the scoped HID tap, off (src/macos/switcher_tap.rs)
+├── Giving it back: pause, a Settings recording, tour practice, quit, worker loss, Lab off or
+│   spaceman ctl restore-command-tab -> unregister, turn 1 and 2 on, drop the record; a crash or
+│   kill -9 -> the watchdog's read sees end of file and turns them on (1.5-4.4 ms measured); the
+│   next launch turns them on when the record is left (src/input_supervisor/symbolic_guard.rs)
+├── Session (src/switcher.rs): Closed -> Armed on ⌘Tab -> ⌘ up within 120 ms: switch-target to
+│   the most recent other window, nothing shown; held 120 ms or a 2nd Tab -> Open, tap on ->
+│   Tab/⇧Tab, backtick, ←→/HL, ↑↓/KJ, 1-9, M (bring), Q/⇧H (quit/hide app), Esc -> ⌘ up commits;
+│   a ⌘ release heard before the press, a lost release (the tick reads ⌘), a tap timeout and a
+│   hold all end it. Covered by src/switcher/tests.rs
+└── UiNews::switcher carries UiSwitcherState (open, selection, filter, snapshot) for the panel
+    still to come
+
 Focus follows                                              // ws.focus-follow
 ├── Focusing a window that lives on a hidden workspace (Dock, Cmd+Tab, notification)
 │   -> that workspace becomes active, with focus on that window (not its remembered tile)

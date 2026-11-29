@@ -84,6 +84,8 @@ fn main() -> ExitCode {
         ("config-check", [path]) => spaceman::config::load_path(std::path::Path::new(path))
             .map(|_| "configuration is valid".into()),
         #[cfg(target_os = "macos")]
+        ("ctl", ["restore-command-tab"]) => restore_command_tab(&arguments),
+        #[cfg(target_os = "macos")]
         ("ctl", _) => spaceman::control::send(&arguments),
         #[cfg(target_os = "macos")]
         ("open", [target]) => spaceman::deep_link::parse_input(target)
@@ -203,11 +205,22 @@ fn live_input() -> spaceman::journal::LiveInput {
     let shortcuts = config.as_ref().map(spaceman::config::Config::shortcuts);
     spaceman::journal::LiveInput {
         secure_input,
+        command_tab: spaceman::macos::symbolic_hotkeys::override_status(),
         modifier_immune: shortcuts.map(|shortcuts| shortcuts.modifier.works_during_secure_input()),
         paused_bindings: shortcuts.map_or(
             0,
             spaceman::shortcuts::Shortcuts::bindings_paused_by_secure_input,
         ),
+    }
+}
+
+/// `spaceman ctl restore-command-tab`: a running agent lets go of `⌘Tab` and turns it back on;
+/// with no agent (or one that does not answer), this process turns it back on itself.
+#[cfg(target_os = "macos")]
+fn restore_command_tab(arguments: &[String]) -> Result<String, String> {
+    match spaceman::control::send(arguments) {
+        Ok(message) => Ok(message),
+        Err(_) => spaceman::macos::symbolic_hotkeys::restore_command_tab(),
     }
 }
 

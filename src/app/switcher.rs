@@ -28,6 +28,26 @@ impl UiSwitcherSnapshot {
     }
 }
 
+/// What the `⌘Tab` switcher shows now, published as it opens, moves and closes, for the switcher
+/// panel to draw.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiSwitcherState {
+    pub open: bool,
+    /// Where letting go of `⌘` goes.
+    pub selected: Option<UiSwitcherSelection>,
+    /// The grave key's filter is on: only the current workspace's windows.
+    pub current_only: bool,
+    /// The snapshot the session chooses from.
+    pub snapshot: UiSwitcherSnapshot,
+}
+
+/// A workspace and, unless it has none, the window on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UiSwitcherSelection {
+    pub workspace: WorkspaceId,
+    pub target: Option<SwitchWindowTarget>,
+}
+
 /// One window the switcher can commit to with `switch-target`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiSwitcherWindow {
@@ -161,6 +181,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .into_iter()
                 .find(|window| window.window_id == window_id),
         }
+    }
+
+    /// The `⌘Tab` switcher's `M`: moves the window `target` names on `workspace` to `to`,
+    /// then shows `to` with it focused.
+    pub(super) fn switcher_bring(
+        &mut self,
+        workspace: WorkspaceId,
+        target: SwitchWindowTarget,
+        to: WorkspaceId,
+        outputs: macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+        origin: super::commands::CommandOrigin,
+    ) -> Result<CycleStatus, String> {
+        let window = self
+            .switch_target_window(workspace, target)
+            .ok_or_else(|| format!("Workspace {workspace} has no {target}"))?;
+        let window_id = window.window_id;
+        self.move_window(window, to, outputs.clone(), cancelled)?;
+        let target = Some(SwitchWindowTarget::Window(window_id));
+        self.switch_target(to, target, outputs, cancelled, origin)
     }
 
     /// The Desk Switcher's snapshot: the history and every display's workspace cards.

@@ -62,6 +62,10 @@ pub struct LabsConfig {
     /// window under the pointer to send it to a workspace, float, pin or swap it.
     #[serde(default)]
     pub window_overlay: bool,
+    /// `⌘Tab` and `⌘⇧Tab` open Spaceman's Desk Switcher across workspaces instead of the Dock's
+    /// app switcher, under a watchdog that gives native `⌘Tab` back if Spaceman dies.
+    #[serde(default)]
+    pub command_tab: bool,
 }
 
 impl LabsConfig {
@@ -84,6 +88,7 @@ impl LabsConfig {
             menu_bar_icon_style: enabled(LabFeature::MenuBarIconStyle),
             focus_follows_mouse: enabled(LabFeature::FocusFollowsMouse),
             window_overlay: enabled(LabFeature::WindowOverlay),
+            command_tab: enabled(LabFeature::CommandTab),
         }
     }
 
@@ -106,6 +111,7 @@ impl LabsConfig {
             LabFeature::MenuBarIconStyle => self.menu_bar_icon_style,
             LabFeature::FocusFollowsMouse => self.focus_follows_mouse,
             LabFeature::WindowOverlay => self.window_overlay,
+            LabFeature::CommandTab => self.command_tab,
         }
     }
 }
@@ -144,11 +150,13 @@ pub enum LabFeature {
     FocusFollowsMouse,
     /// Hold `⌥⇧` for a card on the window under the pointer: send, float, pin, swap.
     WindowOverlay,
+    /// `⌘Tab` switches windows across workspaces; native `⌘Tab` returns if Spaceman stops.
+    CommandTab,
 }
 
 impl LabFeature {
     /// Every switch, in the order `[labs]` lists them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Scratchpad,
         Self::Activity,
         Self::PortraitEdgeRows,
@@ -164,6 +172,7 @@ impl LabFeature {
         Self::MenuBarIconStyle,
         Self::FocusFollowsMouse,
         Self::WindowOverlay,
+        Self::CommandTab,
     ];
 
     /// The `[labs]` key that turns this feature on.
@@ -185,6 +194,7 @@ impl LabFeature {
             Self::MenuBarIconStyle => "menu_bar_icon_style",
             Self::FocusFollowsMouse => "focus_follows_mouse",
             Self::WindowOverlay => "window_overlay",
+            Self::CommandTab => "command_tab",
         }
     }
 
@@ -226,6 +236,19 @@ mod tests {
         assert_eq!(
             LabFeature::parse("window_overlay"),
             Some(LabFeature::WindowOverlay)
+        );
+    }
+
+    #[test]
+    fn command_tab_is_off_by_default_and_round_trips() {
+        assert!(!LabsConfig::default().command_tab);
+        let labs: LabsConfig = toml::from_str("command_tab = true").unwrap();
+        assert!(labs.enabled(LabFeature::CommandTab));
+        let written = toml::to_string(&labs).unwrap();
+        assert!(written.contains("command_tab = true"), "{written}");
+        assert_eq!(
+            LabFeature::parse("command_tab"),
+            Some(LabFeature::CommandTab)
         );
     }
 }

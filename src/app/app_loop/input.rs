@@ -59,7 +59,13 @@ impl InputPort for CarbonPort {
             return;
         }
         let sender = self.actions.clone();
-        match macos::KeyMonitor::install(move |event| drop(sender.send(Action::Key(event)))) {
+        let wake = Arc::clone(&self.wake);
+        match macos::KeyMonitor::install(move |event| {
+            // A ⌘ release ends a ⌘Tab session: handle it now, not at the next tick.
+            if sender.send(Action::Key(event)).is_ok() && event == macos::KeyEvent::CommandUp {
+                wake();
+            }
+        }) {
             Ok(monitor) => self.keys = Some(monitor),
             Err(error) => log_event!("hotkey delivery check unavailable: {error}"),
         }
@@ -106,6 +112,9 @@ impl MainThreadAgent {
 
     /// What the passive key tap heard.
     pub(super) fn key_event(&mut self, event: macos::KeyEvent) {
+        if event == macos::KeyEvent::CommandUp {
+            self.command_released();
+        }
         let overlay = self.input.key(Instant::now(), event);
         self.window_overlay_changed(overlay);
     }

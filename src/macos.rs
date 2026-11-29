@@ -10,6 +10,8 @@ mod presenter;
 pub mod secure_input;
 mod spaces;
 mod swipes;
+pub mod switcher_tap;
+pub mod symbolic_hotkeys;
 mod tabs;
 #[cfg(test)]
 mod tests;

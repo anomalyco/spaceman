@@ -238,6 +238,34 @@ are let go, so the overlay never flashes for a shortcut. Holding the keys with a
 (a drag) or with Command or Control also shows nothing. The card carries the app's name and icon,
 never a window title. With Reduce Motion on, the overlay fades in place.
 
+## ⌘Tab Switcher (Lab)
+
+With `[labs] command_tab = true` (see [Configuration › Labs](configuration.md#labs)) and tiling on,
+`⌘Tab` and `⌘⇧Tab` are Spaceman's instead of the Dock's, and go to windows on every workspace,
+most recently used first. A quick `⌘Tab` (`⌘` let go within 120 ms) goes straight to the window you
+used before this one, on whatever workspace it is, in one step and without showing anything.
+Holding `⌘` longer, or pressing `Tab` again, opens the switcher; letting go of `⌘` goes to the
+selected window. While it is open:
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `⇧Tab` | Next or previous window, most recent first |
+| backtick | Only the current workspace's windows, or every window again |
+| `←` `→` or `H` `L` | The previous or next workspace (an empty one switches with no window to focus) |
+| `↑` `↓` or `K` `J` | The previous or next window on the selected workspace |
+| `1`-`9` | That workspace |
+| `M` | Bring the selected window to the current workspace and focus it there |
+| `Q` / `⇧H` | Quit or hide the selected window's app |
+| `Esc` | Close without switching |
+
+`⌘Tab` keeps working while another app holds Secure Input (a password field), since macOS
+delivers `⌘` chords then; the keys in the table other than `Tab` need Secure Input off. The keys
+are read by position on an ANSI keyboard. Native `⌘Tab` is back the moment tiling pauses,
+Settings › Shortcuts records a chord, the setup tour practices its shortcuts, or Spaceman quits or
+crashes; `spaceman ctl restore-command-tab` brings it back by hand, and `spaceman doctor` reports
+`symbolic_cmd_tab_override`. The switcher panel itself is still to come: for now a held `⌘Tab`
+selects without drawing.
+
 ## Menu
 
 The menu-bar control shows active workspace/layout glyphs and runtime errors. With
@@ -331,6 +359,7 @@ spaceman ctl pause
 spaceman ctl resume
 spaceman ctl retile
 spaceman ctl wrong
+spaceman ctl restore-command-tab
 spaceman ctl restart
 spaceman ctl quit
 spaceman open spaceman://settings/workspaces
@@ -355,7 +384,9 @@ focuses one exact window on it in the same step, without focusing the workspace'
 on the way: `--window ID` names a tile or float by the `window_id` `ctl debug` lists, `--slot ID`
 names a tile by its slot; with neither it switches as `switch` does from the menu (no repeat-press
 cycling). A workspace already on screen only takes focus, and a failed switch leaves the workspace's
-remembered window as it was. It is the commit the upcoming `⌘Tab` Desk Switcher uses. `resize width|height POINTS` resizes the focused window to that width or
+remembered window as it was. It is the commit the `⌘Tab` switcher Lab uses. `restore-command-tab` turns
+the Dock's `⌘Tab` and `⌘⇧Tab` back on, whatever turned them off, and keeps the `⌘Tab` switcher Lab off
+until it is switched again; with no agent running, `spaceman` does it itself. `resize width|height POINTS` resizes the focused window to that width or
 height (its own frame, gaps excluded) by moving its boundary at the nearest split along that axis;
 the split's other tiles give or take the difference in proportion, never below 50 points. `balance`
 equalizes the focused tile's immediate split while respecting nested minimum sizes; it does not
