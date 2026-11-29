@@ -4,16 +4,26 @@
 //! reaches the focused app (⌥1 types `¡`). Apps also hold it for a tenth of a second during
 //! routine work, so nothing here speaks up on its own for a blip: a toast answers a ⌥ press
 //! the pause swallowed, and the menu bar notes a pause only once it has lasted
-//! [`INDICATOR_AFTER`].
+//! [`INDICATOR_AFTER`]. The key tap turning off is reported here too: macOS stops it on a
+//! stalled main thread, and it is what hears Option go down.
 
 use std::time::{Duration, Instant};
 
-use crate::{hotkeys::pauses_under_secure_input, macos::secure_input::Holder};
+use super::{InputPort, InputSupervisor};
+use crate::{
+    hotkeys::pauses_under_secure_input,
+    journal::{JournalEvent, SecureInputState, TapDisabledReason},
+    macos::{TapDisabled, secure_input::Holder},
+};
 
 /// A Secure Input episode this long shows in the menu bar and is journaled.
 pub(crate) const INDICATOR_AFTER: Duration = crate::journal::SECURE_INPUT_LONG;
 /// The least time between two toasts, so repeated presses don't flash one after another.
 pub(crate) const TOAST_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// The least time between two journaled tap shutdowns: a stalled main thread can trip the
+/// timeout over and over.
+const TAP_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Apps macOS names when it cannot tell who holds Secure Input.
 const UNRELIABLE_HOLDERS: [&str; 2] = ["loginwindow", "Finder"];
@@ -131,11 +141,137 @@ impl SecureInputWatch {
         })
     }
 
+    /// Whether Secure Input is held, as last read.
+    pub(crate) const fn active(&self) -> bool {
+        self.episode.is_some()
+    }
+
     /// The holder of an episode that has lasted [`INDICATOR_AFTER`], while it lasts.
     pub(crate) fn long_holder(&self) -> Option<Option<&Holder>> {
         let episode = self.episode.as_ref().filter(|episode| episode.long)?;
         Some(episode.holder.as_ref())
     }
+}
+
+/// Key tap shutdowns since the last one reported.
+#[derive(Debug, Default)]
+pub(super) struct TapReports {
+    last: Option<Instant>,
+    unreported: usize,
+}
+
+impl<P: InputPort> InputSupervisor<P> {
+    /// Reads Secure Input and keeps the menu bar line in step with it.
+    pub(super) fn poll_secure_input(&mut self, now: Instant) {
+        let enabled = self.port.secure_input();
+        let port = &self.port;
+        let change = self
+            .secure
+            .poll(now, enabled, || port.secure_input_holder());
+        match change {
+            Some(Change::Long { holder, held }) => {
+                self.port.log(format!(
+                    "secure input: held by {} for {} ms; shortcuts without ⌃ or ⌘ are paused",
+                    describe(holder.as_ref()),
+                    held.as_millis()
+                ));
+                self.journal_secure_input(SecureInputState::Begin, holder.as_ref(), Some(held));
+            }
+            Some(Change::Ended { holder, held }) => {
+                self.port.log(format!(
+                    "secure input: released by {} after {}",
+                    describe(holder.as_ref()),
+                    crate::journal::human_duration(duration_ms(held))
+                ));
+                self.journal_secure_input(SecureInputState::End, holder.as_ref(), Some(held));
+            }
+            None => {}
+        }
+        let line = if self.pauses_under_secure_input() {
+            self.secure.long_holder().map(status_line)
+        } else {
+            None
+        };
+        if line != self.menu_line {
+            self.port.menu_line(line.as_deref());
+            self.menu_line = line;
+        }
+    }
+
+    /// Option went down: when Secure Input swallows the shortcut it starts, say so at once.
+    pub(super) fn option_down(&mut self, now: Instant, modifiers: u32) {
+        let pause = self.pauses_under_secure_input();
+        let enabled = self.port.secure_input();
+        let port = &self.port;
+        let Some(blocked) = self
+            .secure
+            .option_pressed(now, enabled, modifiers, pause, || {
+                port.secure_input_holder()
+            })
+        else {
+            return;
+        };
+        if blocked.toast {
+            self.port.toast(toast_message(blocked.holder.as_ref()));
+        }
+        if blocked.journal {
+            self.port.log(format!(
+                "secure input: a ⌥ press reached the focused app instead of a shortcut; held by {}",
+                describe(blocked.holder.as_ref())
+            ));
+            self.journal_secure_input(SecureInputState::Blocked, blocked.holder.as_ref(), None);
+        }
+    }
+
+    /// macOS turned the key tap off; it is already back on. Reported at most once a minute.
+    pub(super) fn tap_disabled(&mut self, now: Instant, reason: TapDisabled) {
+        let reason = match reason {
+            TapDisabled::Timeout => TapDisabledReason::Timeout,
+            TapDisabled::UserInput => TapDisabledReason::UserInput,
+        };
+        // The tap missed presses while it was off, so a pending one proves nothing.
+        self.delivery.clear();
+        let taps = &mut self.taps;
+        if taps
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < TAP_REPORT_INTERVAL)
+        {
+            taps.unreported += 1;
+            return;
+        }
+        taps.last = Some(now);
+        let earlier = std::mem::take(&mut taps.unreported);
+        self.port.log(if earlier > 0 {
+            format!(
+                "key tap: macOS turned it off ({}), {earlier} more times since the last report; turned back on",
+                reason.label()
+            )
+        } else {
+            format!(
+                "key tap: macOS turned it off ({}); turned back on",
+                reason.label()
+            )
+        });
+        self.port.journal(JournalEvent::EventTapDisabled { reason });
+    }
+
+    fn journal_secure_input(
+        &mut self,
+        state: SecureInputState,
+        holder: Option<&Holder>,
+        held: Option<Duration>,
+    ) {
+        self.port.journal(JournalEvent::SecureInput {
+            state,
+            pid: holder.map(|holder| holder.pid),
+            app: holder.and_then(|holder| holder.name.clone()),
+            duration_ms: held.map(duration_ms),
+        });
+    }
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// How the holder reads in a sentence: its name, `reported: loginwindow` when macOS names an

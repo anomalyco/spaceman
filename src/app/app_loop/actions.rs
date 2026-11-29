@@ -36,9 +36,7 @@ impl MainThreadAgent {
             .on_start(manual, self.pause_on_builtin_display, topology)
             == builtin_display::StartDecision::AutoPause
         {
-            self.hotkeys = None;
-            self.release_hotkey_hold_on_stop();
-            self.hotkey_delivery.clear();
+            self.release_hotkeys();
             self.setup.clear_arrangement();
             if !is_update_failed_error(self.last_error.as_deref())
                 && !is_shortcuts_not_applied_error(self.last_error.as_deref())
@@ -53,31 +51,12 @@ impl MainThreadAgent {
                 .publish_toast(UiHudToast::paused(builtin_display::TOAST_PAUSED));
             return;
         }
-        if self.hotkeys.is_none() {
-            match HotkeyPlan::current(&self.hotkey_workspaces, &self.shortcuts).and_then(|plan| {
-                Hotkeys::install(
-                    self.actions_sender.clone(),
-                    Arc::clone(&self.hotkey_wake),
-                    plan,
-                )
-            }) {
-                Ok(registered) => {
-                    log_event!("hotkeys: registered {} shortcuts", registered.len());
-                    for skipped in registered.skipped() {
-                        log_event!("hotkeys: {skipped}");
-                    }
-                    self.hotkeys = Some(registered);
-                    self.hotkey_delivery.clear();
-                }
-                Err(error) => {
-                    let error = format!("Hotkeys unavailable: {error}");
-                    self.last_error = Some(error.clone());
-                    self.ui_dirty = true;
-                    self.worker.request_restore(RestoreKind::Restore);
-                    status_item::set_status(&error);
-                    return;
-                }
-            }
+        if let Err(error) = self.input.start() {
+            self.last_error = Some(error.clone());
+            self.ui_dirty = true;
+            self.worker.request_restore(RestoreKind::Restore);
+            status_item::set_status(&error);
+            return;
         }
         self.listen_for_input();
         self.automatic = true;
@@ -96,7 +75,7 @@ impl MainThreadAgent {
             if self.exit_intent.is_some() {
                 match action {
                     Action::Terminate => termination::cancel_pending(),
-                    Action::Hotkey(id) => self.hotkey_dropped(id, "Spaceman is quitting"),
+                    Action::Hotkey(id) => self.input.refuse_hotkey(id, "Spaceman is quitting"),
                     _ => {}
                 }
                 continue;
@@ -259,16 +238,8 @@ impl MainThreadAgent {
                         self.cancel_unavailable_exit();
                     }
                 }
-                Action::Hotkey(id) => {
-                    self.interrupt_window_overlay();
-                    self.hotkey_delivered(id);
-                }
-                Action::OptionKeyDown(key_code, modifiers) => {
-                    self.interrupt_window_overlay();
-                    self.option_key_down(key_code, modifiers);
-                }
-                Action::OptionDown(modifiers) => self.option_down(modifiers),
-                Action::KeyTapDisabled(reason) => self.key_tap_disabled(reason),
+                Action::Hotkey(id) => self.hotkey_delivered(id),
+                Action::Key(event) => self.key_event(event),
                 Action::Worker(action) => {
                     if self.automatic
                         && crate::app::input::admits_action(&action, self.swipe_fingers, || {

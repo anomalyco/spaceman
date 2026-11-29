@@ -7,12 +7,11 @@ mod automatic;
 mod builtin_display;
 mod controls;
 mod dispatch;
-mod hotkey_health;
 mod hover;
+mod input;
 mod live_shortcuts;
 mod probe;
 mod restart;
-mod secure_input;
 mod setup;
 mod status_text;
 mod window_overlay;
@@ -65,27 +64,18 @@ pub(super) struct AppLoopInit {
 pub struct MainThreadAgent {
     actions: Receiver<Action>,
     actions_sender: Sender<Action>,
-    hotkey_wake: HotkeyWake,
     worker: WorkerDispatch,
     results: Receiver<WorkerResult>,
     cancelled: Arc<AtomicBool>,
     scope: ManagementScope,
     events: macos::WindowEventMonitor,
-    hotkey_workspaces: Vec<WorkspaceId>,
-    shortcuts: crate::shortcuts::Shortcuts,
     controls: Receiver<ControlRequest>,
     _control_server: control::Server,
     bridge: UiBridge,
     callbacks: HostCallbacks,
-    hotkeys: Option<Hotkeys>,
-    /// Settings is recording a shortcut, since this moment; the hotkeys are off meanwhile.
-    recording_since: Option<Instant>,
-    /// The hotkeys were unregistered for a recording, plus any table saved meanwhile.
-    hotkey_hold: live_shortcuts::HotkeyHold,
-    hotkey_delivery: DeliveryWatch,
-    last_hotkey_heal: Option<Instant>,
-    /// Secure Event Input pausing shortcuts, and keyboard tap shutdowns.
-    shortcut_pause: secure_input::ShortcutPause,
+    /// The hotkeys and their table, the key tap, Secure Input, the holds on them, and the
+    /// Window overlay's chord.
+    input: input::Input,
     accessibility: bool,
     automatic: bool,
     hud: bool,
@@ -94,7 +84,7 @@ pub struct MainThreadAgent {
     /// The Focus follows mouse Lab: hover focuses tiles, timed by `hover`.
     focus_follows_mouse: bool,
     hover: hover::HoverTracker,
-    /// The Window overlay Lab, and whether its chord is held long enough to show it.
+    /// What the worker read for the Window overlay Lab.
     window_overlay: window_overlay::WindowOverlay,
     pause_on_builtin_display: bool,
     builtin_display: builtin_display::BuiltinDisplayPolicy,
@@ -123,7 +113,6 @@ pub struct MainThreadAgent {
     /// Last input, activation, or window event; idle loops retile less often.
     last_activity: Instant,
     last_frontmost_check: Instant,
-    last_hotkey_refresh: Instant,
     last_ui_refresh: Instant,
     config_stamp: Option<SystemTime>,
     launch_at_login: UiLaunchAtLogin,
@@ -135,10 +124,6 @@ pub struct MainThreadAgent {
     activation_refresh_at: Option<Instant>,
     /// Installed the first time tiling starts; swipes queue nothing while paused.
     swipes: Option<macos::SwipeMonitor>,
-    /// Option key presses, to notice hotkeys macOS stopped delivering.
-    keys: Option<macos::KeyMonitor>,
-    /// `[shortcuts] option_click_keep_visible`: strip Option from cross-app clicks.
-    option_click_keep_visible: bool,
     /// Active event tap keeping the current app visible on cross-app Option-clicks.
     option_click_guard: Option<macos::OptionClickGuard>,
     updater: crate::updater::Updater,
@@ -166,29 +151,25 @@ impl MainThreadAgent {
             && !init.setup_tour_open
             && builtin_display
                 .should_start_auto_paused(init.pause_on_builtin_display, initial_topology);
-        let (hotkeys, hotkey_error) = if start_auto_paused {
-            (None, None)
+        let port = input::CarbonPort::new(
+            init.actions_sender.clone(),
+            init.hotkey_wake,
+            init.bridge.clone(),
+        );
+        let mut input = input::Input::new(
+            port,
+            init.hotkey_workspaces,
+            init.shortcuts,
+            init.window_overlay,
+        );
+        let hotkey_error = if start_auto_paused {
+            None
         } else if trusted {
-            match HotkeyPlan::current(&init.hotkey_workspaces, &init.shortcuts).and_then(|plan| {
-                Hotkeys::install(
-                    init.actions_sender.clone(),
-                    Arc::clone(&init.hotkey_wake),
-                    plan,
-                )
-            }) {
-                Ok(hotkeys) => {
-                    log_event!("hotkeys: registered {} shortcuts", hotkeys.len());
-                    for skipped in hotkeys.skipped() {
-                        log_event!("hotkeys: {skipped}");
-                    }
-                    (Some(hotkeys), None)
-                }
-                Err(error) => (None, Some(format!("Hotkeys unavailable: {error}"))),
-            }
+            input.start().err()
         } else {
-            (None, Some("Accessibility permission is required".into()))
+            Some("Accessibility permission is required".into())
         };
-        let automatic = hotkeys.is_some() && !init.setup_tour_open && !start_auto_paused;
+        let automatic = input.has_shortcuts() && !init.setup_tour_open && !start_auto_paused;
         let mut worker = WorkerDispatch::new(init.commands);
 
         status_item::set_automatic(automatic);
@@ -207,35 +188,26 @@ impl MainThreadAgent {
         }
 
         let initial_refresh = Instant::now() - FALLBACK_REFRESH_INTERVAL;
-        let option_click_keep_visible = init.shortcuts.option_click_keep_visible;
         let mut agent = Self {
             actions: init.actions,
             actions_sender: init.actions_sender,
-            hotkey_wake: init.hotkey_wake,
             worker,
             results: init.results,
             cancelled: init.cancelled,
             scope: init.scope,
             events: init.events,
-            hotkey_workspaces: init.hotkey_workspaces,
-            shortcuts: init.shortcuts,
             controls: init.controls,
             _control_server: init.control_server,
             bridge: init.bridge,
             callbacks: init.callbacks,
-            hotkeys,
-            recording_since: None,
-            hotkey_hold: live_shortcuts::HotkeyHold::None,
-            hotkey_delivery: DeliveryWatch::default(),
-            last_hotkey_heal: None,
-            shortcut_pause: secure_input::ShortcutPause::default(),
+            input,
             accessibility: trusted,
             automatic,
             hud: init.hud,
             swipe_fingers: init.swipe_fingers,
             focus_follows_mouse: init.focus_follows_mouse,
             hover: hover::HoverTracker::default(),
-            window_overlay: window_overlay::WindowOverlay::new(init.window_overlay),
+            window_overlay: window_overlay::WindowOverlay::default(),
             pause_on_builtin_display: init.pause_on_builtin_display,
             builtin_display,
             last_display_topology_check: Instant::now(),
@@ -260,7 +232,6 @@ impl MainThreadAgent {
             cancelled_retry_until: None,
             last_activity: Instant::now(),
             last_frontmost_check: Instant::now(),
-            last_hotkey_refresh: initial_refresh,
             last_ui_refresh: Instant::now(),
             config_stamp: crate::config::modified(),
             launch_at_login: UiLaunchAtLogin::from_result(launch_status),
@@ -270,8 +241,6 @@ impl MainThreadAgent {
             frontmost_application: macos::frontmost_application(),
             activation_refresh_at: None,
             swipes: None,
-            keys: None,
-            option_click_keep_visible,
             option_click_guard: None,
             updater: crate::updater::Updater::start(),
             update_revision: 0,
@@ -308,22 +277,7 @@ impl MainThreadAgent {
                 Err(error) => log_event!("trackpad swipes unavailable: {error}"),
             }
         }
-        if self.keys.is_none() {
-            let sender = self.actions_sender.clone();
-            match macos::KeyMonitor::install(move |event| {
-                drop(sender.send(match event {
-                    macos::KeyEvent::OptionChord {
-                        key_code,
-                        modifiers,
-                    } => Action::OptionKeyDown(key_code, modifiers),
-                    macos::KeyEvent::OptionDown { modifiers } => Action::OptionDown(modifiers),
-                    macos::KeyEvent::TapDisabled(reason) => Action::KeyTapDisabled(reason),
-                }));
-            }) {
-                Ok(monitor) => self.keys = Some(monitor),
-                Err(error) => log_event!("hotkey delivery check unavailable: {error}"),
-            }
-        }
+        self.input.listen();
     }
 
     /// Fast path woken directly by the main run loop's `CFRunLoopSource` when a global hotkey
@@ -347,8 +301,7 @@ impl MainThreadAgent {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {
-                    self.hotkeys = None;
-                    self.release_hotkey_hold_on_stop();
+                    self.release_hotkeys();
                     self.pending_inputs.clear();
                     self.gesture_tracker.clear();
                     self.builtin_display.clear_auto_pause();
@@ -515,8 +468,7 @@ impl MainThreadAgent {
 
         self.drain_controls();
         self.drain_actions();
-        self.tick_window_overlay();
-        self.tick_secure_input();
+        self.tick_input();
 
         if self.worker.is_restoring()
             && !self.worker.is_busy()
@@ -579,9 +531,7 @@ impl MainThreadAgent {
         self.pending_automatic_start = false;
         self.builtin_display.clear_auto_pause();
         self.cancelled.store(true, Ordering::Release);
-        self.hotkeys = None;
-        self.release_hotkey_hold_on_stop();
-        self.hotkey_delivery.clear();
+        self.release_hotkeys();
         self.pending_inputs.clear();
         self.retile_before_input = false;
         self.gesture_tracker.clear();
@@ -711,7 +661,7 @@ impl MainThreadAgent {
                         self.hover.interrupt();
                     }
                     if let Some(on) = probe.window_overlay {
-                        self.window_overlay.lab = on;
+                        self.input.set_overlay_lab(on);
                     }
                     if let Some(on) = probe.pause_on_builtin_display {
                         self.set_pause_on_builtin_display(on);
@@ -787,9 +737,10 @@ impl MainThreadAgent {
             last_error: self.last_error.clone(),
             running_shortcuts: self
                 .previous_shortcuts_run()
-                .then(|| self.shortcuts.clone()),
+                .then(|| self.input.shortcuts().clone()),
             shortcut_workspaces: Some(
-                self.hotkey_workspaces
+                self.input
+                    .workspaces()
                     .iter()
                     .copied()
                     .filter(|workspace| workspace.letter().is_some())

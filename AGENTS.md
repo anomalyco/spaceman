@@ -68,6 +68,12 @@ This file is the current engineering contract. README and `docs/` describe curre
 - `src/updater.rs`, `src/updater/`: the in-app updater (release-service protocol, HTTPS transport,
   bundle staging, Developer ID verification, swap and relaunch after restoration).
 - `src/hotkeys.rs`, `src/keyboard_layout.rs`: Carbon global shortcut adapters.
+- `src/input_supervisor.rs`, `src/input_supervisor/`: the main thread's keyboard as one pure state
+  machine (`Off`, `Normal`, `SecureInput`, `Held`) over an `InputPort`: hotkey registration and
+  delivery, the key tap's missed-press heal, layout re-registration, Settings' and the setup
+  tour's holds and live `[shortcuts]` tables, Secure Input notices, tap shutdowns, and the Window
+  overlay chord. `src/app/app_loop/input.rs` is its native port and the agent's glue; tests step a
+  fake port and clock in `src/input_supervisor/tests.rs`.
 - `src/macos.rs`, `src/macos/`: Accessibility/Core Graphics observation and writes, display
   discovery, native event monitor, and native handle cache.
 - `src/observation.rs`, `src/model.rs`, `src/reconcile.rs`: immutable observations, stable logical slots,

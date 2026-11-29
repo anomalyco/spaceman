@@ -9,6 +9,8 @@ pub mod geometry;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod hotkeys;
+#[cfg(target_os = "macos")]
+mod input_supervisor;
 pub mod journal;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

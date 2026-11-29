@@ -1,4 +1,4 @@
-mod delivery;
+mod table;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, mpsc::Sender},
 };
 
-pub(crate) use delivery::DeliveryWatch;
+pub(crate) use table::HotkeyTable;
 
 use crate::{
     Direction, DisplayTarget, ResizeDirection, WorkspaceId,
@@ -81,11 +81,7 @@ pub struct Hotkeys {
     registrations: Vec<*mut c_void>,
     handler: *mut c_void,
     context: Option<Box<HandlerContext>>,
-    layout_fingerprint: LayoutFingerprint,
-    /// A hotkey's ID is its index here.
-    bindings: Vec<Registration>,
-    /// Shortcuts the plan or Carbon skipped while the rest registered, for the log.
-    skipped: Vec<String>,
+    table: HotkeyTable,
 }
 
 /// Signals the main run loop to drain queued hotkey actions immediately instead of waiting for
@@ -160,22 +156,9 @@ impl HotkeyPlan {
         })
     }
 
-    pub(crate) fn matches(&self, hotkeys: &Hotkeys) -> bool {
-        self.layout_fingerprint == hotkeys.layout_fingerprint
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_registration(
-        &self,
-        key_code: u32,
-        modifiers: u32,
-        action: &WorkerAction,
-    ) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.key_code == key_code
-                && registration.modifiers == modifiers
-                && registration.action == *action
-        })
+    /// The keyboard layout this plan was made for.
+    pub(crate) const fn fingerprint(&self) -> &LayoutFingerprint {
+        &self.layout_fingerprint
     }
 }
 
@@ -552,68 +535,29 @@ impl Hotkeys {
             registrations: Vec::with_capacity(registrations.len()),
             handler,
             context: Some(context),
-            layout_fingerprint,
-            bindings: Vec::new(),
-            skipped: Vec::new(),
+            table: HotkeyTable::new(layout_fingerprint),
         };
         // Shortcuts the layout already skipped are the first reasons a plan can be thin.
         let mut failures = warnings;
         for registration in registrations {
             // A chord another app already owns (or macOS refuses) costs only that shortcut.
-            let id = u32::try_from(hotkeys.bindings.len())
+            let id = u32::try_from(hotkeys.table.len())
                 .map_err(|_| "too many hotkeys to register".to_owned())?;
             match hotkeys.register(registration.key_code, registration.modifiers, id) {
-                Ok(()) => hotkeys.bindings.push(registration),
+                Ok(()) => hotkeys.table.push(registration),
                 Err(error) => {
                     failures.push(format!("skipped {}: {error}", registration.description))
                 }
             }
         }
-        if hotkeys.bindings.is_empty() {
+        if hotkeys.table.is_empty() {
             return Err(match failures.first() {
                 Some(failure) => failure.clone(),
                 None => "no shortcut could be registered".into(),
             });
         }
-        hotkeys.skipped = failures;
+        hotkeys.table.set_skipped(failures);
         Ok(hotkeys)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.bindings.len()
-    }
-
-    /// Why each skipped shortcut was skipped, such as a `[shortcuts]` binding this keyboard
-    /// layout cannot type or a chord another app already owns.
-    pub(crate) fn skipped(&self) -> &[String] {
-        &self.skipped
-    }
-
-    /// The action and description of the hotkey Carbon delivered as `id`.
-    pub(crate) fn binding(&self, id: u32) -> Option<(&WorkerAction, &str)> {
-        let registration = self.bindings.get(usize::try_from(id).ok()?)?;
-        Some((&registration.action, &registration.description))
-    }
-
-    /// The hotkey registered for this key and these Carbon modifiers.
-    pub(crate) fn id_for(&self, key_code: u32, modifiers: u32) -> Option<u32> {
-        let index = self.bindings.iter().position(|registration| {
-            registration.key_code == key_code && registration.modifiers == modifiers
-        })?;
-        u32::try_from(index).ok()
-    }
-
-    /// Whether any registered shortcut stops working while Secure Event Input is held.
-    pub(crate) fn pause_under_secure_input(&self) -> bool {
-        self.bindings
-            .iter()
-            .any(|registration| pauses_under_secure_input(registration.modifiers))
-    }
-
-    pub fn matches_current_layout(&self) -> Result<bool, String> {
-        LayoutSnapshot::current_fingerprint()
-            .map(|fingerprint| self.layout_fingerprint == fingerprint)
-            .map_err(|error| error.to_string())
     }
 
     fn register(&mut self, key_code: u32, modifiers: u32, id: u32) -> Result<(), String> {
@@ -638,6 +582,12 @@ impl Hotkeys {
         }
         self.registrations.push(registration);
         Ok(())
+    }
+}
+
+impl AsRef<HotkeyTable> for Hotkeys {
+    fn as_ref(&self) -> &HotkeyTable {
+        &self.table
     }
 }
 

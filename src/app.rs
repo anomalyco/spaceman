@@ -16,7 +16,7 @@ use crate::{
     config::Config,
     control::{self, Command as ControlCommand, Request as ControlRequest},
     deep_link::OpenTarget,
-    hotkeys::{DeliveryWatch, HotkeyPlan, HotkeyWake, Hotkeys},
+    hotkeys::{HotkeyPlan, HotkeyWake, Hotkeys},
     live, login_item, macos, permission_guide, status_item,
     swipe::{Fingers, Swipe},
     termination, url_handler,
@@ -60,7 +60,6 @@ mod parking;
 mod pins;
 mod runtime;
 mod scratchpad;
-mod secure_input;
 mod space_transition;
 mod stale_parked;
 mod state_writer;
@@ -248,12 +247,9 @@ pub(crate) enum Action {
     Worker(WorkerAction),
     /// Carbon delivered the hotkey with this ID.
     Hotkey(u32),
-    /// The keyboard tap saw an Option key press (virtual key, Carbon modifiers).
-    OptionKeyDown(u32, u32),
-    /// Option went down with these Carbon modifiers; heard even under Secure Event Input.
-    OptionDown(u32),
-    /// macOS turned the keyboard tap off (it is already back on).
-    KeyTapDisabled(crate::macos::TapDisabled),
+    /// What the passive key tap heard: an Option chord, Option going down (heard even under
+    /// Secure Event Input), or macOS turning the tap off.
+    Key(crate::macos::KeyEvent),
     ToggleAutomatic,
     /// The first-run setup tour finished, so its hold on tiling ends.
     FinishSetup,

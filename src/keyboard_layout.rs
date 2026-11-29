@@ -233,6 +233,13 @@ impl LayoutSnapshot {
             ascii_fallback: convert(fallback),
         }
     }
+
+    /// The same keys under another input source, as when the user switches layouts.
+    #[cfg(test)]
+    pub(crate) fn with_source(mut self, source: &str) -> Self {
+        source.clone_into(&mut self.fingerprint.selected_source);
+        self
+    }
 }
 
 fn semantic_key_code(key: SemanticKey) -> Result<u32, ResolveError> {

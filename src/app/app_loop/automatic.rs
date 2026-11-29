@@ -2,13 +2,9 @@ use super::*;
 
 impl MainThreadAgent {
     pub(super) fn tick_automatic(&mut self) {
-        self.refresh_hotkey_layout();
+        self.tick_hotkey_health();
         if !self.automatic {
             // Hotkey failure may have paused inside this iteration.
-            return;
-        }
-        self.heal_missed_hotkey();
-        if !self.automatic {
             return;
         }
         // `NSWorkspace` flags activations; asking LaunchServices for the
@@ -175,47 +171,6 @@ impl MainThreadAgent {
                 QueuedInput::Gesture(gesture) => WorkerCommand::Gesture(gesture, false, outputs),
             }) {
                 self.pending_inputs.pop();
-            }
-        }
-    }
-
-    fn refresh_hotkey_layout(&mut self) {
-        if self.last_hotkey_refresh.elapsed() < APPLICATION_REFRESH_INTERVAL {
-            return;
-        }
-        self.last_hotkey_refresh = Instant::now();
-        let layout_changed = match self.hotkeys.as_ref().map(Hotkeys::matches_current_layout) {
-            Some(Ok(matches)) => !matches,
-            Some(Err(error)) => {
-                let error = format!("Hotkeys unavailable: {error}");
-                self.last_error = Some(error.clone());
-                self.ui_dirty = true;
-                status_item::set_status(&error);
-                false
-            }
-            None => false,
-        };
-        if !layout_changed {
-            return;
-        }
-        match HotkeyPlan::current(&self.hotkey_workspaces, &self.shortcuts) {
-            // Resolve and validate while old registrations remain active. Carbon
-            // cannot register the replacement chords until those are released.
-            Ok(plan)
-                if !self
-                    .hotkeys
-                    .as_ref()
-                    .is_some_and(|hotkeys| plan.matches(hotkeys)) =>
-            {
-                log_event!("hotkeys: keyboard layout changed");
-                self.reinstall_hotkeys(plan);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let error = format!("Hotkeys unavailable: {error}");
-                self.last_error = Some(error.clone());
-                self.ui_dirty = true;
-                status_item::set_status(&error);
             }
         }
     }

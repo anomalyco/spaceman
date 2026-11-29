@@ -209,10 +209,11 @@ Focus follows mouse ([labs] focus_follows_mouse, off)      // ws.focus-follows-m
     not) and back to that exact point hovers again (#522; src/app/tests/focus_follows_mouse.rs)
 
 Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
-├── Main thread (src/app/app_loop/window_overlay.rs, src/window/overlay.rs): the base modifier and
-│   Shift (Option+Shift) held alone for 150 ms (320 ms within 2 s of a key or hotkey), no button
-│   down, tiling on -> the worker reads every visible window 60 ms into the hold (no AX on the main
-│   thread) and one window is dimmed and gets a card when the hold completes
+├── Main thread (src/input_supervisor.rs, src/app/app_loop/window_overlay.rs,
+│   src/window/overlay.rs): the base modifier and Shift (Option+Shift) held alone for 150 ms
+│   (320 ms within 2 s of a key or hotkey), no button down, tiling on -> the worker reads every
+│   visible window 60 ms into the hold (no AX on the main thread) and one window is dimmed and
+│   gets a card when the hold completes
 ├── Any key or hotkey while held (Option+Shift+1, +H...) -> hidden, and not shown again until the
 │   keys are let go; Command, Control or a mouse button at the start -> nothing; letting go -> hidden
 ├── One window (agent/src/window_overlay.rs): the window under the pointer (the frontmost whose
