@@ -165,6 +165,23 @@ impl Engine {
         )
     }
 
+    /// The bound window of the tile `candidate` sits at mid native-tab handoff
+    /// ([`crate::reconcile::native_tab_handoff_target`]).
+    pub(crate) fn native_tab_handoff_target(
+        &self,
+        settings: &Settings,
+        candidate: &crate::ObservedWindow,
+        windows: &[crate::ObservedWindow],
+    ) -> Option<PhysicalWindowId> {
+        crate::reconcile::native_tab_handoff_target(
+            &self.model,
+            &self.evidence,
+            settings,
+            candidate,
+            windows,
+        )
+    }
+
     pub(crate) fn record_placement_target(&mut self, slot: crate::SlotId, frame: crate::Rect) {
         self.evidence.previous_placements.insert(slot, frame);
     }

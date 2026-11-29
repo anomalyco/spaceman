@@ -90,6 +90,47 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .is_settling(now)
     }
 
+    /// An owned float (or shown Scratchpad window) omitted from its app's
+    /// Complete snapshot and ordered out while another surface of its native
+    /// tab group sits at its corner waits briefly ([`TAB_SWITCH_SETTLE`]) for
+    /// the incoming tab to enter `AXWindows` (#765).
+    pub(super) fn omitted_float_awaits_incoming_tab(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        server_frames: &HashMap<u32, crate::Rect>,
+        close_recheck: &mut Option<Instant>,
+    ) -> bool {
+        if !server_frames.contains_key(&window.window_id)
+            || (self.parked.contains_key(window)
+                && self.parked.summon_destination(window).is_none())
+            || self.space_slide_just_settled()
+        {
+            return false;
+        }
+        let now = self.backend.now();
+        if self
+            .omitted_windows
+            .get(window)
+            .is_some_and(|omission| !omission.awaits_incoming_tab(now))
+            || !self.has_sibling_tab_surface(window, server_frames)
+        {
+            return false;
+        }
+        let omission = self
+            .omitted_windows
+            .entry(window.clone())
+            .or_insert_with(|| {
+                log_event!(
+                    "observation omitted floating {:?}: ordered out beside another tab of its group; keeping its float",
+                    window
+                );
+                Omission::new(now)
+            });
+        let deadline = omission.next_tab_recheck(now);
+        *close_recheck = Some(close_recheck.map_or(deadline, |other| other.min(deadline)));
+        true
+    }
+
     /// An owned float a Complete snapshot omits because a macOS Space slide
     /// left it on a desktop that isn't shown: the window server still lists it,
     /// off screen, and the slide settled moments ago. Its app is observed only
@@ -182,6 +223,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         // ⌘H or ⌘M is not a flaky snapshot; reflow now instead of after the settle.
         if !self.parked.contains_key(window) && self.backend.confirms_set_aside(window) {
+            self.note_set_aside_app(&window.app);
             return false;
         }
         // Between an AppKit tab leaving the screen and the next arriving, the app has no
@@ -501,6 +543,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     && !self.parked.contains_key(&window)
                     && self.backend.confirms_set_aside(&window)
                 {
+                    self.note_set_aside_app(&window.app);
                     log_event!(
                         "observation omitted {:?}: minimized or hidden; releasing its slot",
                         window

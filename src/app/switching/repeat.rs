@@ -18,7 +18,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// left out: focusing it, as the remembered float, would bring it back
     /// (#633). Only windows the window server does not show are asked, so
     /// an ordinary selection makes no extra Accessibility reads.
-    pub(super) fn shown_focus_candidates(
+    pub(in crate::app) fn shown_focus_candidates(
         &mut self,
         workspace: WorkspaceId,
     ) -> Vec<crate::PhysicalWindowId> {

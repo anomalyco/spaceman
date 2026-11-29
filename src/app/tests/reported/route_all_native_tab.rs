@@ -332,3 +332,124 @@ fn an_app_detached_tab_takes_the_route_all_rule_and_its_group_keeps_the_tile() {
         Some(WorkspaceId::SIX)
     );
 }
+
+/// #718: after moving a tile to workspace 1 away from its `windows = "all"` route
+/// (workspace 6) and resizing it, selecting another native tab before any cycle
+/// populates `previous_focused` on workspace 1 must keep the moved tile instead of
+/// bouncing back to workspace 6.
+#[test]
+fn a_moved_tile_native_tab_keeps_its_workspace_even_without_previous_focused() {
+    let (previous, replacement, standalone) = (window(10), window(11), window(12));
+    let mut backend = FakeBackend {
+        observation: Some(observation(&previous, frame(50))),
+        focused: Some(previous.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(previous.clone(), frame(50));
+    let mut runtime = runtime_with_config(backend, Config::parse(RULE).unwrap());
+    // Bind directly onto workspace 1 (simulating a cross-workspace move where
+    // workspace 1's continuity.previous_focused has never been observed yet)
+    // and lay it out so its placement target is recorded.
+    bind(&mut runtime, WorkspaceId::ONE, &previous);
+    runtime.layout_workspace(
+        WorkspaceId::ONE,
+        outputs().main().frame,
+        &AtomicBool::new(false),
+    );
+    let slot = runtime
+        .workspaces
+        .engine(WorkspaceId::ONE)
+        .slot_for_window(&previous);
+    let accepted = runtime.backend.frames[&previous];
+    assert_eq!(
+        runtime
+            .workspaces
+            .engine(WorkspaceId::ONE)
+            .model()
+            .continuity
+            .get(&previous.app),
+        None
+    );
+
+    // Tab switch to `replacement` at the exact tile frame.
+    runtime.backend.frames.remove(&previous);
+    runtime.backend.frames.insert(replacement.clone(), accepted);
+    runtime.backend.focused = Some(replacement.clone());
+    runtime.backend.observation = Some(observation(&replacement, accepted));
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+
+    assert_eq!(
+        runtime.workspaces.workspace_of(&replacement),
+        Some(WorkspaceId::ONE)
+    );
+    assert_eq!(
+        runtime
+            .workspaces
+            .engine(WorkspaceId::ONE)
+            .slot_for_window(&replacement),
+        slot
+    );
+    assert!(!runtime.parked.contains_key(&replacement));
+
+    // A genuinely new standalone window from the same app still routes to workspace 6.
+    runtime
+        .backend
+        .frames
+        .insert(standalone.clone(), frame(120));
+    runtime.backend.focused = Some(standalone.clone());
+    runtime.backend.observation = Some(observation_for_windows(
+        "com.example.Test",
+        &standalone,
+        &[
+            (replacement.clone(), accepted),
+            (standalone.clone(), frame(120)),
+        ],
+    ));
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        runtime.workspaces.workspace_of(&standalone),
+        Some(WorkspaceId::SIX)
+    );
+}
+
+/// #718: even when `AXFocusedWindow` stays `None` past `TAB_HANDOFF_SETTLE` while the
+/// outgoing tab is gone and the incoming tab sits at its exact frame, the incoming tab
+/// takes the moved tile instead of bouncing to the `windows = "all"` route.
+#[test]
+fn a_frame_matched_tab_with_lagging_focus_does_not_bounce_to_route_all_after_settle() {
+    let (previous, replacement) = (window(10), window(11));
+    let (mut runtime, accepted) = tiled_on_one(&previous);
+    let slot = runtime
+        .workspaces
+        .engine(WorkspaceId::ONE)
+        .slot_for_window(&previous);
+
+    runtime.backend.frames.remove(&previous);
+    runtime.backend.frames.insert(replacement.clone(), accepted);
+    runtime.backend.focused = None;
+    let mut focusless = observation(&replacement, accepted);
+    let crate::AppObservation::Complete { focused, .. } = &mut focusless.applications[0] else {
+        unreachable!();
+    };
+    *focused = None;
+    runtime.backend.observation = Some(focusless);
+
+    // Cycle 1 holds mid-handoff.
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(runtime.workspaces.workspace_of_any(&replacement), None);
+
+    // Past settle with focus still lagging and outgoing tab gone: takes the slot on ws 1.
+    runtime.backend.advance(cycle::TAB_HANDOFF_SETTLE);
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        runtime.workspaces.workspace_of(&replacement),
+        Some(WorkspaceId::ONE)
+    );
+    assert_eq!(
+        runtime
+            .workspaces
+            .engine(WorkspaceId::ONE)
+            .slot_for_window(&replacement),
+        slot
+    );
+}

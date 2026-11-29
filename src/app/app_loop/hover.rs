@@ -83,6 +83,13 @@ impl MainThreadAgent {
         let Some(point) = self.hover.observe(macos::mouse_position(), Instant::now()) else {
             return;
         };
+        if let Ok(outputs) = macos::outputs()
+            && !outputs
+                .frames()
+                .any(|frame| frame.contains(point.0, point.1))
+        {
+            return;
+        }
         if let Some(window_id) = macos::hover_window_at(point) {
             self.queue_worker_input(QueuedInput::Action(WorkerAction::FocusHovered {
                 window_id,

@@ -408,7 +408,10 @@ pub fn replaces_native_tab(
     unbound: &[PhysicalWindowId],
     focused: Option<&PhysicalWindowId>,
 ) -> bool {
-    let Some(app) = focused.map(|window| &window.app) else {
+    let Some(app) = focused
+        .map(|window| &window.app)
+        .or_else(|| unbound.first().map(|window| &window.app))
+    else {
         return false;
     };
     let slots = move || {
@@ -450,6 +453,19 @@ pub fn native_tab_handoff_pending(
     candidate: &crate::ObservedWindow,
     windows: &[crate::ObservedWindow],
 ) -> bool {
+    native_tab_handoff_target(model, evidence, settings, candidate, windows).is_some()
+}
+
+/// Like [`native_tab_handoff_pending`], returning the bound window of the
+/// matching tile when `candidate` sits at its frame.
+#[must_use]
+pub fn native_tab_handoff_target(
+    model: &Model,
+    evidence: &ReconciliationEvidence,
+    settings: &Settings,
+    candidate: &crate::ObservedWindow,
+    windows: &[crate::ObservedWindow],
+) -> Option<PhysicalWindowId> {
     let app = &candidate.id.app;
     let tolerance = settings.frame_tolerance;
     let mut slots = model
@@ -461,12 +477,10 @@ pub fn native_tab_handoff_pending(
         .clone()
         .any(|slot| matches!(slot.binding, BindingState::Unresolved { .. }))
     {
-        return false;
+        return None;
     }
-    slots.any(|slot| {
-        let Some(bound) = slot.bound_window() else {
-            return false;
-        };
+    slots.find_map(|slot| {
+        let bound = slot.bound_window()?;
         let at_tile = [
             evidence.previous_placements.get(&slot.id),
             evidence.previous_frames.get(&slot.id),
@@ -474,7 +488,7 @@ pub fn native_tab_handoff_pending(
         .into_iter()
         .flatten()
         .any(|known| candidate.frame.approximately_equals(*known, tolerance));
-        at_tile
+        let matches = at_tile
             && windows
                 .iter()
                 .find(|window| &window.id == bound)
@@ -482,7 +496,8 @@ pub fn native_tab_handoff_pending(
                     window
                         .frame
                         .approximately_equals(candidate.frame, tolerance)
-                })
+                });
+        matches.then(|| bound.clone())
     })
 }
 
@@ -492,15 +507,7 @@ fn replacement_candidate(
     new: &[PhysicalWindowId],
     context: &AppReconcileContext<'_>,
 ) -> bool {
-    if stale.len() != 1 || new.len() != 1 || context.focused != new.first() {
-        return false;
-    }
-    if model
-        .continuity
-        .get(&stale[0].app)
-        .and_then(|value| value.previous_focused.as_ref())
-        != stale.first()
-    {
+    if stale.len() != 1 || new.len() != 1 {
         return false;
     }
     let Some(slot) = model
@@ -511,7 +518,24 @@ fn replacement_candidate(
     else {
         return false;
     };
-    candidate_matches_target(slot.id, &new[0], context)
+    if !candidate_matches_target(slot.id, &new[0], context) {
+        return false;
+    }
+    // When focus already reached the incoming tab at the single missing slot's
+    // exact frame, accept even if `previous_focused` lagged or was never
+    // recorded on this workspace (e.g. after moving a tile or a CLI edit, #718/#763).
+    if context.focused == new.first() {
+        return true;
+    }
+    // When AX focus lagged (`None` or still on the outgoing tab), still accept
+    // a frame-matched single-slot replacement if `previous_focused` matches
+    // the outgoing tab or was never recorded.
+    let focus_lagging = context.focused.is_none() || context.focused == stale.first();
+    let previous_focused = model
+        .continuity
+        .get(&stale[0].app)
+        .and_then(|value| value.previous_focused.as_ref());
+    focus_lagging && (previous_focused == stale.first() || previous_focused.is_none())
 }
 
 /// The candidate sits where the slot's window was asked to go, or, when the

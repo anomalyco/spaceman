@@ -28,6 +28,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             || self.backend.any_mouse_button_down()
             || pointer != Some(point)
             || self.space_transition_until().is_some()
+            // Outside every display's usable frame (menu bar or pinned Dock strip, #729).
+            || !outputs
+                .frames()
+                .any(|frame| frame.contains(point.0, point.1))
             // The pointer stayed put but what is in front of it changed while
             // the hover waited in the queue: a workspace switch showed a float
             // over the tile (#539). Hovering never raises a tile over it.

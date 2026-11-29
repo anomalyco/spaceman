@@ -49,11 +49,71 @@ struct ParkContext<'a> {
     displays: &'a [crate::Rect],
     screens: &'a [crate::Rect],
     frontmost: &'a Option<AppInstanceId>,
+    focused: &'a Option<crate::PhysicalWindowId>,
+    bulk_reappeared_apps: &'a HashSet<AppInstanceId>,
     server_frames: &'a HashMap<u32, crate::Rect>,
     visible: &'a [ResolvedWorkspace],
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
+    pub(super) fn note_set_aside_app(&mut self, app: &AppInstanceId) {
+        let now = self.backend.now();
+        self.parked.note_set_aside_app(app, now);
+    }
+
+    fn app_recently_set_aside(&mut self, app: &AppInstanceId) -> bool {
+        let now = self.backend.now();
+        self.parked.app_recently_set_aside(app, now)
+    }
+
+    /// Apps that have more than one parked window back on screen simultaneously
+    /// (e.g. a `⌘H` bulk unhide clamping hidden-workspace siblings on screen, #787).
+    fn bulk_reappeared_apps(
+        &self,
+        displays: &[crate::Rect],
+        server_frames: &HashMap<u32, crate::Rect>,
+    ) -> HashSet<AppInstanceId> {
+        let mut counts = HashMap::<&AppInstanceId, usize>::new();
+        for window in self.parked.keys() {
+            if self.parked.awaits_display(window) || self.stays_on_screen(window) {
+                continue;
+            }
+            if server_frames
+                .get(&window.window_id)
+                .is_some_and(|frame| crate::geometry::shows_on(*frame, displays))
+            {
+                *counts.entry(&window.app).or_insert(0) += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .filter(|&(_, count)| count > 1)
+            .map(|(app, _)| app.clone())
+            .collect()
+    }
+
+    /// Whether a parked window that reappeared on screen was intentionally
+    /// summoned rather than clamped back by a background bounds restore, Space
+    /// slide (#489), native fullscreen sibling (#795), or `⌘H` unhide (#787).
+    /// Requires per-window focus when another window holds focus; when no
+    /// focused window is reported, still honors a lone frontmost overlay unless
+    /// the app is undergoing a bulk or post-hide unhide.
+    fn is_intentionally_summoned(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        frontmost: Option<&AppInstanceId>,
+        focused: Option<&crate::PhysicalWindowId>,
+        bulk_reappeared: bool,
+    ) -> bool {
+        if frontmost != Some(&window.app) || self.returned_by_space_slide(window) {
+            return false;
+        }
+        match focused {
+            Some(focused) => focused == window,
+            None => !bulk_reappeared && !self.app_recently_set_aside(&window.app),
+        }
+    }
+
     /// A window observed on-screen while still recorded as parked was brought back by
     /// its app or the user. Accessibility frames can be stale right after a park, so
     /// the reappearance must be confirmed by the window server before trusting it.
@@ -77,17 +137,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let target = visible
             .iter()
             .find(|resolved| resolved.output.contains_center(frame))?;
-        if self.backend.frontmost_application().as_ref() != Some(&window.id.app) {
-            // A background reappearance is an app re-asserting its saved bounds
-            // (Electron does this on screen-parameter changes), not the user
-            // summoning the window. Keep the recovery frame; parking pushes it
-            // back off-screen instead of re-homing it.
-            return None;
-        }
-        if self.returned_by_space_slide(&window.id) {
-            // macOS put it back while leaving the app's fullscreen Space (#489),
-            // or the app did while its native fullscreen window has focus (#795);
-            // parking pushes it back off-screen.
+        let frontmost = self.backend.frontmost_application();
+        let focused = self.backend.focused_window();
+        let displays: Vec<_> = visible.iter().map(|resolved| resolved.output).collect();
+        let bulk = self
+            .bulk_reappeared_apps(&displays, server_frames)
+            .contains(&window.id.app);
+        if !self.is_intentionally_summoned(&window.id, frontmost.as_ref(), focused.as_ref(), bulk) {
             return None;
         }
         self.honor_reappearance(&window.id, frame, original, target)
@@ -163,10 +219,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let displays = outputs.frames().collect::<Vec<_>>();
         let screens = outputs.screens();
         let frontmost = self.backend.frontmost_application();
+        let focused = self.backend.focused_window();
+        let bulk_reappeared_apps = self.bulk_reappeared_apps(&displays, server_frames);
         let context = ParkContext {
             displays: &displays,
             screens: &screens,
             frontmost: &frontmost,
+            focused: &focused,
+            bulk_reappeared_apps: &bulk_reappeared_apps,
             server_frames,
             visible,
         };
@@ -367,9 +427,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let moved_since_park = self.parked.settling_from(window, now).is_some_and(|from| {
             !server.position_approximately_equals(from, RESTORE_CONFIRM_TOLERANCE)
         });
+        let bulk = context.bulk_reappeared_apps.contains(&window.app);
+        let unhide_return = bulk || self.app_recently_set_aside(&window.app);
         if (self.parked.settling(window, now) && !moved_since_park)
-            || (context.frontmost.as_ref() == Some(&window.app)
-                && !self.returned_by_space_slide(window))
+            || self.is_intentionally_summoned(
+                window,
+                context.frontmost.as_ref(),
+                context.focused.as_ref(),
+                bulk,
+            )
         {
             return None;
         }
@@ -387,7 +453,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // position stays parked off-screen.
             return None;
         }
-        if self.parked.reparks(window) >= REPARK_ATTEMPT_LIMIT {
+        if !unhide_return && self.parked.reparks(window) >= REPARK_ATTEMPT_LIMIT {
             // The app undoes every park. Fighting on would flicker forever;
             // honor the reappearance instead (re-home, then exempt it from
             // parking if it keeps happening).
@@ -419,10 +485,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.backend.set_parked_position(window, target),
             macos::ApplyOutcome::Applied
         ) {
-            // Only a confirmed park write that the app later undoes proves the
-            // app is fighting parking; transient Gone/Unavailable errors during
-            // display reconfiguration must not escalate and adopt the window.
-            self.parked.repark_applied(window, now);
+            // Bulk or post-hide unhides (#787) re-park cleanly without counting
+            // toward re-park escalation or a parking exemption.
+            if unhide_return {
+                self.parked.park_applied(window, now);
+            } else {
+                // Only a confirmed park write that the app later undoes proves the
+                // app is fighting parking; transient Gone/Unavailable errors during
+                // display reconfiguration must not escalate and adopt the window.
+                self.parked.repark_applied(window, now);
+            }
         }
         None
     }

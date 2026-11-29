@@ -597,6 +597,8 @@ fn reappearing_parked_tile_keeps_fullscreen_layout_and_emits_hud() {
     assert_eq!(rt.backend.frames[&first], rt.backend.frames[&second]);
 
     rt.backend.frames.insert(returning.clone(), frame(100));
+    rt.backend.focused = Some(returning.clone());
+    rt.guard_departure(Some(returning.clone()), Some(returning.app.clone()));
     let returned = [
         (first.clone(), frame(40)),
         (second.clone(), frame(500)),
@@ -604,7 +606,7 @@ fn reappearing_parked_tile_keeps_fullscreen_layout_and_emits_hud() {
     ];
     rt.backend.observation = Some(observation_for_windows(
         "com.example.Test",
-        &first,
+        &returning,
         &returned,
     ));
     let status = rt.cycle(outputs(), &cancelled).unwrap();
@@ -661,9 +663,11 @@ fn reappearing_parked_floating_window_preserves_fullscreen_layout() {
     assert!(rt.workspaces.deck(WorkspaceId::ONE).is_monocle());
 
     rt.backend.frames.insert(floating.clone(), frame(100));
+    rt.backend.focused = Some(floating.clone());
+    rt.guard_departure(Some(floating.clone()), Some(floating.app.clone()));
     let mut returned = observation_for_windows(
         "com.example.Test",
-        &first,
+        &floating,
         &[
             (first.clone(), frame(40)),
             (second.clone(), frame(500)),

@@ -386,6 +386,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if !self.backend.confirms_set_aside(&window) {
                 continue;
             }
+            self.note_set_aside_app(&window.app);
             if self.workspaces.workspace_of(&window) != Some(workspace) {
                 floats.push(window);
                 continue;

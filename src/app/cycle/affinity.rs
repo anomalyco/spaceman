@@ -101,8 +101,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if has_floating {
                 let floating_windows = self.workspaces.floating_windows_for_app(&app.id);
                 for window in floating_windows {
+                    let pending_summon = self.parked.summon_destination(&window).is_some();
                     if windows.iter().any(|observed| observed.id == window)
-                        || self.parked.contains_key(&window)
+                        || (self.parked.contains_key(&window) && !pending_summon)
                     {
                         self.omitted_windows.remove(&window);
                     } else if server_frames.contains_key(&window.window_id)
@@ -110,6 +111,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     {
                         // Minimized (⌘M) or its app hidden (⌘H): set aside, not closed. It
                         // keeps its float, so restoring it brings it back floating (#699).
+                        self.note_set_aside_app(&window.app);
                         self.omitted_windows.remove(&window);
                     } else if self.hand_float_to_incoming_tab(
                         &app.bundle_id,
@@ -119,6 +121,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     ) {
                         // The tab group now shows another tab, which keeps the float (#747).
                         self.omitted_windows.remove(&window);
+                    } else if pending_summon {
+                        // Summon still awaiting window-server confirmation: keep its
+                        // Scratchpad residency until confirmed or handed off (#765).
+                        self.omitted_windows.remove(&window);
                     } else if self.omitted_float_is_on_another_desktop(
                         &window,
                         server_frames,
@@ -126,6 +132,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     ) {
                         // Left on the desktop a Space slide left; its omission entry
                         // remembers that until the window is observed again (#768).
+                    } else if self.omitted_float_awaits_incoming_tab(
+                        &window,
+                        server_frames,
+                        &mut handoff_recheck,
+                    ) {
+                        // Ordered out while another tab of its group is still settling (#765).
                     } else if !self.omitted_float_is_settling(&window, &mut onscreen_frames) {
                         log_event!("forget floating {:?}: not observed and not parked", window);
                         self.workspaces.forget_floating(&window);
@@ -354,9 +366,34 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         app_owns_window = true;
                         app_owns_tiled = true;
                         FrozenWindowAffinity::ExplicitRoute(target)
+                    } else if let Some(deadline) = self.hold_non_routed_tab_handoff(
+                        window,
+                        focused.as_ref(),
+                        windows,
+                        visible,
+                        &mut onscreen_frames,
+                    ) {
+                        held_apps.insert(app.id.clone());
+                        handoff_recheck =
+                            Some(handoff_recheck.map_or(deadline, |at: Instant| at.min(deadline)));
+                        FrozenWindowAffinity::Ignored
                     } else {
                         FrozenWindowAffinity::CurrentDisplay
                     }
+                } else if app_owns_tiled
+                    && let Some(deadline) = self.hold_non_routed_tab_handoff(
+                        window,
+                        focused.as_ref(),
+                        windows,
+                        visible,
+                        &mut onscreen_frames,
+                    )
+                {
+                    // Mid native-tab handoff on a non-routed app (#763).
+                    held_apps.insert(app.id.clone());
+                    handoff_recheck =
+                        Some(handoff_recheck.map_or(deadline, |at: Instant| at.min(deadline)));
+                    FrozenWindowAffinity::Ignored
                 } else {
                     app_owns_window = true;
                     app_owns_tiled = true;
@@ -394,7 +431,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         windows: &[crate::ObservedWindow],
         visible: &[ResolvedWorkspace],
     ) -> bool {
-        if focused != Some(&window.id) {
+        if focused != Some(&window.id) && !self.tab_handoff_settled(&window.id) {
             return false;
         }
         let Some(resolved) = visible

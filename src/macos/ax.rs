@@ -93,33 +93,63 @@ pub fn window_server_frame(id: &PhysicalWindowId) -> Option<Rect> {
         .map(|window| window.frame)
 }
 
+/// `kCGDockWindowLevel`: the Dock window sits at layer 20.
+const DOCK_LAYER: i64 = 20;
 /// `kCGPopUpMenuWindowLevel`: open menus, from the menu bar or a context menu.
 const POP_UP_MENU_LAYER: i64 = 101;
+/// A real Dock tile strip is always thinner than this along its short edge;
+/// macOS 26/27's full-display Dock backdrop spans the entire screen (#729).
+const DOCK_STRIP_MAX_THICKNESS: i32 = 200;
 
-/// One on-screen window for [`hover_target`]: owner, ID, layer and frame.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct StackedWindow {
+/// One on-screen window for [`hover_target`]: owner, ID, layer, alpha, frame
+/// and WindowServer owner name.
+#[derive(Clone, Debug)]
+pub(super) struct StackedWindow<'a> {
     pub(super) pid: i32,
     pub(super) id: CGWindowID,
     pub(super) layer: i64,
+    pub(super) alpha: f64,
     pub(super) frame: Rect,
+    pub(super) owner_name: Option<&'a str>,
 }
 
-/// The window focus follows mouse may focus at `point`: the front-most window
-/// there, when it is an ordinary (layer 0) window of another process and no
-/// menu is open. The menu bar, the Dock, a menu, a popover or Spaceman's own
-/// HUD and Settings in front of the point give nothing. `stack` is front to back.
+fn is_visible_alpha(alpha: f64) -> bool {
+    !alpha.is_nan() && alpha > 0.0
+}
+
+/// Transparent overlays (`alpha <= 0`) and macOS 26/27's full-display Dock
+/// backdrop at layer 20 do not intercept pointer focus (#729). Narrow Dock
+/// strips, menus, popovers, Spotlight and Spaceman's own windows still block.
+fn skip_hover_overlay(window: &StackedWindow<'_>) -> bool {
+    if !is_visible_alpha(window.alpha) {
+        return true;
+    }
+    window.layer == DOCK_LAYER
+        && window.owner_name == Some("Dock")
+        && window.frame.width > DOCK_STRIP_MAX_THICKNESS
+        && window.frame.height > DOCK_STRIP_MAX_THICKNESS
+}
+
+/// The window focus follows mouse may focus at `point`: the front-most
+/// interactive window there, when it is an ordinary (layer 0) window of
+/// another process and no menu is open. The menu bar, a narrow Dock strip, a
+/// menu, a popover, Spotlight or Spaceman's own HUD and Settings in front of
+/// the point give nothing, while transparent overlays and the Dock's
+/// full-display layer-20 backdrop are skipped (#729). `stack` is front to back.
 pub(super) fn hover_target(
-    stack: &[StackedWindow],
+    stack: &[StackedWindow<'_>],
     point: (i32, i32),
     own_pid: i32,
 ) -> Option<CGWindowID> {
-    if stack.iter().any(|window| window.layer == POP_UP_MENU_LAYER) {
+    if stack
+        .iter()
+        .any(|window| window.layer == POP_UP_MENU_LAYER && is_visible_alpha(window.alpha))
+    {
         return None;
     }
     let front = stack
         .iter()
-        .find(|window| window.frame.contains(point.0, point.1))?;
+        .find(|window| window.frame.contains(point.0, point.1) && !skip_hover_overlay(window))?;
     (front.layer == 0 && front.pid != own_pid).then_some(front.id)
 }
 
@@ -130,18 +160,26 @@ pub fn hover_window_at(point: (i32, i32)) -> Option<CGWindowID> {
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
     )?;
-    let stack = cf_array_items::<CFDictionary>(&list)
+    let owned: Vec<_> = cf_array_items::<CFDictionary>(&list)
         .filter_map(|entry| {
             let (pid, id, layer) = window_server_entry(entry)?;
             let frame = window_server_bounds(entry)?;
-            Some(StackedWindow {
-                pid,
-                id,
-                layer,
-                frame,
-            })
+            let alpha = window_server_alpha(entry);
+            let owner_name = window_server_owner_name(entry);
+            Some((pid, id, layer, alpha, frame, owner_name))
         })
-        .collect::<Vec<_>>();
+        .collect();
+    let stack: Vec<_> = owned
+        .iter()
+        .map(|(pid, id, layer, alpha, frame, owner_name)| StackedWindow {
+            pid: *pid,
+            id: *id,
+            layer: *layer,
+            alpha: *alpha,
+            frame: *frame,
+            owner_name: owner_name.as_deref(),
+        })
+        .collect();
     let own_pid = i32::try_from(std::process::id()).ok()?;
     hover_target(&stack, point, own_pid)
 }

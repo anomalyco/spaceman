@@ -434,62 +434,232 @@ fn any_held_mouse_button_counts_as_down() {
     }
 }
 
+fn stacked(
+    pid: i32,
+    id: u32,
+    layer: i64,
+    alpha: f64,
+    frame: Rect,
+    owner_name: Option<&'static str>,
+) -> StackedWindow<'static> {
+    StackedWindow {
+        pid,
+        id,
+        layer,
+        alpha,
+        frame,
+        owner_name,
+    }
+}
+
 #[test]
 fn hover_focuses_only_an_ordinary_window_in_front_of_the_pointer() {
-    let tile = StackedWindow {
-        pid: 2,
-        id: 20,
-        layer: 0,
-        frame: Rect {
+    let tile = stacked(
+        2,
+        20,
+        0,
+        1.0,
+        Rect {
             x: 0,
             y: 30,
             width: 800,
             height: 800,
         },
-    };
-    let menu_bar = StackedWindow {
-        pid: 3,
-        id: 30,
-        layer: 24,
-        frame: Rect {
+        Some("Editor"),
+    );
+    let menu_bar = stacked(
+        3,
+        30,
+        24,
+        1.0,
+        Rect {
             x: 0,
             y: 0,
             width: 1600,
             height: 30,
         },
-    };
-    let hud = StackedWindow {
-        pid: 1,
-        id: 10,
-        layer: 0,
-        frame: Rect {
+        Some("Window Server"),
+    );
+    let hud = stacked(
+        1,
+        10,
+        0,
+        1.0,
+        Rect {
             x: 300,
             y: 300,
             width: 200,
             height: 100,
         },
-    };
+        Some("Spaceman"),
+    );
     let own = 1;
     assert_eq!(
-        hover_target(&[menu_bar, hud, tile], (100, 100), own),
+        hover_target(
+            &[menu_bar.clone(), hud.clone(), tile.clone()],
+            (100, 100),
+            own
+        ),
         Some(20)
     );
     // The menu bar, and Spaceman's own HUD or Settings, are not hovers.
-    assert_eq!(hover_target(&[menu_bar, hud, tile], (100, 10), own), None);
-    assert_eq!(hover_target(&[menu_bar, hud, tile], (350, 350), own), None);
+    assert_eq!(
+        hover_target(
+            &[menu_bar.clone(), hud.clone(), tile.clone()],
+            (100, 10),
+            own
+        ),
+        None
+    );
+    assert_eq!(
+        hover_target(&[menu_bar.clone(), hud, tile.clone()], (350, 350), own),
+        None
+    );
     // Nothing under the pointer.
-    assert_eq!(hover_target(&[menu_bar, tile], (1200, 400), own), None);
+    assert_eq!(
+        hover_target(&[menu_bar.clone(), tile.clone()], (1200, 400), own),
+        None
+    );
     // An open menu anywhere holds focus where it is.
-    let menu = StackedWindow {
-        pid: 3,
-        id: 40,
-        layer: 101,
-        frame: Rect {
+    let menu = stacked(
+        3,
+        40,
+        101,
+        1.0,
+        Rect {
             x: 900,
             y: 30,
             width: 200,
             height: 300,
         },
-    };
+        Some("Window Server"),
+    );
     assert_eq!(hover_target(&[menu, menu_bar, tile], (100, 100), own), None);
+}
+
+#[test]
+fn hover_skips_full_display_dock_backdrop_and_transparent_overlays() {
+    let own = 1;
+    let display = Rect {
+        x: 0,
+        y: 0,
+        width: 1470,
+        height: 956,
+    };
+    // #729: on macOS 26/27 Dock owns a full-display layer-20 window.
+    let dock_backdrop = stacked(4, 41, 20, 1.0, display, Some("Dock"));
+    let transparent = stacked(5, 51, 25, 0.0, display, Some("Overlay"));
+    let tile_front = stacked(
+        2,
+        21,
+        0,
+        1.0,
+        Rect {
+            x: 0,
+            y: 33,
+            width: 735,
+            height: 850,
+        },
+        Some("Editor"),
+    );
+    let tile_back = stacked(
+        6,
+        22,
+        0,
+        1.0,
+        Rect {
+            x: 0,
+            y: 33,
+            width: 1470,
+            height: 850,
+        },
+        Some("Browser"),
+    );
+
+    // (a) Full-display Dock backdrop and transparent overlay do not hide the app window.
+    assert_eq!(
+        hover_target(
+            &[
+                transparent.clone(),
+                dock_backdrop.clone(),
+                tile_front.clone(),
+                tile_back.clone(),
+            ],
+            (200, 200),
+            own,
+        ),
+        Some(21)
+    );
+    // (c) Multi-window overlap picks the topmost layer-0 window.
+    assert_eq!(
+        hover_target(
+            &[dock_backdrop.clone(), tile_front.clone(), tile_back.clone()],
+            (900, 200),
+            own,
+        ),
+        Some(22)
+    );
+
+    // (b) Real interactive overlays above layer 0 (popover, Spotlight, narrow Dock strip) still block.
+    let popover = stacked(
+        2,
+        61,
+        3,
+        1.0,
+        Rect {
+            x: 150,
+            y: 150,
+            width: 240,
+            height: 180,
+        },
+        Some("Editor"),
+    );
+    assert_eq!(
+        hover_target(
+            &[dock_backdrop.clone(), popover, tile_front.clone()],
+            (200, 200),
+            own,
+        ),
+        None
+    );
+
+    let spotlight = stacked(
+        7,
+        71,
+        23,
+        1.0,
+        Rect {
+            x: 400,
+            y: 180,
+            width: 680,
+            height: 430,
+        },
+        Some("Spotlight"),
+    );
+    assert_eq!(
+        hover_target(
+            &[dock_backdrop.clone(), spotlight, tile_back.clone()],
+            (600, 300),
+            own,
+        ),
+        None
+    );
+
+    let dock_strip = stacked(
+        4,
+        42,
+        20,
+        1.0,
+        Rect {
+            x: 300,
+            y: 886,
+            width: 870,
+            height: 70,
+        },
+        Some("Dock"),
+    );
+    assert_eq!(
+        hover_target(&[dock_strip, tile_back], (500, 910), own),
+        None
+    );
 }

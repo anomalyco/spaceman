@@ -13,6 +13,15 @@ use super::*;
 pub(in crate::app) const TAB_HANDOFF_SETTLE: Duration = Duration::from_secs(1);
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
+    /// Whether `window` was held mid-handoff and its settle window has now
+    /// expired, so a frame-matched single-slot replacement can proceed even if
+    /// `AXFocusedWindow` stayed lagged (#718/#763).
+    pub(super) fn tab_handoff_settled(&self, window: &crate::PhysicalWindowId) -> bool {
+        self.tab_handoffs
+            .get(window)
+            .is_some_and(|since| self.backend.now() >= *since + TAB_HANDOFF_SETTLE)
+    }
+
     /// When `window`, unbound and at the frame of one of its app's tiles on the visible
     /// workspace it opened over, is held mid-handoff: the deadline its hold ends.
     pub(super) fn hold_tab_handoff(
@@ -31,18 +40,63 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !pending {
             return None;
         }
+        self.begin_tab_handoff_hold(&window.id, resolved.workspace)
+    }
+
+    /// Holds an unbound window of a non-routed app when it sits at one of its
+    /// app's tiles mid-handoff (#763): either focus has not yet reached
+    /// `window`, or the outgoing tile's window is already omitted/ordered out.
+    /// Does not delay a genuinely new focused window opened on top of an
+    /// on-screen sibling tile.
+    pub(super) fn hold_non_routed_tab_handoff(
+        &mut self,
+        window: &crate::ObservedWindow,
+        focused: Option<&crate::PhysicalWindowId>,
+        windows: &[crate::ObservedWindow],
+        visible: &[ResolvedWorkspace],
+        onscreen: &mut Option<Option<HashMap<u32, crate::Rect>>>,
+    ) -> Option<Instant> {
+        let resolved = visible
+            .iter()
+            .find(|resolved| resolved.screen.contains_center(window.frame))?;
+        let outgoing = self
+            .workspaces
+            .engine(resolved.workspace)
+            .native_tab_handoff_target(&self.layout_settings(resolved.output), window, windows)?;
+        let outgoing_listed = windows.iter().any(|other| other.id == outgoing);
+        if outgoing_listed {
+            // While the outgoing window is still on screen in WindowServer,
+            // another window at the same frame is a newly opened sibling, not
+            // an ordered-out native tab mid-handoff.
+            let frames = onscreen.get_or_insert_with(|| self.backend.onscreen_window_frames());
+            if frames
+                .as_ref()
+                .is_none_or(|frames| frames.contains_key(&outgoing.window_id))
+            {
+                return None;
+            }
+        } else if focused == Some(&window.id) {
+            // Focus is already on the incoming tab and the outgoing tab is gone:
+            // reconciliation can replace the slot immediately without waiting.
+            return None;
+        }
+        self.begin_tab_handoff_hold(&window.id, resolved.workspace)
+    }
+
+    fn begin_tab_handoff_hold(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        workspace: WorkspaceId,
+    ) -> Option<Instant> {
         let now = self.backend.now();
-        let since = *self
-            .tab_handoffs
-            .entry(window.id.clone())
-            .or_insert_with(|| {
-                log_event!(
-                    "hold {:?}: a native tab mid-handoff at workspace {}'s tile",
-                    window.id,
-                    resolved.workspace
-                );
-                now
-            });
+        let since = *self.tab_handoffs.entry(window.clone()).or_insert_with(|| {
+            log_event!(
+                "hold {:?}: a native tab mid-handoff at workspace {}'s tile",
+                window,
+                workspace
+            );
+            now
+        });
         let deadline = since + TAB_HANDOFF_SETTLE;
         (now < deadline).then_some(deadline)
     }

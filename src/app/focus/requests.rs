@@ -138,6 +138,69 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         input.key_down.min(input.mouse_down) < elapsed
     }
 
+    /// #746: minimizing (`⌘M`) or hiding (`⌘H`) the previously focused window
+    /// on a visible workspace can make macOS hand focus to a parked sibling of
+    /// the same app on a hidden workspace. Guard that departure so focus-follow
+    /// keeps the display on the current workspace and focuses another visible
+    /// window there when one is available.
+    pub(in crate::app) fn guard_set_aside_sibling_focus(
+        &mut self,
+        focused: Option<&crate::PhysicalWindowId>,
+        frontmost: Option<&AppInstanceId>,
+        focus_workspace: WorkspaceId,
+        visible: &[ResolvedWorkspace],
+    ) -> bool {
+        let Some(previous) = self.focus.mru().front().cloned() else {
+            return false;
+        };
+        if previous.workspace == focus_workspace
+            || !visible
+                .iter()
+                .any(|resolved| resolved.workspace == previous.workspace)
+            || frontmost != Some(&previous.window.app)
+            || focused == Some(&previous.window)
+            || self.parked.contains_key(&previous.window)
+            || !self.backend.confirms_set_aside(&previous.window)
+        {
+            return false;
+        }
+        self.note_set_aside_app(&previous.window.app);
+        log_event!(
+            "focus follow: {:?} was set aside on workspace {}; holding {:?} on workspace {}",
+            previous.window,
+            previous.workspace,
+            focused,
+            focus_workspace
+        );
+        self.guard_departure(focused.cloned(), frontmost.cloned());
+        let candidates = self.shown_focus_candidates(previous.workspace);
+        let mru_candidates: Vec<_> = self
+            .focus
+            .mru()
+            .in_workspace(previous.workspace)
+            .map(|entry| entry.window.clone())
+            .collect();
+        let fallback = mru_candidates
+            .into_iter()
+            .find(|candidate| {
+                candidates.contains(candidate)
+                    && *candidate != previous.window
+                    && !self.parked.contains_key(candidate)
+                    && !self.backend.confirms_set_aside(candidate)
+            })
+            .or_else(|| {
+                candidates.into_iter().find(|candidate| {
+                    *candidate != previous.window
+                        && !self.parked.contains_key(candidate)
+                        && !self.backend.confirms_set_aside(candidate)
+                })
+            });
+        if let Some(target) = fallback {
+            let _: bool = self.request_focus(&target, [focused.cloned()]);
+        }
+        true
+    }
+
     /// Guards the focus left behind so focus follow does not chase it.
     pub(in crate::app) fn guard_departure(
         &mut self,
