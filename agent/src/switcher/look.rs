@@ -1,67 +1,69 @@
-//! The Desk Switcher's visual tokens: two pills of real Liquid Glass (`NSGlassEffectView`
-//! through Rune's `SystemMaterial::Glass` in the live panel, a backdrop blur standing in for it
-//! in Playground renders) under a whisper of frost, a specular rim and Core Animation contact and
-//! ambient shadows, in both Dark and Light appearance. Etched-glass desk wells and frosted window
-//! sheets on one cool slate hue, concentric radii with compile-time proofs, app tints sampled from
-//! each icon, and critically damped zero-bounce springs. Never shows window titles.
-
-use std::collections::HashMap;
+//! The Desk Switcher's visual tokens, after macOS's own `⌘Tab`: two pills of clear Liquid Glass
+//! (`NSGlassEffectView` through Rune's `SystemMaterial::Glass` live, a backdrop blur standing in
+//! for it in Playground renders) with a specular rim and Core Animation shadows, in Dark and Light.
+//! One neutral frosted selection square, no colour anywhere but the app icons, miniature desks of
+//! plain frosted window rectangles, concentric radii with compile-time proofs, and critically
+//! damped zero-bounce springs. Never shows window titles.
 
 use rune::{Color, El, Shadow, Spring, SystemMaterial, TextStyle, el, oklch};
 
 /// Every neutral sits on this cool slate hue, matching `window_overlay::look`.
 const HUE: f32 = 255.0;
 
-// Top pill: the ⌘Tab app row.
-pub const PILL_RADIUS: f32 = 34.0;
-pub const PILL_PAD_X: f32 = 12.0;
+// Top pill: the ⌘Tab app row, at macOS's proportions.
+pub const PILL_PAD_X: f32 = 18.0;
+pub const PILL_PAD_TOP: f32 = 18.0;
+/// One app's selection square (and column), and its icon image, before many apps narrow them.
+/// A macOS icon image keeps its grid's margin, so a 96 pt image draws a 77 pt icon framed by
+/// the square as `⌘Tab` frames it.
+pub const CELL: f32 = 108.0;
+pub const ICON: f32 = 96.0;
+/// Where an icon's artwork ends inside its image, from the top: the rest is grid margin.
+pub const ICON_ART_BOTTOM: f32 = 0.91;
+pub const SELECT_RADIUS: f32 = 22.0;
+pub const PILL_RADIUS: f32 = 40.0;
+const _: () = assert!(SELECT_RADIUS + PILL_PAD_TOP == PILL_RADIUS);
+/// The name sits this far under the selection square, in a band this tall.
+pub const LABEL_GAP: f32 = 6.0;
+pub const LABEL_BAND: f32 = 24.0;
+pub const LABEL_LINE: f32 = 16.0;
+const _: () = assert!(LABEL_GAP + LABEL_LINE <= LABEL_BAND);
+pub const PILL_PAD_BOTTOM: f32 = 12.0;
+/// The widest the row may grow before its columns narrow.
+pub const PILL_MAX_W: f32 = 1080.0;
+pub const LABEL_MAX_W: f32 = 280.0;
 /// Pill and tray widths closer than this snap to the wider one.
 pub const MATCH_W: f32 = 48.0;
-pub const PILL_PAD_TOP: f32 = 12.0;
-pub const PILL_PAD_BOTTOM: f32 = 8.0;
-/// One app's column, and the most the row may span before columns narrow.
-pub const CELL_W: f32 = 80.0;
-pub const PILL_MAX_W: f32 = 1000.0;
-pub const ICON: f32 = 62.0;
-/// The glass selection lens behind the selected app, inset so its corners run concentric with
-/// the pill.
-pub const PEDESTAL_INSET_X: f32 = 3.0;
-pub const PEDESTAL_H: f32 = 84.0;
-pub const PEDESTAL_RADIUS: f32 = 22.0;
-const _: () = assert!(PEDESTAL_RADIUS + PILL_PAD_TOP == PILL_RADIUS);
-pub const ICON_TOP: f32 = 7.0;
+/// Window dots sit this far under the icon's artwork, inside the selection square.
 pub const PIP: f32 = 4.0;
-pub const PIP_GAP: f32 = 3.0;
-pub const PIP_TOP: f32 = 73.0;
-const _: () = assert!(PIP_TOP >= ICON_TOP + ICON + 3.0 && PIP_TOP + PIP <= PEDESTAL_H - 5.0);
+pub const PIP_GAP: f32 = 4.0;
+pub const PIP_BELOW_ICON: f32 = 3.0;
+const _: () =
+    assert!((CELL - ICON) / 2.0 + ICON * ICON_ART_BOTTOM + PIP_BELOW_ICON + PIP + 3.0 <= CELL);
 pub const MAX_PIPS: usize = 6;
-pub const LABEL_H: f32 = 24.0;
-pub const LABEL_W: f32 = 240.0;
 /// The tray floats this far below the pill.
-pub const PILL_GAP: f32 = 12.0;
+pub const PILL_GAP: f32 = 14.0;
 
-// Bottom pill: the desk tray.
-pub const TRAY_RADIUS: f32 = 26.0;
+// Bottom pill: the desk dock.
 pub const TRAY_PAD_X: f32 = 14.0;
-pub const TRAY_PAD_TOP: f32 = 12.0;
+pub const TRAY_PAD_TOP: f32 = 10.0;
 pub const TRAY_PAD_BOTTOM: f32 = 14.0;
-pub const TRAY_MAX_W: f32 = 980.0;
-/// Resting tray strength while Tab flicks through apps, and its lift once it wakes.
-pub const TRAY_REST_OPACITY: f32 = 0.88;
+pub const TRAY_RADIUS: f32 = 26.0;
+const _: () = assert!(SCREEN_RADIUS + TRAY_PAD_X == TRAY_RADIUS);
+pub const TRAY_MAX_W: f32 = 1100.0;
+/// Resting dock strength while Tab flicks through apps, and its lift once it wakes.
+pub const TRAY_REST_OPACITY: f32 = 0.92;
 pub const TRAY_LIFT: f32 = 3.0;
 
 /// Every desk screen shares one height; its width follows its display's shape.
-pub const SCREEN_H: f32 = 100.0;
-pub const LANDSCAPE_W: f32 = 160.0;
+pub const SCREEN_H: f32 = 90.0;
+pub const LANDSCAPE_W: f32 = 148.0;
 pub const SCREEN_RADIUS: f32 = 12.0;
-pub const SCREEN_INSET: f32 = 5.0;
-pub const TILE_RADIUS: f32 = 7.0;
+pub const SCREEN_INSET: f32 = 4.0;
+pub const TILE_RADIUS: f32 = 8.0;
 const _: () = assert!(TILE_RADIUS + SCREEN_INSET == SCREEN_RADIUS);
 pub const TILE_GAP: f32 = 1.5;
-pub const TILE_BAR_H: f32 = 7.0;
-/// A tile at least this tall shows its title strip and traffic lights.
-pub const TILE_BAR_MIN_H: f32 = 34.0;
-pub const STACK_CHIP_H: f32 = 22.0;
+pub const STACK_CHIP_H: f32 = 20.0;
 pub const STACK_CHIP_W: f32 = 26.0;
 pub const STACK_CHIP_GAP: f32 = 4.0;
 pub const STACK_CHIP_RADIUS: f32 = 6.0;
@@ -69,30 +71,31 @@ pub const STACK_CHIP_RADIUS: f32 = 6.0;
 pub const RING_OUTSET: f32 = 2.0;
 pub const RING_STROKE: f32 = 2.0;
 
-pub const HEADER_H: f32 = 20.0;
+/// The workspace numeral over each desk.
+pub const HEADER_H: f32 = 14.0;
 pub const HEADER_GAP: f32 = 6.0;
 
-/// The recessed Float Shelf under a desk with floating or Scratchpad windows.
-pub const SHELF_GAP: f32 = 7.0;
-pub const SHELF_H: f32 = 30.0;
-pub const SHELF_PAD: f32 = 3.0;
-pub const SHELF_RADIUS: f32 = 10.0;
-pub const CHIP: f32 = 24.0;
-pub const CHIP_RADIUS: f32 = 7.0;
-pub const CHIP_GAP: f32 = 4.0;
-const _: () = assert!(CHIP_RADIUS + SHELF_PAD == SHELF_RADIUS);
-const _: () = assert!(CHIP + 2.0 * SHELF_PAD == SHELF_H);
-
 pub const CARD_GAP: f32 = 12.0;
-pub const ROW_GAP: f32 = 14.0;
-pub const DISPLAY_LABEL_H: f32 = 16.0;
-pub const DISPLAY_LABEL_GAP: f32 = 6.0;
-pub const DISPLAY_GAP: f32 = 26.0;
+pub const ROW_GAP: f32 = 12.0;
+pub const DISPLAY_GAP: f32 = 28.0;
+/// Displays group apart from each other more than desks do.
+const _: () = assert!(DISPLAY_GAP > CARD_GAP);
 pub const MAX_CARDS_PER_ROW: usize = 5;
 
-/// The header's Float drop pill, shown only while a window is dragged.
-pub const FLOAT_DROP_W: f32 = 52.0;
-pub const FLOAT_DROP_H: f32 = 18.0;
+/// The Floating section past the dock's hairline: this much air either side of it, then one
+/// well of float tiles in two rows, as tall as a desk.
+pub const FLOAT_SEP_GAP: f32 = 14.0;
+pub const FLOAT_PAD: f32 = 5.0;
+pub const FLOAT_GAP: f32 = 4.0;
+pub const FLOAT_TILE: f32 = (SCREEN_H - 2.0 * FLOAT_PAD - FLOAT_GAP) / 2.0;
+pub const FLOAT_RADIUS: f32 = 7.0;
+const _: () = assert!(FLOAT_RADIUS + FLOAT_PAD == SCREEN_RADIUS);
+pub const FLOAT_ICON: f32 = 24.0;
+/// Columns before float tiles start to overlap.
+pub const FLOAT_MAX_COLS: usize = 5;
+pub const FLOAT_TAG: f32 = 13.0;
+/// The drop pocket that opens past the hairline while dragging, when nothing floats yet.
+pub const POCKET_W: f32 = 52.0;
 
 // Drag ghost.
 pub const GHOST_H: f32 = 46.0;
@@ -106,7 +109,7 @@ pub const DRAG_SLOP: f32 = 4.0;
 // Motion: critically damped springs (zero bounce).
 pub const ENTER: Spring = Spring::new(0.11, 0.0);
 pub const EXIT: Spring = Spring::new(0.085, 0.0);
-pub const PEDESTAL: Spring = Spring::new(0.14, 0.0);
+pub const SELECT: Spring = Spring::new(0.14, 0.0);
 pub const RING: Spring = Spring::new(0.14, 0.0);
 pub const RING_LEAD: Spring = Spring::new(0.115, 0.0);
 pub const RING_TRAIL: Spring = Spring::new(0.155, 0.0);
@@ -117,11 +120,10 @@ pub const REST_SCALE: f32 = 0.965;
 pub const ENTER_DROP: f32 = 6.0;
 
 /// The Playground's stand-in for Liquid Glass: how far it blurs what's behind, in points.
-pub const GLASS_BLUR: f32 = 22.0;
+pub const GLASS_BLUR: f32 = 28.0;
 
-/// Every colour the switcher paints, for Dark or Light appearance (`Cx::system_dark`). Inks
-/// hold three tiers; everything else is a translucent white or black over the glass, so the
-/// desktop behind keeps showing through.
+/// Every colour the switcher paints, for Dark or Light appearance (`Cx::system_dark`): three
+/// inks, and translucent whites and blacks over the glass so the desktop keeps showing through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub dark: bool,
@@ -146,149 +148,164 @@ impl Palette {
             .alpha(alpha)
     }
 
-    /// Primary ink: the selected app's name, a bright workspace number.
+    /// Primary ink: the selected app's name, the selected desk's numeral.
     #[must_use]
     pub fn text(self) -> Color {
-        self.pick(oklch(0.95, 0.004, HUE), oklch(0.22, 0.010, HUE))
+        self.pick(oklch(0.97, 0.003, HUE), oklch(0.20, 0.010, HUE))
     }
 
-    /// Secondary ink: resting workspace numbers, display labels.
+    /// Secondary ink: every other desk's numeral.
     #[must_use]
     pub fn quiet(self) -> Color {
-        self.pick(oklch(0.80, 0.007, HUE), oklch(0.40, 0.010, HUE))
+        self.pick(oklch(0.84, 0.006, HUE), oklch(0.36, 0.010, HUE))
     }
 
-    /// Tertiary ink: inactive metadata and drop hints.
+    /// Tertiary ink: the Floating glyph, drop hints.
     #[must_use]
     pub fn faint(self) -> Color {
-        self.pick(oklch(0.64, 0.009, HUE), oklch(0.52, 0.010, HUE))
+        self.pick(oklch(0.70, 0.008, HUE), oklch(0.50, 0.010, HUE))
     }
 
-    /// A solid chip (the selected workspace badge, a hot drop target) and the ink printed on it.
-    #[must_use]
-    pub fn solid(self) -> Color {
-        self.pick(oklch(0.96, 0.003, HUE), oklch(0.27, 0.012, HUE))
+    /// macOS's accent blue, for the Light focus ring and a sibling window's outline.
+    fn accent(self) -> Color {
+        oklch(0.60, 0.20, 258.0)
     }
 
-    #[must_use]
-    pub fn on_solid(self) -> Color {
-        self.pick(oklch(0.20, 0.010, HUE), oklch(0.98, 0.002, HUE))
-    }
-
-    /// The springing focus ring's stroke.
+    /// The springing focus ring's stroke: white in Dark, the accent in Light.
     #[must_use]
     pub fn ring(self) -> Color {
-        self.pick(oklch(0.97, 0.003, HUE), oklch(0.30, 0.012, HUE).alpha(0.92))
+        self.pick(Color::WHITE.alpha(0.96), self.accent())
     }
 
-    /// The whisper of frost over the glass, top and bottom: just enough tone that the pill
-    /// reads as one surface over any desktop, never a slab.
-    fn frost(self) -> (Color, Color) {
+    /// The hairline that keeps the ring crisp over a pale tile.
+    #[must_use]
+    pub fn ring_halo(self) -> Color {
+        self.pick(Color::BLACK.alpha(0.28), Color::WHITE.alpha(0.70))
+    }
+
+    /// The selection square behind the selected app: fill, rim top and bottom, top light.
+    #[must_use]
+    pub fn select(self) -> (Color, Color, Color, Color) {
         self.pick(
             (
-                oklch(0.24, 0.010, HUE).alpha(0.26),
-                oklch(0.20, 0.010, HUE).alpha(0.36),
+                Color::WHITE.alpha(0.17),
+                Color::WHITE.alpha(0.30),
+                Color::WHITE.alpha(0.10),
+                Color::WHITE.alpha(0.14),
             ),
-            (Color::WHITE.alpha(0.40), Color::WHITE.alpha(0.52)),
+            (
+                Color::BLACK.alpha(0.085),
+                Color::BLACK.alpha(0.05),
+                Color::BLACK.alpha(0.09),
+                Color::WHITE.alpha(0.55),
+            ),
         )
     }
 
-    /// What Liquid Glass itself lays over the blur, for renders without the native view.
+    /// The whisper of tint over live Liquid Glass, top and bottom: the native view does the
+    /// rest.
+    fn frost(self) -> (Color, Color) {
+        self.pick(
+            (
+                oklch(0.20, 0.010, HUE).alpha(0.03),
+                oklch(0.18, 0.010, HUE).alpha(0.08),
+            ),
+            (Color::WHITE.alpha(0.08), Color::WHITE.alpha(0.16)),
+        )
+    }
+
+    /// What Liquid Glass lays over its blur, for renders without the native view.
     fn glass_stand_in(self) -> Color {
         self.pick(
-            oklch(0.26, 0.012, HUE).alpha(0.40),
-            oklch(0.97, 0.004, HUE).alpha(0.40),
+            // sRGB (28, 30, 38).
+            oklch(0.235, 0.013, 272.0).alpha(0.42),
+            Color::WHITE.alpha(0.56),
         )
     }
 
     /// The glass's specular rim (top, bottom), outer edge and top catchlight.
     fn rim(self) -> (Color, Color) {
         self.pick(
-            (Color::WHITE.alpha(0.34), Color::WHITE.alpha(0.07)),
-            (Color::WHITE.alpha(0.95), Color::WHITE.alpha(0.40)),
+            (Color::WHITE.alpha(0.36), Color::WHITE.alpha(0.08)),
+            (Color::WHITE.alpha(0.95), Color::WHITE.alpha(0.45)),
         )
     }
 
     fn edge(self) -> Color {
-        self.pick(Color::BLACK.alpha(0.38), Color::BLACK.alpha(0.10))
+        self.pick(Color::BLACK.alpha(0.30), Color::BLACK.alpha(0.08))
     }
 
     fn catchlight(self) -> Color {
-        self.pick(Color::WHITE.alpha(0.10), Color::WHITE.alpha(0.70))
+        self.pick(Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.85))
     }
 
-    /// An etched recess in the glass: a desk's screen, the Float Shelf.
+    /// A desk's screen: a faint plate with a crisp hairline, brighter when it holds the
+    /// selection.
     #[must_use]
     pub fn well(self) -> Color {
-        self.pick(Color::BLACK.alpha(0.20), Color::BLACK.alpha(0.07))
+        self.pick(Color::WHITE.alpha(0.045), Color::BLACK.alpha(0.04))
     }
 
     #[must_use]
     pub fn well_rim(self, lit: bool) -> Color {
         match (self.dark, lit) {
-            (true, true) => Color::WHITE.alpha(0.16),
-            (true, false) => Color::WHITE.alpha(0.07),
-            (false, true) => Color::BLACK.alpha(0.13),
+            (true, true) => Color::WHITE.alpha(0.24),
+            (true, false) => Color::WHITE.alpha(0.10),
+            (false, true) => Color::BLACK.alpha(0.16),
             (false, false) => Color::BLACK.alpha(0.07),
         }
     }
 
-    /// A frosted miniature window sheet, top and bottom of its gradient, and its rim.
+    /// A miniature window: its frosted fill, brighter when selected, and its rim.
     #[must_use]
-    pub fn sheet(self) -> (Color, Color) {
-        self.pick(
-            (Color::WHITE.alpha(0.155), Color::WHITE.alpha(0.07)),
-            (Color::WHITE.alpha(0.80), Color::WHITE.alpha(0.58)),
-        )
+    pub fn sheet(self, selected: bool) -> Color {
+        match (self.dark, selected) {
+            (true, false) => Color::WHITE.alpha(0.14),
+            (true, true) => Color::WHITE.alpha(0.24),
+            (false, false) => Color::WHITE.alpha(0.65),
+            (false, true) => Color::WHITE.alpha(0.92),
+        }
     }
 
     #[must_use]
     pub fn sheet_rim(self) -> Color {
-        self.pick(Color::WHITE.alpha(0.13), Color::BLACK.alpha(0.08))
+        self.pick(Color::WHITE.alpha(0.10), Color::BLACK.alpha(0.06))
     }
 
-    /// The top-edge highlight on a sheet.
+    /// The top-edge light on a sheet.
     #[must_use]
     pub fn sheet_light(self) -> Color {
-        self.pick(Color::WHITE.alpha(0.14), Color::WHITE.alpha(0.90))
+        self.pick(Color::WHITE.alpha(0.10), Color::WHITE.alpha(0.90))
     }
 
-    /// The lift under a sheet or chip.
+    /// The soft outline on the selected app's other windows.
     #[must_use]
-    pub fn sheet_drop(self) -> Shadow {
-        Shadow::core_animation(0.0, 0.5, 1.5, Color::BLACK.alpha(self.pick(0.30, 0.12)))
+    pub fn sibling(self) -> Color {
+        self.pick(Color::WHITE.alpha(0.46), self.accent().alpha(0.50))
     }
 
-    /// The selected app's tint as a coloured glass wash, top and bottom, and its bright rim.
+    /// A float tile's workspace tag, and the numeral printed on it.
     #[must_use]
-    pub fn lit(self, tint: Color) -> (Color, Color, Color) {
-        if self.dark {
+    pub fn tag(self) -> (Color, Color) {
+        self.pick(
             (
-                tint.alpha(0.54),
-                tint.alpha(0.26),
-                tint.mix(Color::WHITE, 0.6).alpha(0.9),
-            )
-        } else {
-            (
-                tint.alpha(0.50),
-                tint.alpha(0.28),
-                tint.mix(Color::BLACK, 0.30).alpha(0.80),
-            )
-        }
+                oklch(0.34, 0.008, HUE).alpha(0.94),
+                Color::WHITE.alpha(0.92),
+            ),
+            (Color::WHITE.alpha(0.96), oklch(0.30, 0.010, HUE)),
+        )
     }
 
-    /// The soft glow on the selected app's other windows: wash top and bottom, and rim.
+    /// The dock's vertical hairline before the Floating section.
     #[must_use]
-    pub fn sibling(self, tint: Color) -> (Color, Color, Color) {
-        if self.dark {
-            (tint.alpha(0.18), tint.alpha(0.08), tint.alpha(0.70))
-        } else {
-            (
-                tint.alpha(0.30),
-                tint.alpha(0.16),
-                tint.mix(Color::BLACK, 0.25).alpha(0.60),
-            )
-        }
+    pub fn divider(self) -> Color {
+        self.pick(Color::WHITE.alpha(0.18), Color::BLACK.alpha(0.12))
+    }
+
+    /// A lit drop target's fill and stroke.
+    #[must_use]
+    pub fn hot(self) -> (Color, Color) {
+        (self.ink(0.08), self.ink(0.62))
     }
 }
 
@@ -302,58 +319,30 @@ pub fn black(alpha: f32) -> Color {
     Color::BLACK.alpha(alpha)
 }
 
-/// The glow an app casts: its icon's colour at one shared lightness and at most a calm
-/// chroma, so every app glows equally bright; a cool white for an app without one.
-#[must_use]
-pub fn tint(tints: &HashMap<String, [f32; 3]>, bundle: Option<&str>) -> Color {
-    let Some(&[r, g, b]) = bundle.and_then(|bundle| tints.get(bundle)) else {
-        return oklch(0.86, 0.02, HUE);
-    };
-    let decode = |c: f32| {
-        if c <= 0.040_45 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let [_, a, b, _] = Color {
-        r: decode(r),
-        g: decode(g),
-        b: decode(b),
-        a: 1.0,
-    }
-    .to_oklab();
-    let chroma = a.hypot(b).max(1e-4);
-    let scale = chroma.min(0.15) / chroma;
-    Color::from_oklab([0.76, a * scale, b * scale, 1.0])
-}
-
 #[must_use]
 pub fn app_label_style() -> TextStyle {
-    TextStyle::new(13.0, 600.0).lh(16.0)
+    TextStyle::new(13.0, 600.0).lh(LABEL_LINE)
 }
 
 #[must_use]
-pub fn app_label_meta_style() -> TextStyle {
-    TextStyle::new(13.0, 460.0).lh(16.0)
-}
-
-#[must_use]
-pub fn ws_badge_style(selected: bool) -> TextStyle {
+pub fn ws_numeral_style(selected: bool) -> TextStyle {
     TextStyle {
         features: "'tnum' 1",
-        ..TextStyle::new(11.5, if selected { 650.0 } else { 560.0 }).lh(15.0)
+        ..TextStyle::new(11.0, if selected { 680.0 } else { 560.0 }).lh(HEADER_H)
     }
 }
 
 #[must_use]
-pub fn display_label_style() -> TextStyle {
-    TextStyle::new(11.0, 540.0).lh(14.0)
+pub fn tag_style() -> TextStyle {
+    TextStyle {
+        features: "'tnum' 1",
+        ..TextStyle::new(8.5, 700.0).lh(10.0)
+    }
 }
 
 #[must_use]
 pub fn whisper_style() -> TextStyle {
-    TextStyle::new(10.5, 560.0).lh(13.0)
+    TextStyle::new(10.0, 600.0).lh(12.0)
 }
 
 #[must_use]
@@ -366,13 +355,12 @@ pub fn ghost_meta_style() -> TextStyle {
     TextStyle::new(11.5, 500.0).lh(14.0)
 }
 
-/// Liquid Glass: `SystemMaterial::Glass` (`NSGlassEffectView`) in the live panel, or a
-/// backdrop blur over the Playground's desktop where native views never draw; a whisper of
-/// frost with a specular rim, an outer hairline that holds the edge over bright pages and a top
-/// catchlight; and Core Animation's contact and ambient shadow pair. Children added after this
-/// draw over the frost.
+/// Liquid Glass: `SystemMaterial::Glass` (`NSGlassEffectView`) under a whisper of tint in the
+/// live panel, or a backdrop blur with a frosted fill over the Playground's desktop where native
+/// views never draw; a specular rim, an outer hairline that holds the edge over bright pages and
+/// a top catchlight; and Core Animation's contact and ambient shadow pair. Children added after
+/// this draw over the glass.
 pub fn glass(surface: El, radius: f32, hair: f32, pal: Palette, live: bool) -> El {
-    let (top, bottom) = pal.frost();
     let (rim_top, rim_bottom) = pal.rim();
     let surface = surface
         .radius(radius)
@@ -381,21 +369,24 @@ pub fn glass(surface: El, radius: f32, hair: f32, pal: Palette, live: bool) -> E
             0.0,
             0.5,
             1.5,
-            black(pal.pick(0.30, 0.12)),
+            black(pal.pick(0.26, 0.10)),
         ))
         .box_shadow(Shadow::core_animation(
             0.0,
-            12.0,
-            26.0,
-            black(pal.pick(0.40, 0.18)),
+            14.0,
+            32.0,
+            black(pal.pick(0.32, 0.14)),
         ));
-    let surface = if live {
-        surface.system_material(SystemMaterial::Glass)
+    let (surface, (top, bottom)) = if live {
+        (surface.system_material(SystemMaterial::Glass), pal.frost())
     } else {
-        surface.backdrop_blur(GLASS_BLUR).fill(pal.glass_stand_in())
+        (
+            surface.backdrop_blur(GLASS_BLUR).fill(pal.glass_stand_in()),
+            (white(0.0), white(0.0)),
+        )
     };
     surface.child(
-        el().key("glass-frost")
+        el().key("glass-rim")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .radius(radius)
             .continuous_corners()
@@ -409,30 +400,6 @@ pub fn glass(surface: El, radius: f32, hair: f32, pal: Palette, live: bool) -> E
                 inset: true,
                 ..Shadow::default()
             })
-            // Light bending back in at the bottom edge, as Liquid Glass's lens does.
-            .box_shadow(Shadow {
-                y: -1.0,
-                color: white(pal.pick(0.05, 0.45)),
-                inset: true,
-                ..Shadow::default()
-            })
             .a11y_hidden(),
     )
-}
-
-/// An etched recess (a desk's screen, the Float Shelf): a translucent well shaded from above
-/// with a crisp hairline, so the glass reads as carved, never a dark slab.
-pub fn recessed(surface: El, radius: f32, hair: f32, pal: Palette, lit: bool) -> El {
-    surface
-        .radius(radius)
-        .continuous_corners()
-        .fill(pal.well())
-        .border(hair, pal.well_rim(lit))
-        .box_shadow(Shadow {
-            y: 1.0,
-            blur: 2.5,
-            color: black(pal.pick(0.30, 0.08)),
-            inset: true,
-            ..Shadow::default()
-        })
 }

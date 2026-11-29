@@ -88,18 +88,21 @@ fn halves() -> Vec<UiSwitcherTile> {
     ]
 }
 
+fn build(displays: Vec<UiSwitcherDisplay>) -> CanvasLayout {
+    CanvasLayout::build(&snapshot(displays), 0.5, false)
+}
+
 #[test]
-fn split_tiles_stay_inside_their_screen_and_floats_sit_on_a_shelf_below_it() {
-    let layout = CanvasLayout::build(
-        &snapshot(vec![display(
-            "d1",
-            false,
-            vec![desk(1, halves(), vec![float(99)])],
-        )]),
-        0.5,
-    );
-    assert_eq!(layout.displays[0].label, None, "one display has no label");
-    let card = &layout.displays[0].cards[0];
+fn split_tiles_stay_inside_their_screen_and_floats_sit_past_the_hairline_level_with_the_desks() {
+    let layout = build(vec![display(
+        "d1",
+        false,
+        vec![
+            desk(1, halves(), vec![float(99)]),
+            desk(2, Vec::new(), Vec::new()),
+        ],
+    )]);
+    let card = &layout.cards[0];
     let [sx, sy, sw, sh] = card.screen;
     assert_eq!((sw, sh), (look::LANDSCAPE_W, look::SCREEN_H));
     let CardContent::Split(tiles) = &card.content else {
@@ -121,32 +124,86 @@ fn split_tiles_stay_inside_their_screen_and_floats_sit_on_a_shelf_below_it() {
         .expect("slot 20 ring");
     assert_eq!(slot_ring.radius, look::TILE_RADIUS);
 
-    let shelf = card.shelf.expect("a desk with a float has a shelf");
+    let floats = layout
+        .floats
+        .as_ref()
+        .expect("a float opens the Floating section");
+    assert!(!floats.is_pocket());
+    let last = &layout.cards[1];
+    // One straight row: the hairline after the last desk, the well level with every screen.
+    assert!(floats.divider[0] > last.x + last.width);
+    assert!(floats.well[0] > floats.divider[0]);
+    assert_eq!(floats.well[1], sy);
+    assert_eq!(floats.well[3], look::SCREEN_H);
+    assert_eq!(
+        layout.height,
+        look::HEADER_H + look::HEADER_GAP + look::SCREEN_H
+    );
     let float_ring = layout
         .focus_ring_for(UiSwitcherSelection {
             workspace: ws(1),
             target: Some(SwitchWindowTarget::Window(99)),
         })
         .expect("float 99 ring");
-    assert_eq!(float_ring.radius, look::CHIP_RADIUS);
-    // The shelf clears the screen (and a ring around it) and holds its chip inside.
-    assert!(shelf[1] >= sy + sh + look::RING_OUTSET + look::RING_STROKE);
-    assert!(float_ring.y >= shelf[1] && float_ring.y + float_ring.h <= shelf[1] + shelf[3]);
-    assert_eq!(card.total_h, layout.height);
+    assert_eq!(float_ring.radius, look::FLOAT_RADIUS);
+    let [wx, wy, ww, wh] = floats.well;
+    assert!(float_ring.x >= wx && float_ring.x + float_ring.w <= wx + ww);
+    // A lone float sits centred in its well.
+    assert!((float_ring.y - wy - (wh - float_ring.h) / 2.0).abs() < 0.01);
+    assert_eq!(floats.tiles[0].workspace, ws(1));
+    assert_eq!(layout.pocket_w, 0.0);
 }
 
 #[test]
-fn many_floats_overlap_evenly_and_stay_on_their_shelf() {
-    let floats = (1..=9).map(float).collect();
-    let layout = CanvasLayout::build(
-        &snapshot(vec![display("d1", false, vec![desk(1, halves(), floats)])]),
-        0.5,
+fn floats_from_every_desk_share_two_rows_and_many_overlap_inside_the_well() {
+    let layout = build(vec![display(
+        "d1",
+        false,
+        vec![
+            desk(1, halves(), vec![float(1), float(2)]),
+            desk(2, Vec::new(), (3..=12).map(float).collect()),
+        ],
+    )]);
+    let floats = layout.floats.as_ref().unwrap();
+    assert_eq!(floats.tiles.len(), 12);
+    assert_eq!(floats.tiles[2].workspace, ws(2));
+    let [wx, wy, ww, wh] = floats.well;
+    let rows: std::collections::BTreeSet<i32> = floats
+        .tiles
+        .iter()
+        .map(|tile| tile.rect[1] as i32)
+        .collect();
+    assert_eq!(rows.len(), 2, "two rows");
+    for tile in &floats.tiles {
+        let [x, y, w, h] = tile.rect;
+        assert!(x >= wx + look::FLOAT_PAD - 0.01 && x + w <= wx + ww - look::FLOAT_PAD + 0.01);
+        assert!(y >= wy && y + h <= wy + wh);
+    }
+    assert!(floats.tiles[1].rect[0] > floats.tiles[0].rect[0]);
+}
+
+#[test]
+fn a_drag_opens_an_empty_float_pocket_that_only_widens_the_dock() {
+    let displays = vec![display(
+        "d1",
+        false,
+        vec![
+            desk(1, halves(), Vec::new()),
+            desk(2, Vec::new(), Vec::new()),
+        ],
+    )];
+    let rest = build(displays.clone());
+    assert_eq!(rest.floats, None, "no floats, no section");
+    let dragging = CanvasLayout::build(&snapshot(displays), 0.5, true);
+    let pocket = dragging.floats.as_ref().expect("the pocket opens");
+    assert!(pocket.is_pocket());
+    assert_eq!(dragging.cards, rest.cards, "the desks never move");
+    assert!((dragging.width - dragging.pocket_w - rest.width).abs() < 0.01);
+    let [x, y, w, h] = pocket.well;
+    assert_eq!(
+        dragging.drop_at(x + w / 2.0, y + h / 2.0),
+        Some(DropTarget::Float)
     );
-    let card = &layout.displays[0].cards[0];
-    let [x, _, w, _] = card.shelf.unwrap();
-    let last = card.floats.last().unwrap().rect;
-    assert!(last[0] + last[2] <= x + w - look::SHELF_PAD + 0.01);
-    assert!(card.floats[1].rect[0] > card.floats[0].rect[0]);
 }
 
 #[test]
@@ -162,7 +219,7 @@ fn fullscreen_deck_gives_every_stacked_window_a_distinct_ring_target() {
         Vec::new(),
     );
     deck.fullscreen = true;
-    let layout = CanvasLayout::build(&snapshot(vec![display("d1", false, vec![deck])]), 0.5);
+    let layout = build(vec![display("d1", false, vec![deck])]);
     let ring = |slot| {
         layout
             .focus_ring_for(UiSwitcherSelection {
@@ -177,7 +234,7 @@ fn fullscreen_deck_gives_every_stacked_window_a_distinct_ring_target() {
 }
 
 #[test]
-fn two_displays_sit_side_by_side_with_labels_and_portrait_screens_are_narrow() {
+fn two_displays_sit_side_by_side_a_wider_gap_apart_and_portrait_screens_are_narrow() {
     let landscape = display(
         "d1",
         false,
@@ -188,14 +245,14 @@ fn two_displays_sit_side_by_side_with_labels_and_portrait_screens_are_narrow() {
         true,
         (4..=5).map(|n| desk(n, Vec::new(), Vec::new())).collect(),
     );
-    let layout = CanvasLayout::build(&snapshot(vec![landscape, portrait]), 0.5);
-    assert_eq!(layout.displays.len(), 2);
-    assert_eq!(layout.displays[0].label, Some((0.0, 0.0)));
-    let (x2, y2) = layout.displays[1].label.unwrap();
-    assert_eq!(y2, 0.0, "side by side");
-    assert!(x2 > layout.displays[0].cards[2].x + look::LANDSCAPE_W);
-    assert_eq!(layout.displays[1].cards[0].screen[2], PORTRAIT_W);
-    assert_eq!(layout.displays[1].cards[0].screen[3], look::SCREEN_H);
+    let layout = build(vec![landscape, portrait]);
+    let cards = &layout.cards;
+    assert_eq!(cards.len(), 5);
+    assert_eq!(cards[3].y, 0.0, "side by side");
+    let gap = cards[3].x - (cards[2].x + look::LANDSCAPE_W);
+    assert_eq!(gap, look::DISPLAY_GAP);
+    assert_eq!(cards[3].screen[2], PORTRAIT_W);
+    assert_eq!(cards[3].screen[3], look::SCREEN_H);
 }
 
 #[test]
@@ -210,62 +267,75 @@ fn wide_displays_stack_and_rows_wrap_beyond_five_desks() {
         false,
         (7..=9).map(|n| desk(n, Vec::new(), Vec::new())).collect(),
     );
-    let layout = CanvasLayout::build(&snapshot(vec![first, second]), 0.5);
-    let cards = &layout.displays[0].cards;
+    let layout = build(vec![first, second]);
+    let cards = &layout.cards;
     assert!(cards[5].y > cards[0].y, "the sixth desk wraps");
     assert_eq!(cards[5].x, 0.0);
-    let (x2, y2) = layout.displays[1].label.unwrap();
-    assert_eq!(x2, 0.0, "too wide to sit side by side: stacked");
-    assert!(y2 > cards[5].y);
+    assert_eq!(cards[6].x, 0.0, "too wide to sit side by side: stacked");
+    assert!(cards[6].y > cards[5].y);
     assert!(layout.width <= look::TRAY_MAX_W);
 }
 
 #[test]
-fn drops_aim_at_shelves_header_float_pills_and_desks() {
-    let layout = CanvasLayout::build(
-        &snapshot(vec![display(
-            "d1",
-            false,
-            vec![
-                desk(1, halves(), vec![float(99)]),
-                desk(2, Vec::new(), Vec::new()),
-            ],
-        )]),
-        0.5,
-    );
-    let one = &layout.displays[0].cards[0];
-    let two = &layout.displays[0].cards[1];
+fn drops_aim_at_the_floating_section_and_desks() {
+    let layout = build(vec![display(
+        "d1",
+        false,
+        vec![
+            desk(1, halves(), vec![float(99)]),
+            desk(2, Vec::new(), Vec::new()),
+        ],
+    )]);
+    let one = &layout.cards[0];
+    let two = &layout.cards[1];
     let centre = |[x, y, w, h]: [f32; 4]| (x + w / 2.0, y + h / 2.0);
     let (x, y) = centre(one.screen);
     assert_eq!(layout.drop_at(x, y), Some(DropTarget::Desk(ws(1))));
-    let (x, y) = centre(one.shelf.unwrap());
-    assert_eq!(layout.drop_at(x, y), Some(DropTarget::Float(ws(1))));
-    let (x, y) = centre(two.float_drop);
-    assert_eq!(layout.drop_at(x, y), Some(DropTarget::Float(ws(2))));
-    // The header's badge side still lands on the desk.
+    let floats = layout.floats.as_ref().unwrap();
+    let (x, y) = centre(floats.well);
+    assert_eq!(layout.drop_at(x, y), Some(DropTarget::Float));
+    let (x, y) = centre(floats.header);
     assert_eq!(
-        layout.drop_at(two.x + 8.0, two.y + 8.0),
+        layout.drop_at(x, y),
+        Some(DropTarget::Float),
+        "its glyph band too"
+    );
+    // The numeral over a desk still lands on the desk.
+    assert_eq!(
+        layout.drop_at(two.x + 8.0, two.y + 6.0),
         Some(DropTarget::Desk(ws(2)))
     );
     assert_eq!(layout.drop_at(-40.0, -40.0), None);
 }
 
 #[test]
-fn the_pill_narrows_its_columns_for_many_apps_and_keeps_its_label_inside() {
+fn the_pill_keeps_macos_proportions_narrows_for_many_apps_and_centres_its_label() {
     let few = PillLayout::build(3);
-    assert_eq!(few.cell_w, look::CELL_W);
-    assert_eq!(few.width, 2.0 * look::PILL_PAD_X + 3.0 * look::CELL_W);
+    assert_eq!((few.cell, few.icon), (look::CELL, look::ICON));
+    assert_eq!(few.width, 2.0 * look::PILL_PAD_X + 3.0 * look::CELL);
+    assert_eq!(few.icon_inset(), 6.0);
+    // The dots sit inside the square, just under the icon's artwork.
+    let [_, sy, _, side] = few.square(1);
+    assert!(few.pip_top() + look::PIP <= side - 3.0);
+    assert!(few.pip_top() >= few.icon_inset() + few.icon * look::ICON_ART_BOTTOM);
+    // The name sits just under the square, centred on the icon.
+    assert_eq!(few.label_top(), sy + side + look::LABEL_GAP);
     let [x, w] = few.label(Some(1), 60.0);
     assert!(
-        (x + w / 2.0 - (few.cell_x(1) + few.cell_w / 2.0)).abs() < 0.01,
+        (x + w / 2.0 - (few.cell_x(1) + few.cell / 2.0)).abs() < 0.01,
         "centred under its icon"
     );
-    let [x, w] = few.label(Some(0), 120.0);
+    let [x, w] = few.label(Some(0), 160.0);
     assert!(x >= look::PILL_PAD_X && x + w <= few.width - look::PILL_PAD_X + 0.01);
+    assert_eq!(
+        PillLayout::build(9).cell,
+        look::CELL,
+        "nine apps keep full size"
+    );
     let many = PillLayout::build(40);
     assert!(many.width <= look::PILL_MAX_W + 0.01);
     assert!(many.icon < look::ICON);
-    let [px, pw, ..] = many.pedestal(39);
+    let [px, pw, ..] = many.square(39);
     assert!(px + pw <= many.width - look::PILL_PAD_X + 0.01);
 }
 
@@ -304,24 +374,33 @@ fn state() -> UiSwitcherState {
 
 #[test]
 fn the_tray_floats_a_gap_below_the_pill_both_centred() {
-    let stage = StageLayout::build(&state(), 0.5);
+    let stage = StageLayout::build(&state(), 0.5, false);
     let [tx, ty, tw, _] = stage.tray;
     assert_eq!(ty, stage.pill.height + look::PILL_GAP);
     assert!((stage.pill_x + stage.pill.width / 2.0 - (tx + tw / 2.0)).abs() < 0.01);
     assert!(stage.width <= PANEL_SIZE.0 && stage.height <= PANEL_SIZE.1);
+    // A drag's drop pocket grows the dock rightward only: nothing on screen moves.
+    let dragging = StageLayout::build(&state(), 0.5, true);
+    assert_eq!(dragging.canvas_origin, stage.canvas_origin);
+    assert_eq!(
+        (dragging.width, dragging.pill_x),
+        (stage.width, stage.pill_x)
+    );
+    assert_eq!(dragging.tray[0], tx);
+    assert!(dragging.tray[2] > tw);
 }
 
 #[test]
 fn a_pill_and_tray_a_few_points_apart_square_up_with_their_contents_centred() {
-    let pill = PillLayout::build(9);
+    let pill = PillLayout::build(6);
     let wide = pill.widened(pill.width + 20.0);
     assert_eq!(wide.width, pill.width + 20.0);
     assert!((wide.cell_x(0) - (pill.cell_x(0) + 10.0)).abs() < 0.01);
     let mut state = state();
-    state.apps = (0..9).map(|_| state.apps[0].clone()).collect();
+    state.apps = (0..6).map(|_| state.apps[0].clone()).collect();
     let desks = (1..=4).map(|n| desk(n, Vec::new(), Vec::new())).collect();
     state.snapshot.displays = vec![display("d1", false, desks)];
-    let stage = StageLayout::build(&state, 0.5);
+    let stage = StageLayout::build(&state, 0.5, false);
     assert!((stage.pill.width - stage.tray[2]).abs() < 0.01, "{stage:?}");
     let centre = stage.canvas_origin.0 + stage.canvas.width / 2.0;
     assert!((centre - (stage.tray[0] + stage.tray[2] / 2.0)).abs() < 0.01);
@@ -345,16 +424,22 @@ fn a_drop_says_where_it_lands_and_skips_what_changes_nothing() {
     assert_eq!(moved.label(), "Move to Workspace 2");
     let drop = moved.drop().unwrap();
     assert_eq!((drop.to, drop.float), (ws(2), Some(false)));
-    let floated = at(Some(DropTarget::Float(ws(1))));
+    let floated = at(Some(DropTarget::Float));
     assert_eq!(floated.label(), "Float on Workspace 1");
-    assert_eq!(floated.drop().unwrap().float, Some(true));
+    let drop = floated.drop().unwrap();
+    assert_eq!(
+        (drop.to, drop.float),
+        (ws(1), Some(true)),
+        "floats in place"
+    );
 
     let chip = UiSwitcherSelection {
         workspace: ws(1),
         target: Some(SwitchWindowTarget::Window(99)),
     };
     let float = |target| DragState::fixture(DragSource::of(&state, chip, None), (0.0, 0.0), target);
-    assert_eq!(float(Some(DropTarget::Float(ws(1)))).drop(), None);
+    assert_eq!(float(Some(DropTarget::Float)).drop(), None);
+    assert_eq!(float(Some(DropTarget::Float)).label(), "Already floating");
     assert_eq!(
         float(Some(DropTarget::Desk(ws(1)))).label(),
         "Tile on Workspace 1"

@@ -263,17 +263,20 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 │   it. The row keeps its order while a session runs and the selection follows the window
 │   number across moves and floats. Covered by src/switcher/tests.rs
 ├── Drag and drop (Action::SwitcherDrop -> SwitcherCommand::Place -> WorkerAction::SwitcherPlace):
-│   a tile, chip or app icon dropped on a desk moves (and tiles) the window, on a Float Shelf or
-│   header Float drop floats it there; floats and tiles before the move when its own desk shows,
+│   a tile, float tile or app icon dropped on a desk moves (and tiles) the window, past the dock's
+│   hairline (the Floating section, or the drop pocket a drag opens) floats it on its own
+│   workspace; floats and tiles before the move when its own desk shows,
 │   after it otherwise, refused when neither shows; the switcher stays open
 │   (src/app/switcher.rs switcher_place)
 └── Desk Switcher UI (agent/src/switcher/): prewarmed KeyPolicy::None non-activating Rune NSPanel
     driven by UiNews::switcher; two Liquid Glass pills and drag ghost (look.rs: SystemMaterial::Glass
     live, backdrop blur in Playground, Dark/Light Palette from Cx::system_dark, sRGB blending):
-    an MRU app row (pill.rs: icon-tinted glass selection lens on a
-    critically damped spring, window pips, name label) and a desk tray (cards.rs, layout.rs:
-    miniature desks via hud::grow::scale_tile_in, landscape and portrait screens, Display N
-    labels, Fullscreen stack decks, Float Shelves, springing focus ring, same-app glow); drag
+    an MRU app row at macOS ⌘Tab proportions (pill.rs: 108 pt neutral selection square on a
+    critically damped spring, window pips inside it, the app name alone) and a desk dock (cards.rs,
+    layout.rs: one row of miniature desks via hud::grow::scale_tile_in under their numerals,
+    landscape and portrait screens, displays a wider gap apart, Fullscreen stack decks, then a
+    Dock-style hairline and one Floating section of every float tagged with its workspace,
+    springing focus ring, same-app outline); drag
     ghost and drop targets (drag.rs); pointer hover & click-to-commit, zero window titles, and
     clean Workspace HUD handoff. Playground scenes in stage.rs (switcher-light* force Light),
     layout tests in tests.rs

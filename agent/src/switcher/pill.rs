@@ -1,14 +1,11 @@
-//! The top pill: a native-speed `⌘Tab` Liquid Glass capsule with one icon per app in MRU order,
-//! window pips under the apps with more than one, a frosted glass selection lens that springs
-//! behind the selected app kissed with its icon's tint, and the app's name riding under it (never
-//! a window title). Also the stage
-//! geometry that floats the desk tray [`look::PILL_GAP`] below.
+//! The top pill, at macOS `⌘Tab`'s proportions: one big icon per app in MRU order inside clear
+//! Liquid Glass, a single neutral frosted selection square that springs to the selected app, its
+//! window dots tucked under the icon inside that square, and the app's name centred beneath it
+//! (never a window title, nothing else on the line). Also the stage geometry that floats the
+//! desk dock [`look::PILL_GAP`] below.
 
 use rune::{Cursor, El, Shadow, el, row, text};
-use spaceman::{
-    app::{UiSwitcherApp, UiSwitcherSelection, UiSwitcherState},
-    window_mru::SwitchWindowTarget,
-};
+use spaceman::app::{UiSwitcherApp, UiSwitcherSelection, UiSwitcherState};
 
 use super::{
     SwitcherOverlay,
@@ -22,30 +19,35 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PillLayout {
     pub width: f32,
-    /// The inset before the first cell: [`look::PILL_PAD_X`], more when widened to the tray.
+    /// The inset before the first cell: [`look::PILL_PAD_X`], more when widened to the dock.
     pub pad: f32,
     pub height: f32,
-    pub cell_w: f32,
+    /// One app's column, and its selection square's side.
+    pub cell: f32,
     pub icon: f32,
 }
 
 impl PillLayout {
+    /// The row for `apps` apps: 108 pt squares around 96 pt icon images, narrowed together only
+    /// once the row would pass [`look::PILL_MAX_W`].
     #[must_use]
     pub fn build(apps: usize) -> Self {
         let count = apps.max(1) as f32;
-        let cell_w = look::CELL_W.min((look::PILL_MAX_W - 2.0 * look::PILL_PAD_X) / count);
+        let cell = look::CELL
+            .min((look::PILL_MAX_W - 2.0 * look::PILL_PAD_X) / count)
+            .floor();
         Self {
-            width: 2.0 * look::PILL_PAD_X + count * cell_w,
+            width: 2.0 * look::PILL_PAD_X + count * cell,
             pad: look::PILL_PAD_X,
-            height: look::PILL_PAD_TOP + look::PEDESTAL_H + look::LABEL_H + look::PILL_PAD_BOTTOM,
-            cell_w,
-            icon: (look::ICON * cell_w / look::CELL_W).round(),
+            height: look::PILL_PAD_TOP + cell + look::LABEL_BAND + look::PILL_PAD_BOTTOM,
+            cell,
+            icon: (look::ICON * cell / look::CELL).round(),
         }
     }
 
     #[must_use]
     pub fn cell_x(&self, index: usize) -> f32 {
-        self.pad + index as f32 * self.cell_w
+        self.pad + index as f32 * self.cell
     }
 
     /// This row widened to `width`, its cells centred.
@@ -58,51 +60,68 @@ impl PillLayout {
         }
     }
 
-    /// The pedestal behind app `index`.
+    /// The selection square behind app `index`.
     #[must_use]
-    pub fn pedestal(&self, index: usize) -> [f32; 4] {
-        [
-            self.cell_x(index) + look::PEDESTAL_INSET_X,
-            look::PILL_PAD_TOP,
-            self.cell_w - 2.0 * look::PEDESTAL_INSET_X,
-            look::PEDESTAL_H,
-        ]
+    pub fn square(&self, index: usize) -> [f32; 4] {
+        [self.cell_x(index), look::PILL_PAD_TOP, self.cell, self.cell]
     }
 
-    /// Where a name label `text_w` wide sits when app `index` is selected (`None`: centred):
-    /// centred under the icon, slid only as far as keeps it inside the pill.
+    /// The icon's inset inside its square, both ways.
+    #[must_use]
+    pub fn icon_inset(&self) -> f32 {
+        ((self.cell - self.icon) / 2.0).round()
+    }
+
+    /// The top of the window dots, inside the square just under the icon's artwork.
+    #[must_use]
+    pub fn pip_top(&self) -> f32 {
+        (self.icon_inset() + self.icon * look::ICON_ART_BOTTOM + look::PIP_BELOW_ICON).round()
+    }
+
+    /// The top of the name's line.
+    #[must_use]
+    pub fn label_top(&self) -> f32 {
+        look::PILL_PAD_TOP + self.cell + look::LABEL_GAP
+    }
+
+    /// Where a name `text_w` wide sits when app `index` is selected (`None`: centred in the
+    /// pill): centred on the icon, slid only as far as keeps it inside the pill.
     #[must_use]
     pub fn label(&self, index: Option<usize>, text_w: f32) -> [f32; 2] {
-        let w = (text_w + 12.0)
-            .min(look::LABEL_W)
+        let w = (text_w + 8.0)
+            .min(look::LABEL_MAX_W)
             .min(self.width - 2.0 * look::PILL_PAD_X);
         let centre = index.map_or(self.width / 2.0, |index| {
-            self.cell_x(index) + self.cell_w / 2.0
+            self.cell_x(index) + self.cell / 2.0
         });
         let x = (centre - w / 2.0).clamp(look::PILL_PAD_X, self.width - look::PILL_PAD_X - w);
         [x, w]
     }
 }
 
-/// Both pills: the app row on top, the desk tray centred under it.
+/// Both pills: the app row on top, the desk dock centred under it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StageLayout {
     pub width: f32,
     pub height: f32,
     pub pill_x: f32,
     pub pill: PillLayout,
+    /// The dock, `[x, y, w, h]`; while a drag opens its drop pocket it grows rightward only,
+    /// so nothing already on screen moves.
     pub tray: [f32; 4],
-    /// The tray canvas's top-left in stage space.
+    /// The dock canvas's top-left in stage space.
     pub canvas_origin: (f32, f32),
     pub canvas: CanvasLayout,
 }
 
 impl StageLayout {
+    /// The stage, with the Floating drop pocket open when `dragging`.
     #[must_use]
-    pub fn build(state: &UiSwitcherState, hair: f32) -> Self {
+    pub fn build(state: &UiSwitcherState, hair: f32, dragging: bool) -> Self {
         let mut pill = PillLayout::build(state.apps.len());
-        let canvas = CanvasLayout::build(&state.snapshot, hair);
-        let mut tray_w = canvas.width + 2.0 * look::TRAY_PAD_X;
+        let canvas = CanvasLayout::build(&state.snapshot, hair, dragging);
+        let rest_w = canvas.width - canvas.pocket_w;
+        let mut tray_w = rest_w + 2.0 * look::TRAY_PAD_X;
         // Two pills a few points apart read as a mistake: square them up.
         if (pill.width - tray_w).abs() <= look::MATCH_W {
             tray_w = tray_w.max(pill.width);
@@ -117,9 +136,9 @@ impl StageLayout {
             height: tray_y + tray_h,
             pill_x: (width - pill.width) / 2.0,
             pill,
-            tray: [tray_x, tray_y, tray_w, tray_h],
+            tray: [tray_x, tray_y, tray_w + canvas.pocket_w, tray_h],
             canvas_origin: (
-                tray_x + (tray_w - canvas.width) / 2.0,
+                tray_x + (tray_w - rest_w) / 2.0,
                 tray_y + look::TRAY_PAD_TOP,
             ),
             canvas,
@@ -156,67 +175,33 @@ pub fn render_pill(view: &StageView<'_>, stage: &StageLayout) -> El {
     if view.live {
         pill = pill.hit();
     }
-    pill = pill.child(pedestal(view, &layout, selected));
+    pill = pill.child(square(view, &layout, selected));
     for (index, app) in view.state.apps.iter().enumerate() {
         pill = pill.child(cell(view, stage, index, app, selected == Some(index)));
     }
-    pill.children(label(view, &layout, selected))
+    pill.child(label(view, &layout, selected))
 }
 
-fn pedestal(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> El {
-    let index = selected.unwrap_or(0);
-    let [x, y, w, h] = layout.pedestal(index);
-    let bundle = selected
-        .and_then(|index| view.state.apps.get(index))
-        .and_then(|app| app.bundle.as_deref());
-    let tint = look::tint(view.tints, bundle);
-    let lit = selected.is_some();
-    let pal = view.pal;
-    let (top, bottom) = pal.pick(
-        (look::white(0.24), look::white(0.10)),
-        (look::white(0.80), look::white(0.46)),
-    );
-    let mut pedestal = el()
-        .key("switcher-pedestal")
+/// The one neutral frosted square behind the selected app, as macOS draws it: no colour, no
+/// glow, a hairline and a top light.
+fn square(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> El {
+    let [x, y, w, h] = layout.square(selected.unwrap_or(0));
+    let (fill, rim_top, rim_bottom, light) = view.pal.select();
+    let mut square = el()
+        .key("switcher-select")
         .absolute(x, y)
         .size(w, h)
-        .radius(look::PEDESTAL_RADIUS)
+        .radius(look::SELECT_RADIUS)
         .continuous_corners()
-        .fill(bottom)
-        .gradient(top, bottom)
-        .radial_gradient(
-            [0.5, 1.1],
-            [w * 0.66, h * 0.6],
-            [
-                (0.0, tint.alpha(pal.pick(0.34, 0.30))),
-                (1.0, tint.alpha(0.0)),
-            ],
-        )
-        .border_gradient(
-            view.hair,
-            pal.pick(look::white(0.58), look::white(1.0)),
-            pal.pick(look::white(0.12), look::black(0.06)),
-        )
+        .fill(fill)
+        .border_gradient(view.hair, rim_top, rim_bottom)
         .box_shadow(Shadow {
             y: 1.0,
-            color: pal.pick(look::white(0.30), look::white(0.95)),
+            color: light,
             inset: true,
             ..Shadow::default()
         })
-        .box_shadow(Shadow {
-            y: 8.0,
-            blur: 22.0,
-            spread: -6.0,
-            color: tint.alpha(pal.pick(0.34, 0.26)),
-            ..Shadow::default()
-        })
-        .box_shadow(Shadow::core_animation(
-            0.0,
-            1.0,
-            2.5,
-            look::black(pal.pick(0.22, 0.10)),
-        ))
-        .opacity(match (lit, view.drag.is_some()) {
+        .opacity(match (selected.is_some(), view.drag.is_some()) {
             (false, _) => 0.0,
             (true, true) => 0.4,
             (true, false) => 1.0,
@@ -224,9 +209,9 @@ fn pedestal(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) 
         .opacity_motion(look::HOVER)
         .a11y_hidden();
     if !view.still && !view.fresh {
-        pedestal = pedestal.motion(look::PEDESTAL);
+        square = square.motion(look::SELECT);
     }
-    pedestal
+    square
 }
 
 fn cell(
@@ -242,27 +227,19 @@ fn cell(
         .bundle
         .clone()
         .unwrap_or_else(|| format!("window-{index}"));
-    let lifted = on && view.drag.is_none();
-    let icon_x = (layout.cell_w - layout.icon) / 2.0;
-    let icon_y = look::ICON_TOP * layout.icon / look::ICON;
+    let inset = layout.icon_inset();
     let mut icon = app.bundle.as_deref().map_or_else(
         || el().size(layout.icon, layout.icon),
         |bundle| app_icon(view.icons, bundle, layout.icon),
     );
-    icon = icon
-        .key(format!("app-icon-{key}"))
-        .absolute(icon_x, icon_y)
-        .offset(0.0, if lifted { -2.0 } else { 0.0 })
-        .offset_motion(look::PEDESTAL)
-        .scale(if lifted { 1.04 } else { 1.0 })
-        .scale_motion(look::PEDESTAL);
+    icon = icon.key(format!("app-icon-{key}")).absolute(inset, inset);
     if view.drag.as_ref().is_some_and(|drag| drag.is_from_app(app)) {
         icon = icon.opacity(0.36);
     }
     let mut cell = el()
         .key(format!("app-{key}"))
         .absolute(x, look::PILL_PAD_TOP)
-        .size(layout.cell_w, look::PEDESTAL_H)
+        .size(layout.cell, layout.cell)
         .child(icon)
         .children(pips(view, layout, app, on));
 
@@ -297,6 +274,8 @@ fn cell(
     cell
 }
 
+/// Delicate dots under an app with more than one window, inside its square; the selected
+/// window's dot is brighter.
 fn pips(view: &StageView<'_>, layout: &PillLayout, app: &UiSwitcherApp, on: bool) -> Vec<El> {
     let count = app.windows.len().min(look::MAX_PIPS);
     if count < 2 {
@@ -310,26 +289,22 @@ fn pips(view: &StageView<'_>, layout: &PillLayout, app: &UiSwitcherApp, on: bool
         None
     };
     let total = count as f32 * look::PIP + (count - 1) as f32 * look::PIP_GAP;
-    let start = (layout.cell_w - total) / 2.0;
+    let start = (layout.cell - total) / 2.0;
     (0..count)
         .map(|at| {
-            let bright = lit == Some(at);
+            let alpha = if lit == Some(at) {
+                view.pal.pick(0.95, 0.80)
+            } else {
+                view.pal.pick(0.42, 0.32)
+            };
             el().key(format!("pip-{at}"))
                 .absolute(
                     start + at as f32 * (look::PIP + look::PIP_GAP),
-                    look::PIP_TOP,
+                    layout.pip_top(),
                 )
                 .size(look::PIP, look::PIP)
                 .radius(look::PIP / 2.0)
-                .fill(view.pal.ink(if bright {
-                    view.pal.pick(1.0, 0.85)
-                } else if on {
-                    0.55
-                } else {
-                    0.36
-                }))
-                .scale(if bright { 1.25 } else { 1.0 })
-                .scale_motion(look::HOVER)
+                .fill(view.pal.ink(alpha))
                 .a11y_hidden()
         })
         .collect()
@@ -351,37 +326,15 @@ pub fn text_width(text: &str, size: f32, weight: f32) -> f32 {
     em * size * (1.0 + (weight - 500.0).max(0.0) / 2000.0)
 }
 
-fn label(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> Vec<El> {
-    let (name, meta) = label_text(view);
-    let mut text_w = text_width(&name, 13.0, 600.0);
-    if let Some(meta) = meta {
-        text_w += 5.0 + text_width(&format!("· {meta}"), 13.0, 460.0);
-    }
-    let [x, w] = layout.label(selected, text_w);
-    // A feathered backing under the name: dark in Dark, light in Light, invisible where the
-    // glass already contrasts and just enough where it greys over the opposite extreme.
-    let (sw, sh) = (w + 36.0, look::LABEL_H + 10.0);
-    let backing = view.pal.pick(look::black(0.34), look::white(0.42));
-    let mut scrim = el()
-        .key("switcher-name-scrim")
-        .absolute(x - 18.0, look::PILL_PAD_TOP + look::PEDESTAL_H - 5.0)
-        .size(sw, sh)
-        .radial_gradient(
-            [0.5, 0.5],
-            [sw / 2.0, sh / 2.0],
-            [
-                (0.0, backing),
-                (0.55, backing.alpha(backing.a * 0.6)),
-                (1.0, backing.alpha(0.0)),
-            ],
-        )
-        .a11y_hidden();
+/// The selected app's name alone, centred on its icon.
+fn label(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> El {
+    let name = label_text(view);
+    let [x, w] = layout.label(selected, text_width(&name, 13.0, 600.0));
     let mut line = row()
         .key("switcher-name")
-        .absolute(x, look::PILL_PAD_TOP + look::PEDESTAL_H)
-        .size(w, look::LABEL_H)
+        .absolute(x, layout.label_top())
+        .size(w, look::LABEL_LINE)
         .center()
-        .gap(5.0)
         .child(
             text(name)
                 .key("switcher-name-app")
@@ -390,47 +343,25 @@ fn label(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> 
                 .shrink()
                 .truncate(),
         );
-    if let Some(meta) = meta {
-        line = line.child(
-            text(format!("· {meta}"))
-                .key("switcher-name-meta")
-                .font(look::app_label_meta_style())
-                .color(view.pal.quiet()),
-        );
-    }
     if !view.still && !view.fresh {
-        line = line.motion(look::PEDESTAL);
-        scrim = scrim.motion(look::PEDESTAL);
+        line = line.motion(look::SELECT);
     }
-    vec![scrim, line]
+    line
 }
 
-/// The app's name and what kind of window is selected (`Floating`, `Fullscreen`), or the
-/// workspace when the selection is an empty desk.
-fn label_text(view: &StageView<'_>) -> (String, Option<&'static str>) {
+/// The app's name, or the workspace when the selection is an empty desk.
+fn label_text(view: &StageView<'_>) -> String {
     let Some(selection) = view.selected else {
-        return ("No open windows".to_owned(), None);
+        return "No open windows".to_owned();
     };
-    let workspace = selection.workspace;
-    let Some(target) = selection.target else {
-        return (format!("Workspace {workspace}"), Some("Empty"));
-    };
+    if selection.target.is_none() {
+        return format!("Workspace {}", selection.workspace);
+    }
     let bundle = view
         .state
         .apps
         .iter()
         .find(|app| app.windows.contains(&selection))
         .and_then(|app| app.bundle.as_deref());
-    let kind = match target {
-        SwitchWindowTarget::Window(_) => Some("Floating"),
-        SwitchWindowTarget::Slot(_) => view
-            .state
-            .snapshot
-            .displays
-            .iter()
-            .flat_map(|display| &display.workspaces)
-            .any(|ws| ws.workspace == workspace && ws.fullscreen && ws.tiles.len() > 1)
-            .then_some("Fullscreen"),
-    };
-    (app_name(view, bundle), kind)
+    app_name(view, bundle)
 }

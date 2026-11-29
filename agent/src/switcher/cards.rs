@@ -1,6 +1,7 @@
 //! The Desk Switcher's stage: the `⌘Tab` app pill on top and, [`look::PILL_GAP`] below, the
-//! desk tray of miniature workspace cards (`hud::grow::scale_tile_in`), each with its Float
-//! Shelf, under one critically damped springing focus ring. The tray's contents rest at
+//! desk dock: one straight row of miniature workspace desks (`hud::grow::scale_tile_in`), each
+//! under its numeral, then, past a Dock-style hairline, the Floating section of every floating
+//! window, all under one critically damped springing focus ring. The dock's contents rest at
 //! [`look::TRAY_REST_OPACITY`] while Tab flicks through apps and wake (full strength, a
 //! [`look::TRAY_LIFT`] lift) under the pointer, from the arrow keys or while dragging; both pills
 //! are Liquid Glass ([`look::glass`]). No footer, never a window title.
@@ -17,7 +18,7 @@ use spaceman::{
 use super::{
     SwitcherOverlay,
     drag::{DragState, ghost},
-    layout::{CardLayout, DisplayLayout, DropTarget, RingTarget},
+    layout::{CardContent, CardLayout, DropTarget, FloatSection, RingTarget},
     look,
     pill::{StageLayout, render_pill},
     tiles,
@@ -38,19 +39,18 @@ pub struct StageView<'a> {
     pub still: bool,
     pub icons: &'a Icons,
     pub names: &'a HashMap<String, String>,
-    pub tints: &'a HashMap<String, [f32; 3]>,
     pub hair: f32,
     /// Dark or Light appearance.
     pub pal: look::Palette,
     pub live: bool,
-    /// The pointer is over the tray.
+    /// The pointer is over the dock.
     pub tray_hovered: bool,
     pub drag: Option<&'a DragState>,
 }
 
 impl StageView<'_> {
     /// A drag past its slop is under way.
-    fn dragging(&self) -> bool {
+    pub(super) fn dragging(&self) -> bool {
         self.drag.is_some_and(|drag| drag.moved)
     }
 
@@ -63,7 +63,7 @@ impl StageView<'_> {
         self.state.in_desks || self.tray_hovered || self.dragging()
     }
 
-    /// How far the tray has lifted: what a point on its canvas needs to land where it shows.
+    /// How far the dock has lifted: what a point on its canvas needs to land where it shows.
     #[must_use]
     pub fn tray_lift(&self) -> f32 {
         if self.tray_awake() {
@@ -71,6 +71,11 @@ impl StageView<'_> {
         } else {
             0.0
         }
+    }
+
+    /// The `D` filter is on and `workspace` isn't the current one.
+    pub(super) fn dims(&self, workspace: WorkspaceId) -> bool {
+        self.state.current_only && current_workspace(self) != Some(workspace)
     }
 }
 
@@ -82,7 +87,7 @@ pub fn render_stage(view: &StageView<'_>) -> El {
         (look::EXIT, 0.0)
     };
     let rest = view.shown || view.still;
-    let layout = StageLayout::build(view.state, view.hair);
+    let layout = StageLayout::build(view.state, view.hair, view.dragging());
     let mut stage = el()
         .key("switcher-stage")
         .size(layout.width, layout.height)
@@ -118,6 +123,10 @@ fn render_tray(view: &StageView<'_>, stage: &StageLayout) -> El {
     )
     .offset(0.0, -view.tray_lift())
     .offset_motion(look::WAKE);
+    if !view.still && !view.fresh {
+        // The drag's drop pocket opens the dock rightward.
+        tray = tray.motion(look::WAKE);
+    }
     if view.live {
         tray = tray
             .hit()
@@ -139,23 +148,19 @@ fn canvas(view: &StageView<'_>, stage: &StageLayout) -> El {
         .key("switcher-canvas")
         .absolute(stage.canvas_origin.0 - stage.tray[0], look::TRAY_PAD_TOP)
         .size(layout.width, layout.height);
-    let current = current_workspace(view);
-    for display in &layout.displays {
-        if let Some(label) = display.label {
-            canvas = canvas.child(display_label(view, display, label));
-        }
-        for card in &display.cards {
-            let dim = view.state.current_only && current != Some(card.workspace);
-            canvas = canvas.children(desk_card(view, card, current, dim));
-        }
+    for card in &layout.cards {
+        canvas = canvas.children(desk_card(view, card));
     }
-    // Tiles and chips are the canvas's own children, keyed by window, so one that moves to
-    // another desk flies there.
-    for display in &layout.displays {
-        for card in &display.cards {
-            let dim = view.state.current_only && current != Some(card.workspace);
-            canvas = canvas.children(tiles::windows(view, card, stage, dim));
-        }
+    if let Some(floats) = &layout.floats {
+        canvas = canvas.children(float_section(view, floats));
+    }
+    // Tiles are the canvas's own children, keyed by window, so one that moves to another desk,
+    // or floats, flies there.
+    for card in &layout.cards {
+        canvas = canvas.children(tiles::windows(view, card, stage));
+    }
+    if let Some(floats) = &layout.floats {
+        canvas = canvas.children(tiles::floats(view, floats, stage));
     }
     if let Some(selection) = view.selected
         && let Some(ring) = layout
@@ -167,84 +172,47 @@ fn canvas(view: &StageView<'_>, stage: &StageLayout) -> El {
     canvas
 }
 
-fn display_label(view: &StageView<'_>, display: &DisplayLayout, (x, y): (f32, f32)) -> El {
-    let here = view
-        .state
-        .snapshot
-        .active
-        .as_ref()
-        .is_some_and(|active| display.visible == Some(active.workspace));
-    let shape = if display.portrait {
-        "Portrait"
-    } else {
-        "Landscape"
-    };
-    row()
-        .key(format!("display-label-{}", display.number))
-        .absolute(x, y)
-        .h(look::DISPLAY_LABEL_H)
-        .gap(6.0)
-        .center_y()
-        .child(display_glyph(view, display.portrait, here))
-        .child(
-            text(format!("Display {}", display.number))
-                .key(format!("display-name-{}", display.number))
-                .font(look::display_label_style())
-                .color(if here {
-                    view.pal.quiet()
-                } else {
-                    view.pal.faint()
-                }),
-        )
-        .label(format!("Display {}, {shape}", display.number))
-}
-
-/// A tiny monitor outline, on its side for a portrait display.
-fn display_glyph(view: &StageView<'_>, portrait: bool, bright: bool) -> El {
-    let (w, h) = if portrait { (7.0, 10.0) } else { (11.0, 7.5) };
-    el().size(w, h)
-        .radius(1.5)
-        .border(
-            view.hair.max(1.0),
-            view.pal.ink(if bright { 0.62 } else { 0.38 }),
-        )
-        .a11y_hidden()
-}
-
-/// A desk's chrome: its header, recessed screen, Float Shelf and (while dragging) Float pill.
-/// Its windows are drawn by [`tiles::windows`].
-fn desk_card(
-    view: &StageView<'_>,
-    card: &CardLayout,
-    current: Option<WorkspaceId>,
-    dim: bool,
-) -> Vec<El> {
+/// A desk's chrome: its numeral and its screen. Its windows are drawn by [`tiles::windows`].
+fn desk_card(view: &StageView<'_>, card: &CardLayout) -> Vec<El> {
     let ws = card.workspace;
+    let pal = view.pal;
     let selected_here = view.selected.is_some_and(|sel| sel.workspace == ws);
-    let target = view.drop_target();
-    let opacity = if dim { 0.38 } else { 1.0 };
-    let mut parts = vec![header(view, card, selected_here, current).opacity(opacity)];
+    let opacity = if view.dims(ws) { 0.38 } else { 1.0 };
+    let ink = if selected_here {
+        pal.text()
+    } else {
+        pal.quiet()
+    };
+    let numeral = row()
+        .key(format!("ws-head-{ws}"))
+        .absolute(card.x, card.y)
+        .size(card.width, look::HEADER_H)
+        .center()
+        .opacity(opacity)
+        .child(
+            text(ws.to_string())
+                .key(format!("ws-num-{ws}"))
+                .font(look::ws_numeral_style(selected_here))
+                .color(ink),
+        );
 
     let [sx, sy, sw, sh] = card.screen;
-    let hot = target == Some(DropTarget::Desk(ws));
-    let mut screen = look::recessed(
-        el().key(format!("screen-{ws}"))
-            .absolute(sx, sy)
-            .size(sw, sh),
-        look::SCREEN_RADIUS,
-        view.hair,
-        view.pal,
-        selected_here || card.visible,
-    )
-    .opacity(opacity)
-    .opacity_motion(look::HOVER);
-    if hot {
-        screen = screen
-            .fill(view.pal.ink(0.07))
-            .border(1.5, view.pal.ink(0.62))
-            .outline(3.0, 1.0, view.pal.ink(0.10));
+    let empty = matches!(card.content, CardContent::Empty);
+    let mut screen = el()
+        .key(format!("screen-{ws}"))
+        .absolute(sx, sy)
+        .size(sw, sh)
+        .radius(look::SCREEN_RADIUS)
+        .continuous_corners()
+        .fill(if empty { look::white(0.0) } else { pal.well() })
+        .border(view.hair, pal.well_rim(selected_here))
+        .opacity(opacity)
+        .opacity_motion(look::HOVER);
+    if view.drop_target() == Some(DropTarget::Desk(ws)) {
+        let (fill, stroke) = pal.hot();
+        screen = screen.fill(fill).border(1.5, stroke);
     }
-    if matches!(card.content, super::layout::CardContent::Empty) {
+    if empty {
         let selection = UiSwitcherSelection {
             workspace: ws,
             target: None,
@@ -254,140 +222,68 @@ fn desk_card(
             view.live,
             selection,
             format!("Switch to empty workspace {ws}"),
-        )
-        .child(
-            el().key(format!("empty-dot-{ws}"))
-                .absolute((sw - 5.0) / 2.0 - view.hair, (sh - 5.0) / 2.0 - view.hair)
-                .size(5.0, 5.0)
-                .radius(2.5)
-                .fill(view.pal.ink(if selected_here { 0.55 } else { 0.22 })),
         );
     }
-    parts.push(screen);
+    vec![numeral, screen]
+}
 
-    if let Some([fx, fy, fw, fh]) = card.shelf {
-        let hot = target == Some(DropTarget::Float(ws));
-        let mut shelf = look::recessed(
-            el().key(format!("shelf-{ws}"))
-                .absolute(fx, fy)
-                .size(fw, fh),
-            look::SHELF_RADIUS,
-            view.hair,
-            view.pal,
-            false,
-        )
-        .opacity(opacity)
+/// The Floating section's chrome: the hairline, a float glyph where a desk has its numeral,
+/// and its well, which reads `Float` as an empty drop pocket while dragging.
+fn float_section(view: &StageView<'_>, floats: &FloatSection) -> Vec<El> {
+    let pal = view.pal;
+    let [lx, ly, lw, lh] = floats.divider;
+    let divider = el()
+        .key("float-divider")
+        .absolute(lx, ly)
+        .size(lw, lh)
+        .fill(pal.divider())
         .a11y_hidden();
-        if hot {
-            shelf = shelf
-                .fill(view.pal.ink(0.08))
-                .border(1.5, view.pal.ink(0.62));
-        }
-        parts.push(shelf);
+    let [hx, hy, hw, hh] = floats.header;
+    let header = row()
+        .key("float-head")
+        .absolute(hx, hy)
+        .size(hw, hh)
+        .center()
+        .child(tiles::float_glyph(view.hair, pal.faint()));
+    let [wx, wy, ww, wh] = floats.well;
+    let hot = view.drop_target() == Some(DropTarget::Float);
+    let pocket = floats.is_pocket();
+    let mut well = el()
+        .key("float-well")
+        .absolute(wx, wy)
+        .size(ww, wh)
+        .radius(look::SCREEN_RADIUS)
+        .continuous_corners()
+        .fill(pal.well())
+        .border(view.hair.max(1.0), pal.well_rim(pocket))
+        .label("Floating windows");
+    if hot {
+        let (fill, stroke) = pal.hot();
+        well = well.fill(fill).border(1.5, stroke);
     }
-    if view.dragging() {
-        parts.push(float_drop(
-            view,
-            card,
-            target == Some(DropTarget::Float(ws)),
-        ));
+    if pocket {
+        let ink = if hot { pal.text() } else { pal.quiet() };
+        well = well.child(
+            row()
+                .key("float-pocket")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(
+                    text("Float")
+                        .key("float-pocket-text")
+                        .font(look::whisper_style())
+                        .color(ink),
+                ),
+        );
+    }
+    let mut parts = vec![divider, header, well];
+    if pocket {
+        parts = parts
+            .into_iter()
+            .map(|part| part.transition(Transition::opacity().springs(SETTLE)))
+            .collect();
     }
     parts
-}
-
-fn header(
-    view: &StageView<'_>,
-    card: &CardLayout,
-    selected_here: bool,
-    current: Option<WorkspaceId>,
-) -> El {
-    let ws = card.workspace;
-    let pal = view.pal;
-    // In Dark, every number sits on a dark etched chip, so it stays legible where the glass
-    // greys over a bright page.
-    let (fill, ink) = if selected_here {
-        (pal.solid(), pal.on_solid())
-    } else if card.visible {
-        (pal.pick(look::black(0.36), pal.ink(0.10)), pal.text())
-    } else {
-        (pal.pick(look::black(0.24), pal.ink(0.0)), pal.quiet())
-    };
-    let rim = if card.visible && !selected_here {
-        pal.pick(look::white(0.16), pal.ink(0.08))
-    } else {
-        look::white(0.0)
-    };
-    let badge = row()
-        .key(format!("ws-badge-{ws}"))
-        .h(18.0)
-        .min_w(20.0)
-        .px(6.0)
-        .radius(9.0)
-        .fill(fill)
-        .border(view.hair, rim)
-        .center()
-        .child(
-            text(ws.to_string())
-                .key(format!("ws-num-{ws}"))
-                .font(look::ws_badge_style(selected_here))
-                .color(ink),
-        );
-    let mut cues = row().key(format!("ws-cues-{ws}")).gap(5.0).center_y();
-    let filtered_here = view.state.current_only && current == Some(ws);
-    if filtered_here && card.width >= 120.0 && !view.dragging() {
-        cues = cues.child(
-            text("Only this desk")
-                .key(format!("ws-only-{ws}"))
-                .font(look::whisper_style())
-                .color(pal.quiet()),
-        );
-    }
-    if card.fullscreen && !view.dragging() {
-        cues = cues.child(tiles::fullscreen_glyph(view, selected_here));
-    }
-    row()
-        .key(format!("ws-head-{ws}"))
-        .absolute(card.x, card.y)
-        .size(card.width, look::HEADER_H)
-        .px(1.0)
-        .center_y()
-        .child(badge)
-        .child(el().key(format!("ws-sp-{ws}")).grow(1.0))
-        .child(cues)
-}
-
-/// The header's Float drop pill, only while dragging: floats the window on this desk.
-fn float_drop(view: &StageView<'_>, card: &CardLayout, hot: bool) -> El {
-    let [x, y, w, h] = card.float_drop;
-    let pal = view.pal;
-    let ink = if hot { pal.on_solid() } else { pal.quiet() };
-    let mut pill = row()
-        .key(format!("float-drop-{}", card.workspace))
-        .absolute(x, y)
-        .size(w, h)
-        .radius(h / 2.0)
-        .fill(if hot { pal.solid() } else { pal.well() })
-        .border(
-            view.hair,
-            if hot {
-                look::white(0.0)
-            } else {
-                pal.well_rim(true)
-            },
-        )
-        .center()
-        .gap(4.0)
-        .transition(Transition::opacity().springs(SETTLE))
-        .child(tiles::float_glyph(view.hair, ink));
-    if w >= 44.0 {
-        pill = pill.child(
-            text("Float")
-                .key(format!("float-drop-text-{}", card.workspace))
-                .font(look::whisper_style())
-                .color(ink),
-        );
-    }
-    pill.label(format!("Float on workspace {}", card.workspace))
 }
 
 /// The single springing selection focus ring, above the tiles, never taking the pointer.
@@ -409,13 +305,8 @@ fn focus_ring(view: &StageView<'_>, ring: RingTarget, selection: UiSwitcherSelec
         .continuous_corners()
         .border(look::RING_STROKE, view.pal.ring())
         .box_shadow(Shadow {
-            blur: view.pal.pick(12.0, 6.0),
-            color: view.pal.pick(look::white(0.22), look::black(0.10)),
-            ..Shadow::default()
-        })
-        .box_shadow(Shadow {
             spread: 1.0,
-            color: view.pal.pick(look::black(0.30), look::white(0.75)),
+            color: view.pal.ring_halo(),
             ..Shadow::default()
         })
         .opacity(if view.dragging() { 0.0 } else { 1.0 })

@@ -1,11 +1,13 @@
 //! Non-activating `⌘Tab` Desk Switcher overlay, Two Pills: a prewarmed `KeyPolicy::None` Rune
-//! `NSPanel` whose two pills (and drag ghost) are Liquid Glass (`NSGlassEffectView`), Dark or
-//! Light with the system, with a native-speed `⌘Tab` app pill (one icon per app, MRU order, window pips, a
-//! springing lit pedestal) and, below it, a detached desk tray of miniature workspace cards
-//! (`hud::grow::scale_tile_in`) with Float Shelves and a springing focus ring. Hover selects,
-//! a click commits, and any window or app icon drags onto another desk or shelf while the
-//! switcher stays open. Never shows window titles or steals keyboard focus.
+//! `NSPanel` whose two pills (and drag ghost) are clear Liquid Glass (`NSGlassEffectView`), Dark
+//! or Light with the system: a native-speed `⌘Tab` app pill at macOS's own proportions (one big
+//! icon per app, MRU order, window dots, one neutral springing selection square) and, below it, a
+//! desk dock: one row of miniature workspace desks (`hud::grow::scale_tile_in`) and, past a
+//! Dock-style hairline, every floating window, under a springing focus ring. Hover selects, a
+//! click commits, and any window or app icon drags onto another desk or past the hairline to
+//! float while the switcher stays open. Never shows window titles or steals keyboard focus.
 
+mod backdrop;
 mod cards;
 mod drag;
 mod layout;
@@ -40,8 +42,8 @@ use crate::{
 
 /// Generous fixed panel size (well below full-screen so hidden prewarming never affects Mission
 /// Control Space thumbnails, while keeping the GPU swapchain warm for < 4 ms reveals), with room
-/// around both pills for their shadows and a drag ghost.
-const PANEL_SIZE: (f32, f32) = (1120.0, 680.0);
+/// around both pills for their shadows, the dock's drop pocket and a drag ghost.
+const PANEL_SIZE: (f32, f32) = (1240.0, 520.0);
 /// Brief fade (>= 33 ms) so AppKit marks the panel visible before Rune's occlusion check runs
 /// (avoiding its 250 ms retry), while the stage's own entrance spring carries the motion.
 const REVEAL_FADE: Duration = Duration::from_millis(33);
@@ -55,7 +57,7 @@ const FRESH_MS: u64 = 16;
 pub enum SwitcherAction {
     Hover(UiSwitcherSelection),
     Commit(UiSwitcherSelection),
-    /// A window dropped on a desk or Float Shelf; the switcher stays open.
+    /// A window dropped on a desk or the Floating section; the switcher stays open.
     Drop(UiSwitcherDrop),
 }
 
@@ -68,12 +70,11 @@ pub(super) struct SwitcherOverlay {
     shown: bool,
     fresh: bool,
     hovered: Option<UiSwitcherSelection>,
-    /// The pointer is over the desk tray, which wakes it.
+    /// The pointer is over the desk dock, which wakes it.
     tray_hovered: bool,
     drag: Option<drag::DragState>,
     icons: Icons,
     names: HashMap<String, String>,
-    tints: HashMap<String, [f32; 3]>,
     reduce_motion: bool,
     handle: Option<OverlayHandle<SwitcherOverlay>>,
     send: CommandSink,
@@ -90,7 +91,6 @@ impl SwitcherOverlay {
             drag: None,
             icons: Icons::new(),
             names: HashMap::new(),
-            tints: HashMap::new(),
             reduce_motion: false,
             handle: None,
             send,
@@ -238,7 +238,6 @@ impl SwitcherDriver {
 
         let reduce_motion = hud::reduce_motion();
         let (icons, names) = inner.apps.icons_and_names(bundles(&state.snapshot));
-        let tints = inner.apps.tints(bundles(&state.snapshot));
         let sizes = display_sizes();
         let placement = target_display(&state.snapshot, &sizes);
         let retarget = inner.display != placement.id;
@@ -259,7 +258,6 @@ impl SwitcherDriver {
             overlay.state = state;
             overlay.icons.extend(icons);
             overlay.names.extend(names);
-            overlay.tints.extend(tints);
             overlay.reduce_motion = reduce_motion;
             // Keyboard/session state updates take precedence over stale pointer hover.
             if overlay.hovered != overlay.state.selected {
@@ -366,7 +364,6 @@ fn overlay_view(overlay: &SwitcherOverlay, cx: &mut Cx<SwitcherOverlay>) -> El {
         still,
         icons: &overlay.icons,
         names: &overlay.names,
-        tints: &overlay.tints,
         hair,
         pal: look::Palette::new(cx.system_dark()),
         live: true,
