@@ -591,6 +591,7 @@ pub fn stage(preview: &SwitcherPreview, hair: f32, dark: bool, reduce_motion: bo
         live: false,
         tray_hovered: false,
         drag: preview.drag.as_ref(),
+        room: f32::INFINITY,
     };
 
     el().key("switcher-stage-root")

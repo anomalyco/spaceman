@@ -309,34 +309,47 @@ fn drops_aim_at_the_floating_section_and_desks() {
 }
 
 #[test]
-fn the_pill_keeps_macos_proportions_narrows_for_many_apps_and_centres_its_label() {
+fn the_pill_matches_tahoe_cmd_tab_geometry_narrows_for_many_apps_and_centres_its_label() {
     let few = PillLayout::build(3);
-    assert_eq!((few.cell, few.icon), (look::CELL, look::ICON));
-    assert_eq!(few.width, 2.0 * look::PILL_PAD_X + 3.0 * look::CELL);
-    assert_eq!(few.icon_inset(), 6.0);
-    // The dots sit inside the square, just under the icon's artwork.
-    let [_, sy, _, side] = few.square(1);
-    assert!(few.pip_top() + look::PIP <= side - 3.0);
-    assert!(few.pip_top() >= few.icon_inset() + few.icon * look::ICON_ART_BOTTOM);
-    // The name sits just under the square, centred on the icon.
-    assert_eq!(few.label_top(), sy + side + look::LABEL_GAP);
+    assert_eq!(few.icon, 128.0);
+    assert_eq!(few.width, 24.0 + 3.0 * 128.0 + 2.0 * 6.0 + 24.0);
+    assert_eq!(
+        few.height, 176.0,
+        "24 pt on all four sides, no bottom porch"
+    );
+    assert_eq!((few.radius(), few.select_radius()), (58.0, 33.28));
+    // The selection square: the icon's rect inset 4 pt, so 120 pt, 28 pt from every edge.
+    let [sx, sy, side, side_h] = few.square(0);
+    assert_eq!((sx, sy, side, side_h), (28.0, 28.0, 120.0, 120.0));
+    assert_eq!(few.height - (sy + side_h), 28.0);
+    let [lx, ..] = few.square(1);
+    assert_eq!(lx, 24.0 + 128.0 + 6.0 + 4.0);
+    // The dots sit inside the square's bottom, clear of the icon's artwork.
+    assert_eq!(few.pip_top() + look::PIP, 128.0 - 4.0 - 3.0);
+    assert!(few.pip_top() >= few.icon * look::ICON_ART_BOTTOM);
+    // The name's line ends 8 pt above the pill's bottom, inside its padding.
+    assert_eq!(few.label_top(), 176.0 - 8.0 - 16.0);
+    assert!(few.label_top() >= look::PILL_PAD + few.icon);
     let [x, w] = few.label(Some(1), 60.0);
     assert!(
-        (x + w / 2.0 - (few.cell_x(1) + few.cell / 2.0)).abs() < 0.01,
+        (x + w / 2.0 - (few.cell_x(1) + few.icon / 2.0)).abs() < 0.01,
         "centred under its icon"
     );
     let [x, w] = few.label(Some(0), 160.0);
-    assert!(x >= look::PILL_PAD_X && x + w <= few.width - look::PILL_PAD_X + 0.01);
-    assert_eq!(
-        PillLayout::build(9).cell,
-        look::CELL,
-        "nine apps keep full size"
+    assert!(x >= look::PILL_PAD && x + w <= few.width - look::PILL_PAD + 0.01);
+    let nine = PillLayout::build(9);
+    assert_eq!(nine.icon, 128.0, "nine apps keep full size");
+    assert!(
+        PillLayout::build(10).icon < 128.0,
+        "ten would pass 1,280 pt"
     );
+    assert!(nine.width <= PANEL_SIZE.0);
     let many = PillLayout::build(40);
-    assert!(many.width <= look::PILL_MAX_W + 0.01);
+    assert!(many.width <= look::ROW_MAX_W + 2.0 * look::PILL_PAD + 0.01);
     assert!(many.icon < look::ICON);
+    assert!((many.radius() / many.select_radius() - 58.0 / 33.28).abs() < 1e-4);
     let [px, pw, ..] = many.square(39);
-    assert!(px + pw <= many.width - look::PILL_PAD_X + 0.01);
+    assert!(px + pw <= many.width - look::PILL_PAD + 0.01);
 }
 
 fn state() -> UiSwitcherState {
@@ -379,6 +392,13 @@ fn the_tray_floats_a_gap_below_the_pill_both_centred() {
     assert_eq!(ty, stage.pill.height + look::PILL_GAP);
     assert!((stage.pill_x + stage.pill.width / 2.0 - (tx + tw / 2.0)).abs() < 0.01);
     assert!(stage.width <= PANEL_SIZE.0 && stage.height <= PANEL_SIZE.1);
+    // Centred in the panel, the pill lands at its exact vertical centre, the dock below.
+    let room = PANEL_SIZE.1 - 2.0 * 48.0;
+    let lift = stage.centring_lift(room);
+    let top = (PANEL_SIZE.1 - (lift + stage.height)) / 2.0 + lift;
+    assert!((top + stage.pill.height / 2.0 - PANEL_SIZE.1 / 2.0).abs() < 0.01);
+    // Short of room, it rises only as far as keeps the dock inside.
+    assert_eq!(stage.centring_lift(stage.height), 0.0);
     // A drag's drop pocket grows the dock rightward only: nothing on screen moves.
     let dragging = StageLayout::build(&state(), 0.5, true);
     assert_eq!(dragging.canvas_origin, stage.canvas_origin);
@@ -398,7 +418,7 @@ fn a_pill_and_tray_a_few_points_apart_square_up_with_their_contents_centred() {
     assert!((wide.cell_x(0) - (pill.cell_x(0) + 10.0)).abs() < 0.01);
     let mut state = state();
     state.apps = (0..6).map(|_| state.apps[0].clone()).collect();
-    let desks = (1..=4).map(|n| desk(n, Vec::new(), Vec::new())).collect();
+    let desks = (1..=5).map(|n| desk(n, Vec::new(), Vec::new())).collect();
     state.snapshot.displays = vec![display("d1", false, desks)];
     let stage = StageLayout::build(&state, 0.5, false);
     assert!((stage.pill.width - stage.tray[2]).abs() < 0.01, "{stage:?}");

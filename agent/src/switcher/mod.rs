@@ -40,10 +40,13 @@ use crate::{
     hud::{self, Icons},
 };
 
-/// Generous fixed panel size (well below full-screen so hidden prewarming never affects Mission
-/// Control Space thumbnails, while keeping the GPU swapchain warm for < 4 ms reveals), with room
-/// around both pills for their shadows, the dock's drop pocket and a drag ghost.
-const PANEL_SIZE: (f32, f32) = (1240.0, 520.0);
+/// Generous fixed panel size, centred on the active display (still below a 1440 × 900 laptop
+/// screen so hidden prewarming never affects Mission Control Space thumbnails, while keeping the
+/// GPU swapchain warm for < 4 ms reveals). Wide enough for ten full 128 pt apps (1,382 pt) and
+/// tall enough that the pill sits at its exact centre with a desk row and its shadow below.
+const PANEL_SIZE: (f32, f32) = (1440.0, 760.0);
+/// What each pill's Core Animation shadow needs past its edge (14 pt drop, 32 pt blur).
+const SHADOW_REACH: f32 = 48.0;
 /// Brief fade (>= 33 ms) so AppKit marks the panel visible before Rune's occlusion check runs
 /// (avoiding its 250 ms retry), while the stage's own entrance spring carries the motion.
 const REVEAL_FADE: Duration = Duration::from_millis(33);
@@ -280,7 +283,8 @@ struct TargetPlacement {
 }
 
 /// Chooses the display holding the active window (falling back to the first display or primary)
-/// and computes the vertical top margin that centers `PANEL_SIZE` on that display.
+/// and computes the vertical top margin that centers `PANEL_SIZE` on that display, so the pill,
+/// centred in the panel, lands at the display's centre as macOS's `⌘Tab` does.
 fn target_display(
     snapshot: &UiSwitcherSnapshot,
     sizes: &HashMap<String, (u32, (f32, f32))>,
@@ -369,6 +373,7 @@ fn overlay_view(overlay: &SwitcherOverlay, cx: &mut Cx<SwitcherOverlay>) -> El {
         live: true,
         tray_hovered: overlay.tray_hovered,
         drag: overlay.drag.as_ref(),
+        room: PANEL_SIZE.1 - 2.0 * SHADOW_REACH,
     };
     let content = (overlay.shown || !overlay.state.snapshot.displays.is_empty())
         .then(|| cards::render_stage(&view));

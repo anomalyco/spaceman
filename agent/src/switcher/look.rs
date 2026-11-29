@@ -10,46 +10,52 @@ use rune::{Color, El, Shadow, Spring, SystemMaterial, TextStyle, el, oklch};
 /// Every neutral sits on this cool slate hue, matching `window_overlay::look`.
 const HUE: f32 = 255.0;
 
-// Top pill: the ⌘Tab app row, at macOS's proportions.
-pub const PILL_PAD_X: f32 = 18.0;
-pub const PILL_PAD_TOP: f32 = 18.0;
-/// One app's selection square (and column), and its icon image, before many apps narrow them.
-/// A macOS icon image keeps its grid's margin, so a 96 pt image draws a 77 pt icon framed by
-/// the square as `⌘Tab` frames it.
-pub const CELL: f32 = 108.0;
-pub const ICON: f32 = 96.0;
-/// Where an icon's artwork ends inside its image, from the top: the rest is grid margin.
-pub const ICON_ART_BOTTOM: f32 = 0.91;
-pub const SELECT_RADIUS: f32 = 22.0;
-pub const PILL_RADIUS: f32 = 40.0;
-const _: () = assert!(SELECT_RADIUS + PILL_PAD_TOP == PILL_RADIUS);
-/// The name sits this far under the selection square, in a band this tall.
-pub const LABEL_GAP: f32 = 6.0;
-pub const LABEL_BAND: f32 = 24.0;
+// Top pill: the ⌘Tab app row, at Tahoe's own `Dock.app` constants (`BezelIconListLayer`,
+// `BezelIconListSelectionLayer`, `BezelIconListLabelLayer`). Every size below is at a full
+// 128 pt icon; once the row would pass [`ROW_MAX_W`] the icon narrows and the radii scale with
+// it, while the gap and the padding stay put.
+/// One app's icon image, before many apps narrow it.
+pub const ICON: f32 = 128.0;
+/// The air between two icons.
+pub const ICON_GAP: f32 = 6.0;
+/// The same inset on all four sides: `24 + 128 + 24 = 176` pt tall, no extra bottom porch.
+pub const PILL_PAD: f32 = 24.0;
+/// The widest the icons and their gaps may run before the icons narrow.
+pub const ROW_MAX_W: f32 = 1280.0;
+/// The selection square is the icon's rect inset by `ceil(icon / SELECT_INSET_DIV)` all round:
+/// 4 pt at 128, so a 120 pt square 28 pt from every pill edge.
+pub const SELECT_INSET_DIV: f32 = 32.0;
+/// Continuous-corner radii at a 128 pt icon, scaled by `icon / 128`. Apple tunes them
+/// optically rather than strictly concentric: 33.28 + 28 overshoots 58 a little, which reads
+/// as concentric against a superellipse.
+pub const SELECT_RADIUS: f32 = 33.28;
+pub const PILL_RADIUS: f32 = 58.0;
+/// The name is set 13 pt semibold on a 16 pt line whose bottom sits this far above the pill's
+/// bottom edge: inside the bottom padding, directly under the icon's rect.
+pub const LABEL_BOTTOM: f32 = 8.0;
 pub const LABEL_LINE: f32 = 16.0;
-const _: () = assert!(LABEL_GAP + LABEL_LINE <= LABEL_BAND);
-pub const PILL_PAD_BOTTOM: f32 = 12.0;
-/// The widest the row may grow before its columns narrow.
-pub const PILL_MAX_W: f32 = 1080.0;
+const _: () = assert!(LABEL_BOTTOM + LABEL_LINE <= PILL_PAD);
 pub const LABEL_MAX_W: f32 = 280.0;
 /// Pill and tray widths closer than this snap to the wider one.
 pub const MATCH_W: f32 = 48.0;
-/// Window dots sit this far under the icon's artwork, inside the selection square.
-pub const PIP: f32 = 4.0;
-pub const PIP_GAP: f32 = 4.0;
-pub const PIP_BELOW_ICON: f32 = 3.0;
-const _: () =
-    assert!((CELL - ICON) / 2.0 + ICON * ICON_ART_BOTTOM + PIP_BELOW_ICON + PIP + 3.0 <= CELL);
+/// Window dots, tucked inside the bottom of the selection square, this far above its edge.
+pub const PIP: f32 = 3.5;
+pub const PIP_GAP: f32 = 3.5;
+pub const PIP_ABOVE_SQUARE: f32 = 3.0;
 pub const MAX_PIPS: usize = 6;
+/// Where an icon's artwork ends inside its image, from the top: the rest is grid margin.
+pub const ICON_ART_BOTTOM: f32 = 0.91;
+/// At full size the dots clear the icon's artwork.
+const _: () =
+    assert!(ICON * ICON_ART_BOTTOM <= ICON - ICON / SELECT_INSET_DIV - PIP_ABOVE_SQUARE - PIP);
 /// The tray floats this far below the pill.
-pub const PILL_GAP: f32 = 14.0;
+pub const PILL_GAP: f32 = 16.0;
 
-// Bottom pill: the desk dock.
-pub const TRAY_PAD_X: f32 = 14.0;
-pub const TRAY_PAD_TOP: f32 = 10.0;
-pub const TRAY_PAD_BOTTOM: f32 = 14.0;
-pub const TRAY_RADIUS: f32 = 26.0;
-const _: () = assert!(SCREEN_RADIUS + TRAY_PAD_X == TRAY_RADIUS);
+// Bottom pill: the desk dock. Every corner is concentric: tray = screen + pad, screen = tile +
+// inset, and the Floating well's tiles match too.
+pub const TRAY_PAD: f32 = 14.0;
+pub const TRAY_RADIUS: f32 = 30.0;
+const _: () = assert!(SCREEN_RADIUS + TRAY_PAD == TRAY_RADIUS);
 pub const TRAY_MAX_W: f32 = 1100.0;
 /// Resting dock strength while Tab flicks through apps, and its lift once it wakes.
 pub const TRAY_REST_OPACITY: f32 = 0.92;
@@ -58,9 +64,9 @@ pub const TRAY_LIFT: f32 = 3.0;
 /// Every desk screen shares one height; its width follows its display's shape.
 pub const SCREEN_H: f32 = 90.0;
 pub const LANDSCAPE_W: f32 = 148.0;
-pub const SCREEN_RADIUS: f32 = 12.0;
+pub const SCREEN_RADIUS: f32 = 16.0;
 pub const SCREEN_INSET: f32 = 4.0;
-pub const TILE_RADIUS: f32 = 8.0;
+pub const TILE_RADIUS: f32 = 12.0;
 const _: () = assert!(TILE_RADIUS + SCREEN_INSET == SCREEN_RADIUS);
 pub const TILE_GAP: f32 = 1.5;
 pub const STACK_CHIP_H: f32 = 20.0;
@@ -85,10 +91,10 @@ pub const MAX_CARDS_PER_ROW: usize = 5;
 /// The Floating section past the dock's hairline: this much air either side of it, then one
 /// well of float tiles in two rows, as tall as a desk.
 pub const FLOAT_SEP_GAP: f32 = 14.0;
-pub const FLOAT_PAD: f32 = 5.0;
+pub const FLOAT_PAD: f32 = 6.0;
 pub const FLOAT_GAP: f32 = 4.0;
 pub const FLOAT_TILE: f32 = (SCREEN_H - 2.0 * FLOAT_PAD - FLOAT_GAP) / 2.0;
-pub const FLOAT_RADIUS: f32 = 7.0;
+pub const FLOAT_RADIUS: f32 = 10.0;
 const _: () = assert!(FLOAT_RADIUS + FLOAT_PAD == SCREEN_RADIUS);
 pub const FLOAT_ICON: f32 = 24.0;
 /// Columns before float tiles start to overlap.
@@ -183,22 +189,13 @@ impl Palette {
         self.pick(Color::BLACK.alpha(0.28), Color::WHITE.alpha(0.70))
     }
 
-    /// The selection square behind the selected app: fill, rim top and bottom, top light.
+    /// The selection square behind the selected app: Tahoe's flat fill, no rim or light
+    /// (white at 30/255 in Dark, black at 36/255 in Light).
     #[must_use]
-    pub fn select(self) -> (Color, Color, Color, Color) {
+    pub fn select(self) -> Color {
         self.pick(
-            (
-                Color::WHITE.alpha(0.17),
-                Color::WHITE.alpha(0.30),
-                Color::WHITE.alpha(0.10),
-                Color::WHITE.alpha(0.14),
-            ),
-            (
-                Color::BLACK.alpha(0.085),
-                Color::BLACK.alpha(0.05),
-                Color::BLACK.alpha(0.09),
-                Color::WHITE.alpha(0.55),
-            ),
+            Color::WHITE.alpha(30.0 / 255.0),
+            Color::BLACK.alpha(36.0 / 255.0),
         )
     }
 

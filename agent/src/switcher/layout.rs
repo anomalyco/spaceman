@@ -18,7 +18,7 @@ use super::look::{
     CARD_GAP, DISPLAY_GAP, FLOAT_GAP, FLOAT_MAX_COLS, FLOAT_PAD, FLOAT_RADIUS, FLOAT_SEP_GAP,
     FLOAT_TILE, HEADER_GAP, HEADER_H, LANDSCAPE_W, MAX_CARDS_PER_ROW, POCKET_W, ROW_GAP, SCREEN_H,
     SCREEN_INSET, SCREEN_RADIUS, STACK_CHIP_GAP, STACK_CHIP_H, STACK_CHIP_RADIUS, STACK_CHIP_W,
-    TILE_GAP, TILE_RADIUS, TRAY_MAX_W, TRAY_PAD_X,
+    TILE_GAP, TILE_RADIUS, TRAY_MAX_W, TRAY_PAD,
 };
 use crate::hud::grow;
 
@@ -135,7 +135,7 @@ impl CanvasLayout {
         let sizes: Vec<(f32, f32)> = shown.iter().map(|display| block_size(display)).collect();
         let side_by_side = sizes.iter().map(|(w, _)| w).sum::<f32>()
             + DISPLAY_GAP * sizes.len().saturating_sub(1) as f32
-            <= TRAY_MAX_W - 2.0 * TRAY_PAD_X;
+            <= TRAY_MAX_W - 2.0 * TRAY_PAD;
 
         let mut layout = Self {
             width: 0.0,

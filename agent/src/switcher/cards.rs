@@ -46,6 +46,9 @@ pub struct StageView<'a> {
     /// The pointer is over the dock.
     pub tray_hovered: bool,
     pub drag: Option<&'a DragState>,
+    /// How tall a box the stage is centred in: it drops so the pill sits at that box's
+    /// vertical centre, as far as the dock still fits.
+    pub room: f32,
 }
 
 impl StageView<'_> {
@@ -102,6 +105,7 @@ pub fn render_stage(view: &StageView<'_>) -> El {
     row()
         .key("switcher-slot")
         .center()
+        .pt(layout.centring_lift(view.room))
         .opacity(opacity)
         .opacity_motion(spring)
         .scale(if rest { 1.0 } else { look::REST_SCALE })
@@ -146,7 +150,7 @@ fn canvas(view: &StageView<'_>, stage: &StageLayout) -> El {
     let layout = &stage.canvas;
     let mut canvas = el()
         .key("switcher-canvas")
-        .absolute(stage.canvas_origin.0 - stage.tray[0], look::TRAY_PAD_TOP)
+        .absolute(stage.canvas_origin.0 - stage.tray[0], look::TRAY_PAD)
         .size(layout.width, layout.height);
     for card in &layout.cards {
         canvas = canvas.children(desk_card(view, card));

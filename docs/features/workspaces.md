@@ -271,8 +271,10 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 └── Desk Switcher UI (agent/src/switcher/): prewarmed KeyPolicy::None non-activating Rune NSPanel
     driven by UiNews::switcher; two Liquid Glass pills and drag ghost (look.rs: SystemMaterial::Glass
     live, backdrop blur in Playground, Dark/Light Palette from Cx::system_dark, sRGB blending):
-    an MRU app row at macOS ⌘Tab proportions (pill.rs: 108 pt neutral selection square on a
-    critically damped spring, window pips inside it, the app name alone) and a desk dock (cards.rs,
+    an MRU app row at Tahoe ⌘Tab's geometry, centred on the active display (pill.rs: 128 pt icons
+    6 pt apart in 24 pt of padding, a flat selection square inset ceil(icon/32) on a critically
+    damped spring, 58/33.28 pt corners, window pips inside it, the app name alone 8 pt above the
+    bottom edge) and a concentric desk dock (cards.rs,
     layout.rs: one row of miniature desks via hud::grow::scale_tile_in under their numerals,
     landscape and portrait screens, displays a wider gap apart, Fullscreen stack decks, then a
     Dock-style hairline and one Floating section of every float tagged with its workspace,

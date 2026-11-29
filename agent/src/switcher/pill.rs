@@ -1,10 +1,11 @@
-//! The top pill, at macOS `⌘Tab`'s proportions: one big icon per app in MRU order inside clear
-//! Liquid Glass, a single neutral frosted selection square that springs to the selected app, its
-//! window dots tucked under the icon inside that square, and the app's name centred beneath it
-//! (never a window title, nothing else on the line). Also the stage geometry that floats the
-//! desk dock [`look::PILL_GAP`] below.
+//! The top pill, at Tahoe `⌘Tab`'s exact geometry: 128 pt icons 6 pt apart in MRU order inside
+//! 24 pt of clear Liquid Glass on every side (58 pt continuous corners), one flat selection
+//! square inset `ceil(icon / 32)` into the selected icon (33.28 pt corners) that springs between
+//! apps, its window dots tucked inside the square's bottom, and the app's name 8 pt above the
+//! pill's bottom edge, centred under it (never a window title, nothing else on the line). Also
+//! the stage geometry that floats the desk dock [`look::PILL_GAP`] below.
 
-use rune::{Cursor, El, Shadow, el, row, text};
+use rune::{Cursor, El, el, row, text};
 use spaceman::app::{UiSwitcherApp, UiSwitcherSelection, UiSwitcherState};
 
 use super::{
@@ -19,38 +20,60 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PillLayout {
     pub width: f32,
-    /// The inset before the first cell: [`look::PILL_PAD_X`], more when widened to the dock.
+    /// The inset before the first icon: [`look::PILL_PAD`], more when widened to the dock.
     pub pad: f32,
     pub height: f32,
-    /// One app's column, and its selection square's side.
-    pub cell: f32,
+    /// One app's icon image, and its column.
     pub icon: f32,
 }
 
 impl PillLayout {
-    /// The row for `apps` apps: 108 pt squares around 96 pt icon images, narrowed together only
-    /// once the row would pass [`look::PILL_MAX_W`].
+    /// The row for `apps` apps: 128 pt icons 6 pt apart inside 24 pt of padding all round,
+    /// the icons narrowing only once they and their gaps would pass [`look::ROW_MAX_W`].
     #[must_use]
     pub fn build(apps: usize) -> Self {
         let count = apps.max(1) as f32;
-        let cell = look::CELL
-            .min((look::PILL_MAX_W - 2.0 * look::PILL_PAD_X) / count)
-            .floor();
+        let gaps = (count - 1.0) * look::ICON_GAP;
+        let icon = look::ICON.min(((look::ROW_MAX_W - gaps) / count).floor());
         Self {
-            width: 2.0 * look::PILL_PAD_X + count * cell,
-            pad: look::PILL_PAD_X,
-            height: look::PILL_PAD_TOP + cell + look::LABEL_BAND + look::PILL_PAD_BOTTOM,
-            cell,
-            icon: (look::ICON * cell / look::CELL).round(),
+            width: 2.0 * look::PILL_PAD + count * icon + gaps,
+            pad: look::PILL_PAD,
+            height: 2.0 * look::PILL_PAD + icon,
+            icon,
         }
     }
 
+    /// How far the icons have narrowed: 1 at a full 128 pt.
     #[must_use]
-    pub fn cell_x(&self, index: usize) -> f32 {
-        self.pad + index as f32 * self.cell
+    pub fn scale(&self) -> f32 {
+        self.icon / look::ICON
     }
 
-    /// This row widened to `width`, its cells centred.
+    /// The pill's continuous corner radius: 58 pt at full size.
+    #[must_use]
+    pub fn radius(&self) -> f32 {
+        look::PILL_RADIUS * self.scale()
+    }
+
+    /// The selection square's continuous corner radius: 33.28 pt at full size.
+    #[must_use]
+    pub fn select_radius(&self) -> f32 {
+        look::SELECT_RADIUS * self.scale()
+    }
+
+    /// How far the selection square sits inside its icon's rect: `ceil(icon / 32)`.
+    #[must_use]
+    pub fn select_inset(&self) -> f32 {
+        (self.icon / look::SELECT_INSET_DIV).ceil()
+    }
+
+    /// The left edge of app `index`'s icon.
+    #[must_use]
+    pub fn cell_x(&self, index: usize) -> f32 {
+        self.pad + index as f32 * (self.icon + look::ICON_GAP)
+    }
+
+    /// This row widened to `width`, its icons centred.
     #[must_use]
     pub fn widened(self, width: f32) -> Self {
         Self {
@@ -63,38 +86,39 @@ impl PillLayout {
     /// The selection square behind app `index`.
     #[must_use]
     pub fn square(&self, index: usize) -> [f32; 4] {
-        [self.cell_x(index), look::PILL_PAD_TOP, self.cell, self.cell]
+        let inset = self.select_inset();
+        [
+            self.cell_x(index) + inset,
+            look::PILL_PAD + inset,
+            self.icon - 2.0 * inset,
+            self.icon - 2.0 * inset,
+        ]
     }
 
-    /// The icon's inset inside its square, both ways.
-    #[must_use]
-    pub fn icon_inset(&self) -> f32 {
-        ((self.cell - self.icon) / 2.0).round()
-    }
-
-    /// The top of the window dots, inside the square just under the icon's artwork.
+    /// The top of the window dots in the icon's own space: inside the bottom of the selection
+    /// square, [`look::PIP_ABOVE_SQUARE`] above its edge.
     #[must_use]
     pub fn pip_top(&self) -> f32 {
-        (self.icon_inset() + self.icon * look::ICON_ART_BOTTOM + look::PIP_BELOW_ICON).round()
+        self.icon - self.select_inset() - look::PIP_ABOVE_SQUARE - look::PIP
     }
 
-    /// The top of the name's line.
+    /// The top of the name's line: [`look::LABEL_BOTTOM`] above the pill's bottom edge.
     #[must_use]
     pub fn label_top(&self) -> f32 {
-        look::PILL_PAD_TOP + self.cell + look::LABEL_GAP
+        self.height - look::LABEL_BOTTOM - look::LABEL_LINE
     }
 
     /// Where a name `text_w` wide sits when app `index` is selected (`None`: centred in the
-    /// pill): centred on the icon, slid only as far as keeps it inside the pill.
+    /// pill): centred on the icon, slid only as far as keeps it inside the pill's padding.
     #[must_use]
     pub fn label(&self, index: Option<usize>, text_w: f32) -> [f32; 2] {
         let w = (text_w + 8.0)
             .min(look::LABEL_MAX_W)
-            .min(self.width - 2.0 * look::PILL_PAD_X);
+            .min(self.width - 2.0 * look::PILL_PAD);
         let centre = index.map_or(self.width / 2.0, |index| {
-            self.cell_x(index) + self.cell / 2.0
+            self.cell_x(index) + self.icon / 2.0
         });
-        let x = (centre - w / 2.0).clamp(look::PILL_PAD_X, self.width - look::PILL_PAD_X - w);
+        let x = (centre - w / 2.0).clamp(look::PILL_PAD, self.width - look::PILL_PAD - w);
         [x, w]
     }
 }
@@ -121,13 +145,13 @@ impl StageLayout {
         let mut pill = PillLayout::build(state.apps.len());
         let canvas = CanvasLayout::build(&state.snapshot, hair, dragging);
         let rest_w = canvas.width - canvas.pocket_w;
-        let mut tray_w = rest_w + 2.0 * look::TRAY_PAD_X;
+        let mut tray_w = rest_w + 2.0 * look::TRAY_PAD;
         // Two pills a few points apart read as a mistake: square them up.
         if (pill.width - tray_w).abs() <= look::MATCH_W {
             tray_w = tray_w.max(pill.width);
             pill = pill.widened(tray_w);
         }
-        let tray_h = canvas.height + look::TRAY_PAD_TOP + look::TRAY_PAD_BOTTOM;
+        let tray_h = canvas.height + 2.0 * look::TRAY_PAD;
         let width = pill.width.max(tray_w);
         let tray_x = (width - tray_w) / 2.0;
         let tray_y = pill.height + look::PILL_GAP;
@@ -137,12 +161,21 @@ impl StageLayout {
             pill_x: (width - pill.width) / 2.0,
             pill,
             tray: [tray_x, tray_y, tray_w + canvas.pocket_w, tray_h],
-            canvas_origin: (
-                tray_x + (tray_w - rest_w) / 2.0,
-                tray_y + look::TRAY_PAD_TOP,
-            ),
+            canvas_origin: (tray_x + (tray_w - rest_w) / 2.0, tray_y + look::TRAY_PAD),
             canvas,
         }
+    }
+}
+
+impl StageLayout {
+    /// How far to drop the stage inside a box `room` tall so that, centred there, the pill
+    /// lands at the box's vertical centre (where macOS draws `⌘Tab`) with the dock under it;
+    /// short of room it rises only as far as keeps the dock inside.
+    #[must_use]
+    pub fn centring_lift(&self, room: f32) -> f32 {
+        (self.height - self.pill.height)
+            .min(room - self.height)
+            .max(0.0)
     }
 }
 
@@ -167,7 +200,7 @@ pub fn render_pill(view: &StageView<'_>, stage: &StageLayout) -> El {
         el().key("switcher-pill")
             .absolute(stage.pill_x, 0.0)
             .size(layout.width, layout.height),
-        look::PILL_RADIUS,
+        layout.radius(),
         view.hair,
         view.pal,
         view.live,
@@ -182,25 +215,17 @@ pub fn render_pill(view: &StageView<'_>, stage: &StageLayout) -> El {
     pill.child(label(view, &layout, selected))
 }
 
-/// The one neutral frosted square behind the selected app, as macOS draws it: no colour, no
-/// glow, a hairline and a top light.
+/// The one flat square behind the selected app, as Tahoe draws it: a translucent fill, no
+/// colour, rim, glow or light.
 fn square(view: &StageView<'_>, layout: &PillLayout, selected: Option<usize>) -> El {
     let [x, y, w, h] = layout.square(selected.unwrap_or(0));
-    let (fill, rim_top, rim_bottom, light) = view.pal.select();
     let mut square = el()
         .key("switcher-select")
         .absolute(x, y)
         .size(w, h)
-        .radius(look::SELECT_RADIUS)
+        .radius(layout.select_radius())
         .continuous_corners()
-        .fill(fill)
-        .border_gradient(view.hair, rim_top, rim_bottom)
-        .box_shadow(Shadow {
-            y: 1.0,
-            color: light,
-            inset: true,
-            ..Shadow::default()
-        })
+        .fill(view.pal.select())
         .opacity(match (selected.is_some(), view.drag.is_some()) {
             (false, _) => 0.0,
             (true, true) => 0.4,
@@ -227,19 +252,18 @@ fn cell(
         .bundle
         .clone()
         .unwrap_or_else(|| format!("window-{index}"));
-    let inset = layout.icon_inset();
     let mut icon = app.bundle.as_deref().map_or_else(
         || el().size(layout.icon, layout.icon),
         |bundle| app_icon(view.icons, bundle, layout.icon),
     );
-    icon = icon.key(format!("app-icon-{key}")).absolute(inset, inset);
+    icon = icon.key(format!("app-icon-{key}")).absolute(0.0, 0.0);
     if view.drag.as_ref().is_some_and(|drag| drag.is_from_app(app)) {
         icon = icon.opacity(0.36);
     }
     let mut cell = el()
         .key(format!("app-{key}"))
-        .absolute(x, look::PILL_PAD_TOP)
-        .size(layout.cell, layout.cell)
+        .absolute(x, look::PILL_PAD)
+        .size(layout.icon, layout.icon)
         .child(icon)
         .children(pips(view, layout, app, on));
 
@@ -266,7 +290,7 @@ fn cell(
             cell = wire_drag(
                 cell,
                 source,
-                (stage.pill_x + x, look::PILL_PAD_TOP),
+                (stage.pill_x + x, look::PILL_PAD),
                 format!("app-{key}"),
             );
         }
@@ -274,8 +298,8 @@ fn cell(
     cell
 }
 
-/// Delicate dots under an app with more than one window, inside its square; the selected
-/// window's dot is brighter.
+/// Delicate dots for an app with more than one window, tucked inside the bottom of its
+/// square clear of the name; the selected window's dot is brighter.
 fn pips(view: &StageView<'_>, layout: &PillLayout, app: &UiSwitcherApp, on: bool) -> Vec<El> {
     let count = app.windows.len().min(look::MAX_PIPS);
     if count < 2 {
@@ -289,7 +313,7 @@ fn pips(view: &StageView<'_>, layout: &PillLayout, app: &UiSwitcherApp, on: bool
         None
     };
     let total = count as f32 * look::PIP + (count - 1) as f32 * look::PIP_GAP;
-    let start = (layout.cell - total) / 2.0;
+    let start = (layout.icon - total) / 2.0;
     (0..count)
         .map(|at| {
             let alpha = if lit == Some(at) {
