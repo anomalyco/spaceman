@@ -40,6 +40,7 @@ mod spacing;
 mod stacked_resize;
 mod startup;
 mod state_machine;
+mod switch_batch;
 mod switch_repeat;
 mod switcher;
 mod switching;

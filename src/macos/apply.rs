@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     ptr::NonNull,
+    sync::{LazyLock, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -16,16 +17,19 @@ use crate::{AppInstanceId, PhysicalWindowId, Placement, Rect, Settings};
 use super::{
     WindowObservation,
     ax::{
-        application_element, attribute, cf_array_items, is_non_standard_window_element,
-        onscreen_windows, optional_bool_attribute, physical_window_id, set_attribute,
-        set_ax_timeout, set_position, set_size, window_frame,
+        application_element, attribute, cf_array_items, onscreen_windows, optional_bool_attribute,
+        physical_window_id, set_attribute, set_ax_timeout, set_position, set_size, window_frame,
     },
     mouse_down, observe_window, process_incarnation_matches, running_application,
 };
 
 mod frame;
+mod managed;
 
 use frame::apply_element;
+pub use managed::apply_managed;
+#[cfg(test)]
+pub(super) use managed::group_placements_by_app;
 
 #[derive(Debug, serde::Serialize)]
 pub struct ApplyResult {
@@ -84,163 +88,6 @@ pub fn apply_while(
             })
             .collect()
     })
-}
-
-pub fn apply_managed(
-    placements: &[Placement],
-    settings: &Settings,
-    dragged: Option<&PhysicalWindowId>,
-    mut should_continue: impl FnMut() -> bool,
-) -> Vec<ApplyResult> {
-    autoreleasepool(|_| {
-        let placements: Vec<_> = placements
-            .iter()
-            .take_while(|_| should_continue())
-            .filter_map(|placement| {
-                placement
-                    .window
-                    .as_ref()
-                    .map(|window| (window, placement.frame))
-            })
-            .collect();
-        if mouse_down() && dragged.is_none() {
-            return placements
-                .into_iter()
-                .map(|(window, target)| ApplyResult {
-                    window: window.clone(),
-                    target,
-                    actual: None,
-                    outcome: ApplyOutcome::Deferred,
-                })
-                .collect();
-        }
-        let groups = group_placements_by_app(&placements);
-        let mut results: Vec<Option<ApplyResult>> = (0..placements.len()).map(|_| None).collect();
-        'applications: for (app_id, indices) in groups {
-            if !should_continue() {
-                break;
-            }
-            if !process_incarnation_matches(&app_id) {
-                evict_placed_windows(&placements, &indices);
-                fill_missing_results(&placements, &indices, &mut results, ApplyOutcome::Gone);
-                continue;
-            }
-            let app = application_element(app_id.pid);
-            let windows = match attribute::<CFArray>(&app, "AXWindows") {
-                Ok(windows) => windows,
-                Err(AXError::InvalidUIElement) => {
-                    evict_placed_windows(&placements, &indices);
-                    fill_missing_results(&placements, &indices, &mut results, ApplyOutcome::Gone);
-                    continue;
-                }
-                Err(_) => {
-                    fill_missing_results(
-                        &placements,
-                        &indices,
-                        &mut results,
-                        ApplyOutcome::Unavailable,
-                    );
-                    continue;
-                }
-            };
-            let _animations = WindowAnimationGuard::new(&app);
-            let mut pending = HashMap::<u32, Vec<usize>>::new();
-            for index in &indices {
-                pending
-                    .entry(placements[*index].0.window_id)
-                    .or_default()
-                    .push(*index);
-            }
-            let mut lookup_failed = false;
-            for window in cf_array_items::<AXUIElement>(&windows) {
-                set_ax_timeout(window);
-                let Some(window_id) = physical_window_id(&app_id, window) else {
-                    if !is_non_standard_window_element(window) {
-                        lookup_failed = true;
-                    }
-                    continue;
-                };
-                let Some(placement_indices) = pending.remove(&window_id.window_id) else {
-                    continue;
-                };
-                for placement_index in placement_indices {
-                    if !should_continue() {
-                        break 'applications;
-                    }
-                    let (id, target) = placements[placement_index];
-                    cache_managed_window(id, window);
-                    results[placement_index] = Some(if dragged == Some(id) {
-                        ApplyResult {
-                            window: id.clone(),
-                            target,
-                            actual: window_frame(window),
-                            outcome: ApplyOutcome::Deferred,
-                        }
-                    } else {
-                        apply_element(id, window, target, settings)
-                    });
-                }
-                if pending.is_empty() {
-                    break;
-                }
-            }
-            // `AXWindows` lists only the showing desktop's windows, so a window
-            // missing from it may live on another macOS desktop. Its cached
-            // handle still reaches it: a rolled-back switch parks it again
-            // through that handle (#775). A truly closed window's handle is
-            // dropped the next time an operation on it fails.
-            fill_missing_results(
-                &placements,
-                &pending.into_values().flatten().collect::<Vec<_>>(),
-                &mut results,
-                if lookup_failed {
-                    ApplyOutcome::Unavailable
-                } else {
-                    ApplyOutcome::Gone
-                },
-            );
-        }
-        results.into_iter().flatten().collect()
-    })
-}
-
-pub(super) fn group_placements_by_app(
-    placements: &[(&PhysicalWindowId, Rect)],
-) -> Vec<(AppInstanceId, Vec<usize>)> {
-    let mut groups = Vec::<(AppInstanceId, Vec<usize>)>::new();
-    let mut group_indices = HashMap::<AppInstanceId, usize>::new();
-    for (index, (window, _)) in placements.iter().enumerate() {
-        let group = *group_indices.entry(window.app.clone()).or_insert_with(|| {
-            groups.push((window.app.clone(), Vec::new()));
-            groups.len() - 1
-        });
-        groups[group].1.push(index);
-    }
-    groups
-}
-
-/// Drop the cached handles of windows whose app is gone or relaunched.
-fn evict_placed_windows(placements: &[(&PhysicalWindowId, Rect)], indices: &[usize]) {
-    for index in indices {
-        evict_managed_window(placements[*index].0);
-    }
-}
-
-fn fill_missing_results(
-    placements: &[(&PhysicalWindowId, Rect)],
-    indices: &[usize],
-    results: &mut [Option<ApplyResult>],
-    outcome: ApplyOutcome,
-) {
-    for index in indices {
-        let (window, target) = placements[*index];
-        results[*index] = Some(ApplyResult {
-            window: window.clone(),
-            target,
-            actual: None,
-            outcome,
-        });
-    }
 }
 
 pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
@@ -425,12 +272,16 @@ const FRONTMOST_REASSERTS: u32 = 3;
 /// Some apps (Arc) answer `AXFrontmost` with success yet stay behind while the
 /// app focus left keeps the keyboard. Poll the frontmost app briefly and
 /// repeat the focus every `FRONTMOST_REASSERT_EVERY` polls, at most
-/// `FRONTMOST_REASSERTS` times. Returns how many repeats were needed.
+/// `FRONTMOST_REASSERTS` times. An app already in front needs no wait at
+/// all (#628). Returns how many repeats were needed.
 fn confirm_frontmost(
     mut is_frontmost: impl FnMut() -> bool,
     mut reassert: impl FnMut(),
     mut sleep: impl FnMut(Duration),
 ) -> u32 {
+    if is_frontmost() {
+        return 0;
+    }
     let mut reasserts = 0;
     for poll in 1..=FRONTMOST_REASSERT_EVERY * (FRONTMOST_REASSERTS + 1) {
         sleep(FRONTMOST_POLL);
@@ -567,7 +418,7 @@ fn apply_window(
             });
         }
 
-        let _animations = WindowAnimationGuard::new(&app);
+        let _animations = WindowAnimationGuard::new(&id.app, &app);
         return Some(apply_element(id, window, target, settings));
     }
     None
@@ -575,8 +426,37 @@ fn apply_window(
 
 fn without_window_animations<T>(app: &AppInstanceId, operation: impl FnOnce() -> T) -> T {
     let application = application_element(app.pid);
-    let _animations = WindowAnimationGuard::new(&application);
+    let _animations = WindowAnimationGuard::new(app, &application);
     operation()
+}
+
+/// Apps that answered `AXEnhancedUserInterface` with `AttributeUnsupported`,
+/// as the presenter keeps them: asking again on every layout pass is a wasted
+/// round trip (#797). Plain app IDs shared by the apply lanes, never a handle.
+static ENHANCED_UI_UNSUPPORTED: LazyLock<Mutex<HashSet<AppInstanceId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn enhanced_ui_unsupported() -> std::sync::MutexGuard<'static, HashSet<AppInstanceId>> {
+    ENHANCED_UI_UNSUPPORTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `app`'s enhanced UI is on and must be turned off for a write.
+/// `read` asks the app; an app that does not support the attribute is
+/// remembered and never asked again.
+fn enhanced_ui_on(app: &AppInstanceId, read: impl FnOnce() -> Result<bool, AXError>) -> bool {
+    if enhanced_ui_unsupported().contains(app) {
+        return false;
+    }
+    match read() {
+        Ok(on) => on,
+        Err(AXError::AttributeUnsupported) => {
+            enhanced_ui_unsupported().insert(app.clone());
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 struct WindowAnimationGuard<'a> {
@@ -585,10 +465,10 @@ struct WindowAnimationGuard<'a> {
 }
 
 impl<'a> WindowAnimationGuard<'a> {
-    fn new(application: &'a AXUIElement) -> Self {
-        let restore_enhanced_ui = optional_bool_attribute(application, "AXEnhancedUserInterface")
-            .ok()
-            .unwrap_or(false);
+    fn new(app: &AppInstanceId, application: &'a AXUIElement) -> Self {
+        let restore_enhanced_ui = enhanced_ui_on(app, || {
+            attribute::<CFBoolean>(application, "AXEnhancedUserInterface").map(|on| on.value())
+        });
         if restore_enhanced_ui {
             let _: AXError = set_attribute(
                 application,
@@ -730,6 +610,7 @@ pub(super) fn evict_managed_app(app: &AppInstanceId) {
     MANAGED_WINDOWS.with(|windows| {
         windows.borrow_mut().retain(|window, _| &window.app != app);
     });
+    enhanced_ui_unsupported().remove(app);
 }
 
 pub(super) fn prune_managed_app(app: &AppInstanceId, current: &HashSet<PhysicalWindowId>) {
@@ -763,8 +644,9 @@ mod tests {
 
     use super::{
         ApplyOutcome, FRONTMOST_POLL, FRONTMOST_REASSERTS, WindowAccessError, WindowLookup,
-        confirm_frontmost, focus_sequence,
-        frame::{FrameWrite, arrived_short, frame_outcome, write_frame},
+        confirm_frontmost, enhanced_ui_on, enhanced_ui_unsupported, evict_managed_app,
+        focus_sequence,
+        frame::{FrameWrite, WritePlan, arrived_short, frame_outcome, write_frame},
         interpret_ax_title, keep_cached_window, keeps_failed_handle, warp_sequence,
     };
     use crate::{AppInstanceId, PhysicalWindowId, Rect, Settings};
@@ -890,6 +772,70 @@ mod tests {
         assert_eq!(*polls.borrow(), 2);
     }
 
+    /// #628: an app that is already in front costs no poll interval.
+    #[test]
+    fn an_app_already_in_front_is_confirmed_without_sleeping() {
+        let slept = RefCell::new(0);
+        let repeats = confirm_frontmost(
+            || true,
+            || panic!("no repeat expected"),
+            |_| *slept.borrow_mut() += 1,
+        );
+        assert_eq!(repeats, 0);
+        assert_eq!(*slept.borrow(), 0);
+    }
+
+    /// The fast path must not skip Arc's repeat (#92): an app behind at
+    /// the first look still gets polled and the focus repeated.
+    #[test]
+    fn an_app_behind_at_the_first_look_still_gets_polled_and_repeated() {
+        let looks = RefCell::new(0);
+        let repeats = RefCell::new(0);
+        let slept = RefCell::new(0);
+        let count = confirm_frontmost(
+            || {
+                *looks.borrow_mut() += 1;
+                *repeats.borrow() >= 1
+            },
+            || *repeats.borrow_mut() += 1,
+            |_| *slept.borrow_mut() += 1,
+        );
+        assert_eq!(count, 1);
+        assert!(*slept.borrow() >= 5);
+        assert!(*looks.borrow() > *slept.borrow());
+    }
+
+    #[test]
+    fn enhanced_ui_unsupported_is_asked_once_per_app() {
+        let app = AppInstanceId {
+            pid: 900_001,
+            launched_at: 7,
+        };
+        let asks = RefCell::new(0);
+        let ask = || {
+            *asks.borrow_mut() += 1;
+            Err(AXError::AttributeUnsupported)
+        };
+        assert!(!enhanced_ui_on(&app, ask));
+        assert!(!enhanced_ui_on(&app, ask));
+        assert_eq!(*asks.borrow(), 1);
+        // A relaunch is a new app and is asked again.
+        let relaunched = AppInstanceId {
+            launched_at: 8,
+            ..app.clone()
+        };
+        assert!(enhanced_ui_on(&relaunched, || Ok(true)));
+        // A transient failure is not remembered.
+        let busy = AppInstanceId {
+            pid: 900_002,
+            launched_at: 1,
+        };
+        assert!(!enhanced_ui_on(&busy, || Err(AXError::CannotComplete)));
+        assert!(enhanced_ui_on(&busy, || Ok(true)));
+        evict_managed_app(&app);
+        assert!(!enhanced_ui_unsupported().contains(&app));
+    }
+
     #[test]
     fn an_app_that_stays_behind_gets_the_focus_repeated() {
         // Arc accepts `AXFrontmost` and stays behind; a repeat brings it forward.
@@ -916,6 +862,7 @@ mod tests {
         let sizes = RefCell::new(vec![AXError::Success, AXError::CannotComplete]);
 
         let wrote = write_frame(
+            WritePlan::SizeMoveSize,
             || {
                 calls.borrow_mut().push("size");
                 sizes.borrow_mut().pop().unwrap()
@@ -932,10 +879,18 @@ mod tests {
 
     #[test]
     fn a_refused_move_or_final_size_is_not_written() {
-        let refused_move = write_frame(|| AXError::Success, || AXError::CannotComplete);
+        let refused_move = write_frame(
+            WritePlan::SizeMoveSize,
+            || AXError::Success,
+            || AXError::CannotComplete,
+        );
         assert!(!refused_move.written());
         let sizes = RefCell::new(vec![AXError::CannotComplete, AXError::Success]);
-        let write = write_frame(|| sizes.borrow_mut().pop().unwrap(), || AXError::Success);
+        let write = write_frame(
+            WritePlan::SizeMoveSize,
+            || sizes.borrow_mut().pop().unwrap(),
+            || AXError::Success,
+        );
         assert_eq!(
             write,
             FrameWrite {

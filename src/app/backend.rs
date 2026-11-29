@@ -397,7 +397,9 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         settings: &Settings,
         cancelled: &AtomicBool,
     ) -> Vec<macos::ApplyResult> {
-        macos::apply_managed(placements, settings, None, || {
+        // The app the user is looking at gets its frames first (#797).
+        let frontmost = macos::frontmost_application();
+        macos::apply_managed(placements, settings, None, frontmost.as_ref(), || {
             !cancelled.load(Ordering::Acquire)
         })
     }
@@ -409,9 +411,13 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         dragged: &crate::PhysicalWindowId,
         cancelled: &AtomicBool,
     ) -> Vec<macos::ApplyResult> {
-        macos::apply_managed(placements, settings, Some(dragged), || {
-            !cancelled.load(Ordering::Acquire)
-        })
+        macos::apply_managed(
+            placements,
+            settings,
+            Some(dragged),
+            Some(&dragged.app),
+            || !cancelled.load(Ordering::Acquire),
+        )
     }
 
     fn persist_parked(

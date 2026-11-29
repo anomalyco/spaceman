@@ -512,6 +512,14 @@ on the same letter.
   `workspace_back_and_forth_bounces_between_the_last_two_focused_workspaces`,
   `workspace_back_and_forth_on_one_display_switches_like_before`,
   `switching_to_an_unconfigured_named_workspace_is_rejected`.
+- Switch batching (#628), Unit (FakeBackend), `src/app/tests/switch_batch.rs`: one
+  `parked-windows.json` write per side for 1, 3 or 6 windows a side; every outgoing recovery frame
+  is persisted before the first park moves; an outgoing batch that cannot persist moves nothing; a
+  park that fails mid-batch, or a cancel mid-park, restores the moved windows and leaves no record
+  for the unmoved ones; an incoming removal that cannot persist keeps every record; incoming windows
+  that have not arrived keep their records while the rest retire together. `src/macos/apply.rs`:
+  `an_app_already_in_front_is_confirmed_without_sleeping` and
+  `an_app_behind_at_the_first_look_still_gets_polled_and_repeated` (Arc, #92).
 - Switch target and window history: Unit (FakeBackend), `src/app/tests/switcher.rs`:
   `history_orders_windows_across_workspaces_by_accepted_focus`,
   `a_held_back_focus_report_does_not_reorder_the_history`,

@@ -20,13 +20,28 @@ pub(super) const REPARK_ATTEMPT_LIMIT: u8 = 3;
 
 /// Where a parked window's recovery frame points.
 #[derive(Clone, Copy)]
-enum Relocate {
+pub(super) enum Relocate {
     /// Where it is now (or its existing recovery frame).
     Keep,
     /// Moved from the first display onto the second, same place relative to it.
     Across(crate::Rect, crate::Rect),
     /// At this position, keeping the window's size.
     At(crate::Rect),
+}
+
+/// A park read before any write: where the window hides and what it records.
+pub(super) struct ParkPlan {
+    pub(super) window: crate::PhysicalWindowId,
+    /// Where the window shows now, per the window server when it can say.
+    frame: crate::Rect,
+    /// It already had a recovery frame before this park.
+    pub(super) was_parked: bool,
+    /// The recovery frame it had, or the one it gets when it had none.
+    original: crate::Rect,
+    /// The recovery frame the park records.
+    pub(super) recovery: crate::Rect,
+    /// Where the window hides.
+    parked: crate::Rect,
 }
 
 /// Shared per-cycle context for parking decisions.
@@ -542,20 +557,48 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         relocate: Relocate,
         outputs: &macos::DisplayOutputs,
     ) -> macos::ApplyOutcome {
+        let plan = match self.plan_park(window, output, relocate, outputs, None) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return macos::ApplyOutcome::Applied,
+            Err(outcome) => return outcome,
+        };
+        if !self.record_recovery(window, plan.recovery) {
+            return macos::ApplyOutcome::Unavailable;
+        }
+        self.write_park(plan)
+    }
+
+    /// Read where parking `window` hides it and which recovery frame that
+    /// records, writing nothing. `Ok(None)`: there is nothing to hide (the
+    /// window stays on screen everywhere, or is already off screen by its
+    /// app's own doing). `server_frames`, one window-server snapshot shared
+    /// by a batch of parks, stands in for a per-window read.
+    pub(super) fn plan_park(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        output: crate::Rect,
+        relocate: Relocate,
+        outputs: &macos::DisplayOutputs,
+        server_frames: Option<&HashMap<u32, crate::Rect>>,
+    ) -> Result<Option<ParkPlan>, macos::ApplyOutcome> {
         if self.stays_on_screen(window) {
-            return macos::ApplyOutcome::Applied;
+            return Ok(None);
         }
         let ax_frame = match self.backend.frame(window) {
             Ok(frame) => frame,
-            Err(macos::WindowAccessError::Gone) => return macos::ApplyOutcome::Gone,
+            Err(macos::WindowAccessError::Gone) => return Err(macos::ApplyOutcome::Gone),
             Err(macos::WindowAccessError::Unavailable) => {
-                return macos::ApplyOutcome::Unavailable;
+                return Err(macos::ApplyOutcome::Unavailable);
             }
         };
         // Prefer the window server's frame: Accessibility reads can be stale
         // right after a move, which would misclassify the window and record a
         // wrong recovery frame.
-        let frame = self.backend.window_server_frame(window).unwrap_or(ax_frame);
+        let server = match server_frames {
+            Some(frames) => frames.get(&window.window_id).copied(),
+            None => self.backend.window_server_frame(window),
+        };
+        let frame = server.unwrap_or(ax_frame);
         let was_parked = self.parked.contains_key(window);
         let displays = outputs.frames().collect::<Vec<_>>();
         let recovery_frame = if !crate::geometry::shows_on(frame, &displays) && !was_parked {
@@ -567,7 +610,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // / hidden). There is nothing to hide and no on-screen frame worth
                 // recording for recovery.
                 log_event!("park skip: {:?} already off-screen at {:?}", window, frame);
-                return macos::ApplyOutcome::Applied;
+                return Ok(None);
             }
             crate::geometry::onto_displays(frame, &[], output)
         } else {
@@ -589,9 +632,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             _ => original,
         };
-        if !self.record_recovery(window, recovery) {
-            return macos::ApplyOutcome::Unavailable;
-        }
         // Park off the display the window currently occupies (falling back to
         // `output` when already off-screen) so macOS does not clamp a
         // cross-display write back on-screen. Use the window's current size so
@@ -608,18 +648,38 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &outputs.screens(),
             park_size,
         );
-        let outcome = self.backend.set_parked_position(window, parked);
-        log_event!("park: {:?} from {:?} ({:?})", window, recovery, outcome);
+        Ok(Some(ParkPlan {
+            window: window.clone(),
+            frame,
+            was_parked,
+            original,
+            recovery,
+            parked,
+        }))
+    }
+
+    /// Move a planned window off screen. Its recovery frame must already be
+    /// durable. A write that does not land puts the window back where it
+    /// was and its record as it was.
+    pub(super) fn write_park(&mut self, plan: ParkPlan) -> macos::ApplyOutcome {
+        let window = &plan.window;
+        let outcome = self.backend.set_parked_position(window, plan.parked);
+        log_event!(
+            "park: {:?} from {:?} ({:?})",
+            window,
+            plan.recovery,
+            outcome
+        );
         if matches!(outcome, macos::ApplyOutcome::Applied) {
             self.parked
-                .park_applied_from(window, self.backend.now(), frame);
+                .park_applied_from(window, self.backend.now(), plan.frame);
         } else {
             // Undo onto the frame it had, not the display it was heading to.
-            if recovery != original && !self.record_recovery(window, original) {
-                let display = self.recovery_display(original);
-                self.parked.insert(window.clone(), original, display);
+            if plan.recovery != plan.original && !self.record_recovery(window, plan.original) {
+                let display = self.recovery_display(plan.original);
+                self.parked.insert(window.clone(), plan.original, display);
             }
-            if !was_parked {
+            if !plan.was_parked {
                 let _: macos::ApplyOutcome = self.restore_window(window);
             }
         }

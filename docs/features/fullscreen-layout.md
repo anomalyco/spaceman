@@ -97,6 +97,13 @@ independently.
 - `reported/fullscreen_early_toggle_drag.rs` (issue 619): leaving the mode right after a held
   drag starts, before any preview, restores the split on release; a drag pressed after leaving
   still moves across displays.
+- Frame writes (#797), `src/macos/apply/frame.rs` tests: a tile growing on its display moves then
+  sizes once, one shrinking sizes once then moves, and a window from another display, of unknown
+  frame, growing one way and shrinking the other, or whose in-place frame would leave the display
+  keeps the size, move, size order; a single resize that leaves the window off its spot is written
+  again the long way. `src/macos/apply/managed.rs` tests: the frontmost app's windows are written
+  first, and apps share a bounded number of lanes with one lane per app. Nothing runs the lanes
+  against real apps in CI; the toggle timings in #797 were measured by hand.
 - Unit tests listed above. Only `fullscreen_layout_activates_persisted_cross_app_focus_after_restart`
   exercises persistence through `WorkspaceState`; it does not restart a real process.
 - No live harness covers Fullscreen Layout. The back-to-front test proves the order of park requests

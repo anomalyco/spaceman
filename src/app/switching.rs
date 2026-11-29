@@ -2,20 +2,23 @@ use super::parking::RESTORE_CONFIRM_TOLERANCE;
 use super::*;
 
 const REVEAL_SETTLE_LIMIT: Duration = Duration::from_millis(300);
-/// Poll interval while waiting for incoming windows to arrive. The on-screen
-/// window list costs about half a millisecond, so polling this often is cheap
-/// and takes most of the wait out of a switch.
-const REVEAL_POLL_INTERVAL: Duration = Duration::from_millis(3);
+/// Poll interval while waiting for incoming windows to arrive. Each poll
+/// reads the on-screen window list from the window server, which is busy
+/// moving those same windows; polling every few frames keeps the wait short
+/// without competing with the moves (#628).
+const REVEAL_POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// How long a pending reveal waits before the restore write is re-issued.
 const REVEAL_REWRITE_INTERVAL: Duration = Duration::from_millis(100);
 
 use super::commands::{CommandOrigin, WorkspaceFocusOutcome};
 
+mod batch;
 mod moves;
 mod repeat;
 mod steps;
 mod target;
 
+use batch::BatchStop;
 pub(super) use repeat::RepeatSwitch;
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
@@ -154,40 +157,30 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .map(|frame| (window.clone(), frame))
             })
             .collect();
-        let mut restored = Vec::new();
-        for window in &incoming {
-            if cancelled.load(Ordering::Acquire) {
+        // One window-server read and one persist for every restore (#628).
+        let reveal = self.restore_incoming(&incoming, cancelled);
+        for window in &reveal.gone {
+            self.forget_window(workspace, window);
+        }
+        let restored = reveal.done;
+        match reveal.stopped {
+            None => {}
+            Some(BatchStop::Cancelled) => {
                 log_event!("switch cancelled while revealing incoming windows");
                 self.rollback_switch(Vec::new(), &restored, &incoming_originals, output, &outputs);
                 return Err("workspace switch cancelled".into());
             }
-            if !self.parked.contains_key(window) {
-                continue;
-            }
-            restored.push(window.clone());
-            match self.restore_window(window) {
-                macos::ApplyOutcome::Applied => {}
-                macos::ApplyOutcome::Gone => {
-                    self.forget_window(workspace, window);
-                }
-                outcome => {
-                    log_event!(
-                        "switch rollback: could not restore {:?} ({:?})",
-                        window,
-                        outcome
-                    );
-                    self.rollback_switch(
-                        Vec::new(),
-                        &restored,
-                        &incoming_originals,
-                        output,
-                        &outputs,
-                    );
-                    return Err(format!(
-                        "Workspace {} could not restore all of its windows",
-                        workspace
-                    ));
-                }
+            Some(BatchStop::Window(window, outcome)) => {
+                log_event!(
+                    "switch rollback: could not restore {:?} ({:?})",
+                    window,
+                    outcome
+                );
+                self.rollback_switch(Vec::new(), &restored, &incoming_originals, output, &outputs);
+                return Err(format!(
+                    "Workspace {} could not restore all of its windows",
+                    workspace
+                ));
             }
         }
         if !self.wait_for_reveal(&incoming, cancelled) {
@@ -214,42 +207,30 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 workspace
             ));
         }
-        let mut parked_outgoing = Vec::new();
-        for window in &outgoing {
-            if cancelled.load(Ordering::Acquire) {
+        // Every outgoing recovery frame is durable, in one persist, before
+        // the first window moves off screen (#628).
+        let parks = self.park_outgoing(&outgoing, output, &outputs, cancelled);
+        for window in &parks.gone {
+            self.forget_window(previous, window);
+        }
+        match parks.stopped {
+            None => {}
+            Some(BatchStop::Cancelled) => {
                 log_event!("switch cancelled while parking outgoing windows");
-                self.rollback_switch(
-                    parked_outgoing,
-                    &incoming,
-                    &incoming_originals,
-                    output,
-                    &outputs,
-                );
+                self.rollback_switch(parks.done, &incoming, &incoming_originals, output, &outputs);
                 return Err("workspace switch cancelled".into());
             }
-            match self.park_window(window, output, &outputs) {
-                macos::ApplyOutcome::Applied => parked_outgoing.push(window.clone()),
-                macos::ApplyOutcome::Gone => {
-                    self.forget_window(previous, window);
-                }
-                outcome => {
-                    log_event!(
-                        "switch rollback: could not park {:?} ({:?})",
-                        window,
-                        outcome
-                    );
-                    self.rollback_switch(
-                        parked_outgoing,
-                        &incoming,
-                        &incoming_originals,
-                        output,
-                        &outputs,
-                    );
-                    return Err(format!(
-                        "Workspace {} stayed active because a window could not be parked",
-                        previous
-                    ));
-                }
+            Some(BatchStop::Window(window, outcome)) => {
+                log_event!(
+                    "switch rollback: could not park {:?} ({:?})",
+                    window,
+                    outcome
+                );
+                self.rollback_switch(parks.done, &incoming, &incoming_originals, output, &outputs);
+                return Err(format!(
+                    "Workspace {} stayed active because a window could not be parked",
+                    previous
+                ));
             }
         }
         let focus_already_in_workspace = reported_focused_before
@@ -548,9 +529,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
     ) {
         self.guard_reported_focus();
-        for window in parked_outgoing {
-            self.restore_window(&window);
-        }
+        let _: usize = self.restore_windows(parked_outgoing);
         for window in revealed {
             if let Some(&original) = incoming_originals.get(window)
                 && !self.mark_parked(window.clone(), original)
