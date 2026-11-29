@@ -54,6 +54,10 @@ pub(crate) struct LayoutSnapshot {
     fingerprint: LayoutFingerprint,
     primary: Vec<KeyOutput>,
     ascii_fallback: Vec<KeyOutput>,
+    /// What the primary layout types with Option held (`shift` meaning Option+Shift): `@` on
+    /// German QWERTZ's L. Never used to resolve a shortcut's key, only to tell which Option
+    /// chords a built-in shortcut must leave for typing.
+    option: Vec<KeyOutput>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -162,6 +166,33 @@ impl LayoutSnapshot {
             .map(|output| output.character)
     }
 
+    /// What `key_code` types with no modifier held, a dead key included: its keycap.
+    pub(crate) fn base_character(&self, key_code: u32) -> Option<char> {
+        let key_code = u16::try_from(key_code).ok()?;
+        self.primary
+            .iter()
+            .find(|output| output.key_code == key_code && !output.shift)
+            .map(|output| output.character)
+    }
+
+    /// What `key_code` types with Option (and Shift, when `shift`) held, when the primary layout
+    /// types that character no other way: no key makes it without Option. `@` for German
+    /// QWERTZ's L, where Option+L is the only `@` (and `¬` for a US L, which no shortcut
+    /// minds); `None` for a character a plain or shifted key also types.
+    pub(crate) fn option_only_character(&self, key_code: u32, shift: bool) -> Option<char> {
+        let key_code = u16::try_from(key_code).ok()?;
+        let character = self
+            .option
+            .iter()
+            .find(|output| output.key_code == key_code && output.shift == shift)?
+            .character;
+        let elsewhere = self
+            .primary
+            .iter()
+            .any(|output| output.character == character && !output.dead);
+        (!elsewhere).then_some(character)
+    }
+
     /// A character's keys in preference order: a live key on the primary layout, a live key
     /// on the ASCII-capable fallback, a dead key, then the physical ANSI punctuation key.
     ///
@@ -231,7 +262,24 @@ impl LayoutSnapshot {
             },
             primary: convert(primary),
             ascii_fallback: convert(fallback),
+            option: Vec::new(),
         }
+    }
+
+    /// The same keys, typing `option` with Option held (`(key, character, shift, dead)`, `shift`
+    /// meaning Option+Shift), as a German or French fixture needs.
+    #[cfg(test)]
+    pub(crate) fn with_option_layer(mut self, option: Vec<(u16, char, bool, bool)>) -> Self {
+        self.option = option
+            .into_iter()
+            .map(|(key_code, character, shift, dead)| KeyOutput {
+                key_code,
+                character,
+                shift,
+                dead,
+            })
+            .collect();
+        self
     }
 
     /// The same keys under another input source, as when the user switches layouts.
@@ -313,6 +361,9 @@ mod macos {
     type InputSource = *const c_void;
     const KEY_ACTION_DOWN: u16 = 0;
     const NO_DEAD_KEYS_MASK: u32 = 1;
+    /// `UCKeyTranslate`'s modifier state is Carbon's modifiers shifted right by 8.
+    const SHIFT_STATE: u32 = 2;
+    const OPTION_STATE: u32 = 8;
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
@@ -400,14 +451,16 @@ mod macos {
             )))
         }
 
-        fn outputs(&self) -> Result<Option<Vec<KeyOutput>>, ResolveError> {
+        /// What each key types with `held` (none, or Option) and then with Shift added.
+        fn outputs(&self, held: u32) -> Result<Option<Vec<KeyOutput>>, ResolveError> {
             let Some((layout, _)) = self.layout_data()? else {
                 return Ok(None);
             };
             let mut outputs = Vec::with_capacity(256);
             for key_code in VIRTUAL_KEY_CODES {
                 for shift in [false, true] {
-                    if let Some(output) = translate(layout.cast(), key_code, shift)? {
+                    let state = held | if shift { SHIFT_STATE } else { 0 };
+                    if let Some(output) = translate(layout.cast(), key_code, state, shift)? {
                         outputs.push(output);
                     }
                 }
@@ -482,28 +535,32 @@ mod macos {
         let fingerprint = sources.fingerprint()?;
         // IMEs commonly expose no UCKeyboardLayout. In that case, macOS's current
         // keyboard-layout source is the authoritative layout beneath the IME.
-        let primary = match sources.selected.outputs()? {
-            Some(outputs) => outputs,
-            None => sources.layout.outputs()?.ok_or_else(|| {
-                ResolveError::System("current input sources expose no Unicode layout data".into())
-            })?,
+        let typing = if sources.selected.layout_data()?.is_some() {
+            &sources.selected
+        } else {
+            &sources.layout
         };
-        let ascii_fallback = sources.ascii.outputs()?.ok_or_else(|| {
+        let primary = typing.outputs(0)?.ok_or_else(|| {
+            ResolveError::System("current input sources expose no Unicode layout data".into())
+        })?;
+        let option = typing.outputs(OPTION_STATE)?.unwrap_or_default();
+        let ascii_fallback = sources.ascii.outputs(0)?.ok_or_else(|| {
             ResolveError::System("ASCII-capable input source exposes no Unicode layout data".into())
         })?;
         Ok(LayoutSnapshot {
             fingerprint,
             primary,
             ascii_fallback,
+            option,
         })
     }
 
     fn translate(
         layout: *const c_void,
         key_code: u16,
+        modifier_state: u32,
         shift: bool,
     ) -> Result<Option<KeyOutput>, ResolveError> {
-        let modifier_state = if shift { 2 } else { 0 };
         let no_dead_key = translate_raw(layout, key_code, modifier_state, NO_DEAD_KEYS_MASK)?;
         let Some(character) = no_dead_key.text else {
             return Ok(None);
@@ -666,6 +723,7 @@ mod tests {
             fingerprint: fingerprint("test"),
             primary: vec![output(99, '1'), output(98, '\t')],
             ascii_fallback: vec![],
+            option: vec![],
         };
         assert_eq!(
             snapshot
@@ -704,6 +762,7 @@ mod tests {
             fingerprint: fingerprint("test"),
             primary: vec![output(1, 'ж'), output(2, '-')],
             ascii_fallback: vec![output(3, 'h'), output(4, '-')],
+            option: vec![],
         };
         assert_eq!(
             snapshot
@@ -881,6 +940,61 @@ mod tests {
             assert!(!KEYPAD_KEY_CODES.contains(&key_code));
         }
         assert!(KEYPAD_KEY_CODES.contains(&0x5f)); // JIS KeypadComma
+    }
+
+    /// German QWERTZ's L and number row, as `UCKeyTranslate` reports them on macOS 26.
+    fn german() -> LayoutSnapshot {
+        LayoutSnapshot::for_test(
+            vec![
+                (37, 'l', false, false),
+                (37, 'L', true, false),
+                (23, '5', false, false),
+                (23, '%', true, false),
+                (26, '7', false, false),
+                (26, '/', true, false),
+                (42, '#', false, false),
+                (42, '\'', true, false),
+            ],
+            vec![],
+        )
+        .with_option_layer(vec![
+            (37, '@', false, false),
+            (23, '[', false, false),
+            (26, '|', false, false),
+            (26, '\\', true, false),
+            (42, '‘', false, false),
+            // Option+Shift+3 types `#`, which the # key types too.
+            (20, '#', true, false),
+        ])
+    }
+
+    #[test]
+    fn option_only_characters_are_the_ones_no_other_key_types() {
+        let german = german();
+        assert_eq!(german.option_only_character(37, false), Some('@'));
+        assert_eq!(german.option_only_character(23, false), Some('['));
+        assert_eq!(german.option_only_character(26, false), Some('|'));
+        assert_eq!(german.option_only_character(26, true), Some('\\'));
+        assert_eq!(german.option_only_character(42, false), Some('‘'));
+        assert_eq!(
+            german.option_only_character(20, true),
+            None,
+            "the # key types # without Option"
+        );
+        assert_eq!(german.option_only_character(37, true), None, "no output");
+        // No Option layer recorded: nothing to leave alone.
+        let bare = LayoutSnapshot::for_test(vec![(37, 'l', false, false)], vec![]);
+        assert_eq!(bare.option_only_character(37, false), None);
+    }
+
+    #[test]
+    fn the_option_layer_never_resolves_a_shortcut_s_key() {
+        // `@` is typed only with Option on German QWERTZ; a binding on `@` still needs a key
+        // that types it plainly or shifted.
+        assert_eq!(
+            german().resolve(LogicalKey::Character('@')),
+            Err(ResolveError::MissingCharacter('@'))
+        );
     }
 
     #[test]

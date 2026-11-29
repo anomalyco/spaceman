@@ -468,6 +468,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
     ) -> Result<(ResolvedWorkspace, Option<crate::PhysicalWindowId>), String> {
         let focused = self.current_focus();
+        self.visible_workspace_of_focus(focused, visible, outputs)
+    }
+
+    /// [`focused_visible_workspace`](Self::focused_visible_workspace) for a focus already
+    /// read, settling nothing: the Desk Switcher's snapshot asks it after every command.
+    pub(super) fn visible_workspace_of_focus(
+        &mut self,
+        focused: Option<crate::PhysicalWindowId>,
+        visible: &[ResolvedWorkspace],
+        outputs: &macos::DisplayOutputs,
+    ) -> Result<(ResolvedWorkspace, Option<crate::PhysicalWindowId>), String> {
         // A float keeps its workspace when dragged to another display (always for a pin,
         // and for any float while Dragged Floats Follow Their Display is off), so the focused
         // display is the one it is on (#652). A shown Scratchpad window is not a float here:

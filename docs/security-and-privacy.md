@@ -21,9 +21,12 @@ those shortcuts move the step's miniature desktop and no real window.
 With `[labs] command_tab = true` the Option key tap also notes Command coming up, to end a `⌘Tab`
 switcher session. The switcher adds one active tap at `kCGHIDEventTap`, created off and turned on
 only while the switcher is on screen, never while you type: it reads virtual key codes and the
-Shift flag, never characters, and swallows only the switcher's own keys (`Tab`, `Esc`, backtick,
-arrows, `H`/`J`/`K`/`L`, `1`-`9`, `D`, `F`, `M`, `Q`). `Q` and `Shift+H` ask the selected window's
-app to quit or hide through `NSRunningApplication`, as `⌘Q` and `⌘H` in it would.
+modifier flags, never an event's characters, and swallows only the switcher's own keys (`Tab`,
+`Esc`, backtick, arrows, `H`/`J`/`K`/`L`, `1`-`9`, `D`, `F`, `M`, `Q`) pressed with `⌘` and
+without `⌥` or `⌃`. Which virtual keys type those letters comes from the active keyboard layout's
+tables, read as the switcher opens, the same way the shortcuts are. `Q` and `Shift+H` ask the
+selected window's app to quit or hide through `NSRunningApplication`, as `⌘Q` and `⌘H` in it
+would, and only while tiling runs.
 
 The permission is broad because macOS grants Accessibility at application scope. Spaceman limits its
 own writes to eligible standard, non-minimized, non-fullscreen windows whose position is settable.
@@ -126,13 +129,16 @@ image, else `/System/Library/PrivateFrameworks/SkyLight.framework`) to turn the 
 symbols are missing the Lab stays inert. That switch is session-wide and survives the process that
 flips it, so Spaceman never turns it off without a watchdog: a second `spaceman-agent` process,
 started with `--symbolic-hotkey-watchdog`, that holds the read end of an anonymous pipe whose only
-write end is the agent's. It loads SkyLight, says it is ready, and blocks in `read`; only then does
-the agent turn `⌘Tab` off. However the agent ends (quit, crash, `kill -9`) the kernel closes its end
-of the pipe and the watchdog turns `⌘Tab` back on within a few milliseconds, then exits. The
+write end is the agent's. It loads SkyLight, says it is ready, and blocks in `read`; only then, and
+only when `⌘Tab` reads as on, does the agent record that in `command-tab.json`, write one byte down
+the pipe and turn `⌘Tab` off. However the agent ends (quit, crash, `kill -9`) the kernel closes its
+end of the pipe and a watchdog that got that byte turns `⌘Tab` back on within a few milliseconds,
+then exits; one that never got it exits without touching `⌘Tab`, so when another app (AltTab, say)
+had it off first, it stays off. The
 agent also turns it back on itself when tiling pauses, Settings records a shortcut, the setup tour
 practices, it quits, or it panics on the main thread, and at launch whenever `command-tab.json`
 says an earlier agent left it off. `spaceman ctl restore-command-tab` turns it on whatever turned it
-off, with or without a running agent. The watchdog reads nothing and writes nothing but that one
-record.
+off, with or without a running agent. The watchdog reads nothing but its pipe and writes nothing
+but that one record.
 
 See [SECURITY.md](../SECURITY.md) for vulnerability reporting.

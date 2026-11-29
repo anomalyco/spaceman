@@ -10,8 +10,13 @@ use crate::window_mru::{MruEntry, SwitchWindowTarget, WindowIdentity};
 /// Everything the Desk Switcher draws, as of the worker's last command.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UiSwitcherSnapshot {
-    /// The most recently focused managed window, while its workspace is on screen.
+    /// The most recently focused managed window, while it still has focus: `None` while an
+    /// unmanaged window (Settings, Spotlight, a dialog) or nothing holds it, so a quick `⌘Tab`
+    /// goes back to that window instead of past it.
     pub active: Option<UiSwitcherWindow>,
+    /// The workspace on the focused display (the focused window's, else the one switched to
+    /// last), where the switcher starts when no managed window has focus.
+    pub focused_visible_workspace: Option<WorkspaceId>,
     /// Managed windows across every workspace, most recently focused first.
     pub recent: Vec<UiSwitcherWindow>,
     /// The workspaces' windows never focused yet, display by display in the cards' order: the
@@ -28,6 +33,50 @@ impl UiSwitcherSnapshot {
         self.recent
             .iter()
             .find(|window| Some(*window) != self.active.as_ref())
+    }
+
+    /// Gives the float `window_id` a chip on `workspace`'s cards when the chip limit left it
+    /// off, in place of the least recent other one, so the switcher never selects a float it
+    /// does not draw.
+    pub fn keep_float(&mut self, workspace: WorkspaceId, window_id: u32, bundle: Option<String>) {
+        let rank = self
+            .recent
+            .iter()
+            .position(|window| window.window == window_id);
+        let active = self.active.as_ref().is_some_and(|window| {
+            window.workspace == workspace && window.target == SwitchWindowTarget::Window(window_id)
+        });
+        let cards = self
+            .displays
+            .iter_mut()
+            .flat_map(|display| &mut display.workspaces)
+            .filter(|card| card.workspace == workspace);
+        for card in cards {
+            if card.floating.iter().any(|chip| chip.window_id == window_id) {
+                continue;
+            }
+            let chip = UiSwitcherFloat {
+                window_id,
+                bundle: bundle.clone(),
+                rank,
+                active,
+            };
+            if card.floating.len() < HUD_MAX_FLOATING {
+                card.floating.push(chip);
+                continue;
+            }
+            // The least recent chip that is not the focused one; never-focused ones first.
+            let stale = card
+                .floating
+                .iter()
+                .enumerate()
+                .filter(|(_, chip)| !chip.active)
+                .max_by_key(|(_, chip)| chip.rank.map_or((1, 0), |rank| (0, rank)))
+                .map(|(index, _)| index);
+            if let Some(index) = stale {
+                card.floating[index] = chip;
+            }
+        }
     }
 }
 
@@ -279,14 +328,48 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Ok(status.unwrap_or_else(|| self.status(0, &outputs)))
     }
 
+    /// What a worker command publishes: its result, the debug state, and the Desk Switcher's
+    /// snapshot read at the same effective focus the debug state's targets were, without
+    /// asking Accessibility a second time.
+    pub(super) fn published_status(
+        &mut self,
+        result: Result<CycleStatus, String>,
+        outputs: &macos::DisplayOutputs,
+    ) -> WorkerResult {
+        let debug = self.debug_state(outputs);
+        let reported = debug.focused().cloned();
+        let focused = self
+            .effective_focus(reported.clone())
+            .filter(|_| !self.empty_choice_stands(reported.as_ref()));
+        WorkerResult::Status {
+            result,
+            switcher: Box::new(self.switcher_snapshot(outputs, focused.as_ref())),
+            debug: Box::new(debug),
+        }
+    }
+
     /// The Desk Switcher's snapshot: the history and every display's workspace cards.
-    pub(super) fn switcher_snapshot(&self, outputs: &macos::DisplayOutputs) -> UiSwitcherSnapshot {
-        let mru = self.focus.mru();
+    /// `focused` is the effective focus: the front of the history is active only while it has
+    /// focus, not while an unmanaged window does.
+    pub(super) fn switcher_snapshot(
+        &mut self,
+        outputs: &macos::DisplayOutputs,
+        focused: Option<&crate::PhysicalWindowId>,
+    ) -> UiSwitcherSnapshot {
         let visible = self.visible_workspaces(outputs);
+        let focused_visible_workspace = self
+            .visible_workspace_of_focus(focused.cloned(), &visible, outputs)
+            .ok()
+            .map(|(resolved, _)| resolved.workspace);
+        let focused = focused.and_then(|window| self.mru_entry_for(window));
+        let mru = self.focus.mru();
         let front = mru.front().filter(|entry| {
-            visible
-                .iter()
-                .any(|resolved| resolved.workspace == entry.workspace)
+            focused
+                .as_ref()
+                .is_some_and(|focused| focused.identity == entry.identity)
+                && visible
+                    .iter()
+                    .any(|resolved| resolved.workspace == entry.workspace)
         });
         let active = front.map(|entry| &entry.identity);
         let displays: Vec<UiSwitcherDisplay> = self
@@ -306,6 +389,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         UiSwitcherSnapshot {
             active: front.map(|entry| self.switcher_window(entry)),
+            focused_visible_workspace,
             recent: mru
                 .entries()
                 .map(|entry| self.switcher_window(entry))
@@ -398,7 +482,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .map(|(window, _)| window.clone())
             .collect();
         floats.sort();
-        floats.truncate(HUD_MAX_FLOATING);
+        if floats.len() > HUD_MAX_FLOATING {
+            // Past the chip limit, the focused float and the most recent ones keep a chip:
+            // those are the ones a session selects first.
+            floats.sort_by_cached_key(|window| {
+                let identity = WindowIdentity::Float(window.clone());
+                (
+                    active != Some(&identity),
+                    mru.rank(&identity).unwrap_or(usize::MAX),
+                )
+            });
+            floats.truncate(HUD_MAX_FLOATING);
+            floats.sort();
+        }
         let floating: Vec<_> = floats
             .into_iter()
             .map(|window| {

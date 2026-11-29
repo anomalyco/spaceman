@@ -26,6 +26,12 @@ pub(crate) const SHIFT_KEY: u32 = 1 << 9;
 pub(crate) const OPTION_KEY: u32 = 1 << 11;
 pub(crate) const CONTROL_KEY: u32 = 1 << 12;
 
+/// ASCII punctuation a European layout often types only through Option (`@` and `[ ] | { }` on
+/// German QWERTZ's L and number row, `|` on French AZERTY's Option+Shift+L). A built-in shortcut
+/// on plain Option never takes a chord that is the layout's only way to type one of these: a
+/// global hotkey always takes its key, so the character could never be typed at all (#783).
+const OPTION_LAYER_PUNCTUATION: [char; 8] = ['@', '[', ']', '{', '}', '|', '\\', '~'];
+
 /// Whether Secure Event Input stops a hotkey with these Carbon modifiers: WindowServer skips
 /// every chord without ⌘ or ⌃ while any process holds it, and the key reaches the focused app.
 pub(crate) const fn pauses_under_secure_input(modifiers: u32) -> bool {
@@ -476,6 +482,7 @@ impl<'a> PlanBuilder<'a> {
                 return;
             }
         };
+        let mut types = None;
         for candidate in candidates {
             let modifiers = modifiers | if candidate.shift { SHIFT_KEY } else { 0 };
             let chord = (candidate.key_code, modifiers);
@@ -484,6 +491,10 @@ impl<'a> PlanBuilder<'a> {
                 return;
             }
             if self.occupied.contains_key(&chord) {
+                continue;
+            }
+            if let Some(character) = self.option_layer_punctuation(chord) {
+                types.get_or_insert((chord, character));
                 continue;
             }
             self.occupied.insert(chord, description.clone());
@@ -495,9 +506,50 @@ impl<'a> PlanBuilder<'a> {
             });
             return;
         }
+        if let Some((chord, character)) = types {
+            self.warnings.push(format!(
+                "skipped {description}: {} is how this keyboard layout types {character:?}; bind \
+                 that chord in [shortcuts.bindings] to take it anyway, or set [shortcuts] \
+                 modifier = \"ctrl+alt\" to move the built-in shortcuts off plain Option",
+                self.chord_label(chord)
+            ));
+            return;
+        }
         self.warnings.push(format!(
             "skipped {description}: every key it can use is already taken"
         ));
+    }
+
+    /// The punctuation `chord` types when it is plain Option (with or without Shift) and the
+    /// layout has no other way to type it. Only built-in shortcuts ask; a binding is the
+    /// user's choice.
+    fn option_layer_punctuation(&self, (key_code, modifiers): (u32, u32)) -> Option<char> {
+        if modifiers & OPTION_KEY == 0 || modifiers & (COMMAND_KEY | CONTROL_KEY) != 0 {
+            return None;
+        }
+        self.layout
+            .option_only_character(key_code, modifiers & SHIFT_KEY != 0)
+            .filter(|character| OPTION_LAYER_PUNCTUATION.contains(character))
+    }
+
+    /// `Option+Shift+7`: a chord as the keycaps of this layout name it.
+    fn chord_label(&self, (key_code, modifiers): (u32, u32)) -> String {
+        let mut label = String::new();
+        for (bit, name) in [
+            (CONTROL_KEY, "Control+"),
+            (OPTION_KEY, "Option+"),
+            (SHIFT_KEY, "Shift+"),
+            (COMMAND_KEY, "Command+"),
+        ] {
+            if modifiers & bit != 0 {
+                label.push_str(name);
+            }
+        }
+        match self.layout.base_character(key_code) {
+            Some(character) => label.extend(character.to_uppercase()),
+            None => label = format!("{label}key {key_code}"),
+        }
+        label
     }
 }
 
@@ -1263,6 +1315,208 @@ mod tests {
             .find(|registration| registration.description == "switch workspace 1")
             .unwrap();
         assert_eq!(switch_1.modifiers, CONTROL_KEY | OPTION_KEY);
+    }
+
+    /// German QWERTZ as `UCKeyTranslate` reports it: the default shortcuts' keys, and what
+    /// Option and Option+Shift type on them. `@` and `[ ] | { } \` come only from Option.
+    fn german() -> LayoutSnapshot {
+        LayoutSnapshot::for_test(
+            vec![
+                (4, 'h', false, false),
+                (38, 'j', false, false),
+                (40, 'k', false, false),
+                (37, 'l', false, false),
+                (3, 'f', false, false),
+                (26, '7', false, false),
+                (26, '/', true, false),
+                (44, '-', false, false),
+                (29, '=', true, false),
+                (24, '`', true, true),
+                (42, '\'', true, false),
+            ],
+            vec![],
+        )
+        .with_option_layer(vec![
+            (4, 'ª', false, false),
+            (38, 'º', false, false),
+            (40, '∆', false, false),
+            (37, '@', false, false),
+            (37, 'ﬂ', true, false),
+            (3, 'ƒ', false, false),
+            (18, '¡', false, false),
+            (23, '[', false, false),
+            (22, ']', false, false),
+            (26, '|', false, false),
+            (26, '\\', true, false),
+            (28, '{', false, false),
+            (25, '}', false, false),
+            (22, '^', true, true),
+            (44, '–', false, false),
+        ])
+    }
+
+    fn chords(plan: &HotkeyPlan, description: &str) -> Vec<(u32, u32)> {
+        plan.registrations
+            .iter()
+            .filter(|registration| registration.description == description)
+            .map(|registration| (registration.key_code, registration.modifiers))
+            .collect()
+    }
+
+    #[test]
+    fn german_option_l_is_left_for_typing_at_signs() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &german()).unwrap();
+        assert!(chords(&plan, "focus right").is_empty(), "Option+L types @");
+        assert!(
+            !plan.registrations.iter().any(|registration| (
+                registration.key_code,
+                registration.modifiers
+            ) == (37, OPTION_KEY)),
+            "nothing takes Option+L"
+        );
+        let warning = plan
+            .warnings
+            .iter()
+            .find(|warning| warning.contains("skipped focus right"))
+            .unwrap_or_else(|| panic!("{:?}", plan.warnings));
+        assert!(warning.contains("Option+L"), "{warning}");
+        assert!(warning.contains("'@'"), "{warning}");
+        assert!(warning.contains("[shortcuts.bindings]"), "{warning}");
+        assert!(warning.contains(r#"modifier = "ctrl+alt""#), "{warning}");
+        // Option+Shift+L types a ligature, not punctuation: the move stays.
+        assert_eq!(
+            chords(&plan, "move window right"),
+            vec![(37, OPTION_KEY | SHIFT_KEY)]
+        );
+        assert_eq!(chords(&plan, "focus left"), vec![(4, OPTION_KEY)]);
+    }
+
+    #[test]
+    fn german_number_row_brackets_and_braces_stay_typeable() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &german()).unwrap();
+        for number in 5..=9 {
+            assert!(
+                chords(&plan, &format!("switch workspace {number}")).is_empty(),
+                "Option+{number} types punctuation"
+            );
+        }
+        for number in [1, 2, 3, 4, 10] {
+            assert_eq!(
+                chords(&plan, &format!("switch workspace {number}")).len(),
+                1
+            );
+        }
+        // Option+Shift+7 is German's backslash; Option+Shift+6 is a dead circumflex, which
+        // the ^ key types too.
+        assert!(chords(&plan, "move window to workspace 7").is_empty());
+        assert_eq!(
+            chords(&plan, "move window to workspace 6"),
+            vec![(22, OPTION_KEY | SHIFT_KEY)]
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("move window to workspace 7")
+                    && warning.contains("Option+Shift+7")
+                    && warning.contains("'\\\\'")),
+            "{:?}",
+            plan.warnings
+        );
+        // Toggle layout's `/` is Shift+7 there; Option+Shift+7 being the backslash, it falls
+        // back to the ANSI slash position, which types an en dash with Option.
+        assert_eq!(chords(&plan, "toggle layout"), vec![(0x2c, OPTION_KEY)]);
+        assert_eq!(plan.warnings.len(), 7, "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn a_binding_on_an_option_layer_chord_is_honored() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = shortcuts(
+            true,
+            r#"
+            "alt+l" = "focus right"
+            "alt+5" = "switch 5"
+            "#,
+        );
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &german()).unwrap();
+        assert_eq!(chords(&plan, "focus right"), vec![(37, OPTION_KEY)]);
+        assert_eq!(chords(&plan, "switch workspace 5"), vec![(23, OPTION_KEY)]);
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("focus right")
+                    || warning.contains("switch workspace 5")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn a_modifier_with_control_keeps_every_built_in_shortcut_on_german() {
+        let config =
+            crate::config::Config::parse("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+                .unwrap();
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, config.shortcuts(), &german()).unwrap();
+        assert_eq!(
+            chords(&plan, "focus right"),
+            vec![(37, CONTROL_KEY | OPTION_KEY)]
+        );
+        assert_eq!(chords(&plan, "switch workspace 7").len(), 1);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn us_option_layer_takes_nothing_from_the_built_in_shortcuts() {
+        // US: Option types symbols (¬ on L, ∞ on 5), none of them ASCII punctuation.
+        let us = layout().with_option_layer(vec![
+            (60, '˙', false, false),
+            (63, '¬', false, false),
+            (63, 'Ò', true, false),
+            (23, '∞', false, false),
+            (68, '`', false, true),
+            (68, '`', true, false),
+        ]);
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &us).unwrap();
+        assert_eq!(chords(&plan, "focus right"), vec![(63, OPTION_KEY)]);
+        assert_eq!(plan.registrations.len(), 37);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn french_option_shift_l_is_left_for_typing_pipes() {
+        // French AZERTY types | only with Option+Shift+L, and @ on its own key.
+        let french = LayoutSnapshot::for_test(
+            vec![
+                (4, 'h', false, false),
+                (38, 'j', false, false),
+                (40, 'k', false, false),
+                (37, 'l', false, false),
+                (10, '@', false, false),
+            ],
+            vec![],
+        )
+        .with_option_layer(vec![
+            (37, '¬', false, false),
+            (37, '|', true, false),
+            (42, '@', false, false),
+        ]);
+        let plan = HotkeyPlan::from_layout(&[], &Shortcuts::default(), &french).unwrap();
+        assert_eq!(chords(&plan, "focus right"), vec![(37, OPTION_KEY)]);
+        assert!(chords(&plan, "move window right").is_empty());
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("move window right") && warning.contains("'|'")),
+            "{:?}",
+            plan.warnings
+        );
+        // Option+` lands on 0x2a there, whose @ the @ key also types: it stays.
+        assert!(french.option_only_character(42, false).is_none());
     }
 
     #[test]

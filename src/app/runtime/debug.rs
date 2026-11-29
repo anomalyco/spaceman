@@ -14,6 +14,13 @@ pub(in crate::app) struct RuntimeDebug {
     targets: DebugTargets,
 }
 
+impl RuntimeDebug {
+    /// The focused window Accessibility reported as this was built.
+    pub(in crate::app) const fn focused(&self) -> Option<&crate::PhysicalWindowId> {
+        self.focused.as_ref()
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 struct DebugFloatingWindow {
     window: crate::PhysicalWindowId,

@@ -175,7 +175,9 @@ Every shortcut can be rebound in `config.toml`'s `[shortcuts]` table, for exampl
 tiling setup; see [Configuration › Shortcuts](docs/configuration.md#shortcuts).
 
 Character shortcuts follow the active macOS keyboard layout. Workspace digits remain the physical
-ANSI number row, and Tab remains physical Tab. See [Controls](docs/controls.md) for drag, resize,
+ANSI number row, and Tab remains physical Tab. A built-in Option shortcut steps aside when it is
+the layout's only way to type `@ [ ] { } | \ ~` (German `Option+L` and `Option+5`-`9`, for one);
+see [Configuration › Shortcuts](docs/configuration.md#shortcuts). See [Controls](docs/controls.md) for drag, resize,
 balance, CLI, and socket behavior.
 
 By default (`settings.layout = "dwindle"`), each new window splits the focused (or most recently

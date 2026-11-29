@@ -19,6 +19,7 @@ use crate::{
         symbolic_hotkeys::{self, SkyLightSwitch},
     },
     switcher::{Choice, Choices, Outcome, Switcher, SwitcherCommand, Zone},
+    window_mru::SwitchWindowTarget,
 };
 
 pub(in crate::app) struct CommandTab {
@@ -135,18 +136,40 @@ fn choices(snapshot: Option<&UiSwitcherSnapshot>) -> Choices {
         active: active
             .and_then(|active| snapshot.recent.iter().position(|window| window == active)),
         workspaces,
-        current: active.map(|window| window.workspace).or_else(|| {
-            snapshot
-                .displays
-                .first()
-                .and_then(|display| display.visible)
-        }),
+        // With no managed window focused, the focused display's workspace, not the first
+        // display's.
+        current: active
+            .map(|window| window.workspace)
+            .or(snapshot.focused_visible_workspace)
+            .or_else(|| {
+                snapshot
+                    .displays
+                    .first()
+                    .and_then(|display| display.visible)
+            }),
         shown: snapshot
             .displays
             .iter()
             .filter_map(|display| display.visible)
             .collect(),
     }
+}
+
+/// `snapshot` as the panel draws it: a selected float always has its chip, even past the
+/// chip limit.
+fn drawn(
+    mut snapshot: UiSwitcherSnapshot,
+    selected: Option<(WorkspaceId, Option<SwitchWindowTarget>)>,
+    windows: &[Choice],
+) -> UiSwitcherSnapshot {
+    if let Some((workspace, Some(SwitchWindowTarget::Window(window_id)))) = selected {
+        let bundle = windows
+            .iter()
+            .find(|choice| choice.window == window_id)
+            .and_then(|choice| choice.bundle.clone());
+        snapshot.keep_float(workspace, window_id, bundle);
+    }
+    snapshot
 }
 
 impl MainThreadAgent {
@@ -355,8 +378,16 @@ impl MainThreadAgent {
                     float,
                 }));
             }
-            Some(SwitcherCommand::Quit(bundle)) => switcher_tap::quit_application(&bundle),
-            Some(SwitcherCommand::Hide(bundle)) => switcher_tap::hide_application(&bundle),
+            // Paused, the switcher touches nothing, let alone quits or hides an app.
+            Some(SwitcherCommand::Quit(bundle)) if self.automatic => {
+                switcher_tap::quit_application(&bundle);
+            }
+            Some(SwitcherCommand::Hide(bundle)) if self.automatic => {
+                switcher_tap::hide_application(&bundle);
+            }
+            Some(SwitcherCommand::Quit(_) | SwitcherCommand::Hide(_)) => {
+                log_event!("command tab: quit and hide wait for tiling to resume");
+            }
             None => {}
         }
     }
@@ -386,15 +417,19 @@ impl MainThreadAgent {
                         .collect(),
                 })
                 .collect();
+            let selected = switcher.selected();
             UiSwitcherState {
                 open: true,
-                selected: switcher
-                    .selected()
+                selected: selected
                     .map(|(workspace, target)| UiSwitcherSelection { workspace, target }),
                 current_only: switcher.current_only(),
                 in_desks: switcher.zone() == Zone::Desks,
                 apps,
-                snapshot: self.bridge.switcher().unwrap_or_default(),
+                snapshot: drawn(
+                    self.bridge.switcher().unwrap_or_default(),
+                    selected,
+                    windows,
+                ),
             }
         } else {
             UiSwitcherState::default()
@@ -406,7 +441,6 @@ impl MainThreadAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::window_mru::SwitchWindowTarget;
 
     fn window(workspace: u8, slot: u64) -> UiSwitcherWindow {
         UiSwitcherWindow {
@@ -437,6 +471,7 @@ mod tests {
         };
         let snapshot = UiSwitcherSnapshot {
             active: Some(window(2, 20)),
+            focused_visible_workspace: WorkspaceId::new(2).ok(),
             recent: vec![window(1, 10), window(2, 20)],
             unvisited: vec![window(3, 30)],
             displays: vec![display(2, &[1, 2]), display(3, &[2, 3])],
@@ -452,11 +487,100 @@ mod tests {
         assert_eq!(read.current, WorkspaceId::new(2).ok());
         let listed: Vec<_> = read.workspaces.iter().filter_map(|w| w.number()).collect();
         assert_eq!(listed, vec![1, 2, 3]);
-        // With no focused window on screen, the first display's workspace is the current one.
+        // An unmanaged window has focus on the second display: the current workspace is that
+        // display's, not the first one's, and no window is active.
+        let elsewhere = UiSwitcherSnapshot {
+            active: None,
+            focused_visible_workspace: WorkspaceId::new(3).ok(),
+            ..snapshot.clone()
+        };
+        let read = choices(Some(&elsewhere));
+        assert_eq!(read.current, WorkspaceId::new(3).ok());
+        assert_eq!(read.active, None);
+        // Knowing neither, the first display's workspace is the current one.
         let idle = UiSwitcherSnapshot {
             active: None,
+            focused_visible_workspace: None,
             ..snapshot
         };
         assert_eq!(choices(Some(&idle)).current, WorkspaceId::new(2).ok());
+    }
+
+    fn float(window_id: u32, rank: Option<usize>) -> UiSwitcherFloat {
+        UiSwitcherFloat {
+            window_id,
+            bundle: None,
+            rank,
+            active: false,
+        }
+    }
+
+    fn card(floating: Vec<UiSwitcherFloat>) -> UiSwitcherSnapshot {
+        UiSwitcherSnapshot {
+            displays: vec![UiSwitcherDisplay {
+                id: "display".into(),
+                visible: WorkspaceId::new(1).ok(),
+                portrait: false,
+                workspaces: vec![UiSwitcherWorkspace {
+                    workspace: WorkspaceId::ONE,
+                    fullscreen: false,
+                    tiles: Vec::new(),
+                    floating,
+                    rank: None,
+                }],
+            }],
+            ..UiSwitcherSnapshot::default()
+        }
+    }
+
+    fn chips(snapshot: &UiSwitcherSnapshot) -> Vec<u32> {
+        snapshot.displays[0].workspaces[0]
+            .floating
+            .iter()
+            .map(|chip| chip.window_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_selected_float_past_the_chip_limit_is_drawn() {
+        // A full shelf: chip 100 the focused one, 101 never focused, the rest ranked.
+        let mut floating: Vec<_> = (0..HUD_MAX_FLOATING)
+            .map(|index| float(100 + u32::try_from(index).unwrap(), Some(index + 1)))
+            .collect();
+        floating[0].active = true;
+        floating[1].rank = None;
+        let full = card(floating);
+        let selected = Some((WorkspaceId::ONE, Some(SwitchWindowTarget::Window(900))));
+        let windows = [Choice {
+            workspace: WorkspaceId::ONE,
+            target: SwitchWindowTarget::Window(900),
+            bundle: Some("com.example.Notes".into()),
+            window: 900,
+        }];
+        let shown = drawn(full.clone(), selected, &windows);
+        let ids = chips(&shown);
+        assert_eq!(ids.len(), HUD_MAX_FLOATING);
+        assert!(ids.contains(&900), "{ids:?}");
+        assert!(ids.contains(&100), "the focused chip stays");
+        assert!(
+            !ids.contains(&101),
+            "the never-focused chip gives way first"
+        );
+        let chip = &shown.displays[0].workspaces[0].floating[1];
+        assert_eq!(chip.bundle.as_deref(), Some("com.example.Notes"));
+
+        // Already drawn, a tile selected, or nothing selected: nothing changes.
+        let drawn_already = Some((WorkspaceId::ONE, Some(SwitchWindowTarget::Window(102))));
+        assert_eq!(drawn(full.clone(), drawn_already, &windows), full);
+        let tile = Some((
+            WorkspaceId::ONE,
+            Some(SwitchWindowTarget::Slot(crate::SlotId(3))),
+        ));
+        assert_eq!(drawn(full.clone(), tile, &windows), full);
+        assert_eq!(drawn(full.clone(), None, &windows), full);
+
+        // Room on the shelf: the chip is added.
+        let room = drawn(card(vec![float(1, Some(0))]), selected, &windows);
+        assert_eq!(chips(&room), vec![1, 900]);
     }
 }

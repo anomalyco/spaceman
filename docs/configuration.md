@@ -401,6 +401,13 @@ the same chord, an unknown modifier, key, or command, or a chord without `alt`, 
 config error. A binding whose workspace is not enabled, or that the keyboard layout cannot type, is
 skipped and logged in `agent.log` while the other shortcuts register.
 
+A built-in shortcut on plain `alt` (with or without `shift`) never takes a chord that is the
+keyboard layout's only way to type `@`, `[`, `]`, `{`, `}`, `|`, `\` or `~`: on German QWERTZ
+`Option+L` types `@` and `Option+5` through `Option+9` type `[ ] | { }`, so Focus Right and
+Switch to workspaces 5-9 are skipped there, with a line in `agent.log` naming the chord and the
+character. Bind the chord in `[shortcuts.bindings]` to take it anyway, or set `modifier =
+"ctrl+alt"` to move every built-in shortcut off plain Option.
+
 Shortcut changes apply live: saving `config.toml` registers the new chords within a couple of
 seconds, without a restart. If the new table can't be registered, the previous shortcuts keep working
 and Settings shows `Shortcuts not applied` with the reason. Settings › Shortcuts keeps listing the

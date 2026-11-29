@@ -247,19 +247,24 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 ⌘Tab switcher ([labs] command_tab, off)                    // ws.command-tab
 ├── Taking ⌘Tab (src/app/app_loop/command_tab.rs): Lab on, tiling on, Accessibility, no hold, not
 │   exiting -> start spaceman-agent --symbolic-hotkey-watchdog on a pipe whose only write end is
-│   the agent's and record it in command-tab.json; once it says ready, turn symbolic hotkeys 1
-│   and 2 off (src/macos/symbolic_hotkeys.rs), register Carbon ⌘Tab/⌘⇧Tab
-│   (src/hotkeys/command_tab.rs) and create the scoped HID tap, off (src/macos/switcher_tap.rs)
+│   the agent's; once it says ready and symbolic hotkeys 1 and 2 read as on, record it in
+│   command-tab.json, write the activation byte down the pipe and turn 1 and 2 off
+│   (src/macos/symbolic_hotkeys.rs); already off (AltTab's) -> left off, never restored; then
+│   register Carbon ⌘Tab/⌘⇧Tab (src/hotkeys/command_tab.rs) and create the scoped HID tap, off
+│   (src/macos/switcher_tap.rs: ⌘ without ⌥/⌃; letters and backtick from the layout as it opens)
 ├── Giving it back: pause, a Settings recording, tour practice, quit, worker loss, Lab off or
 │   spaceman ctl restore-command-tab -> unregister, turn 1 and 2 on, drop the record; a crash or
-│   kill -9 -> the watchdog's read sees end of file and turns them on (1.5-4.4 ms measured); the
-│   next launch turns them on when the record is left (src/input_supervisor/symbolic_guard.rs)
+│   kill -9 -> the watchdog's read sees end of file and, armed, turns them on (1.5-4.4 ms
+│   measured); unarmed, it exits untouched; the next launch turns them on when the record is
+│   left (src/input_supervisor/symbolic_guard.rs)
 ├── Session (src/switcher.rs): Closed -> Armed on ⌘Tab -> ⌘ up within 120 ms: switch-target to
-│   the most recent other window, nothing shown; held 120 ms or a 2nd Tab -> Open, tap on ->
+│   the most recent other window (the front one when an unmanaged window has focus: the
+│   snapshot's active window is the focused one only), nothing shown; held 120 ms or a 2nd
+│   Tab -> Open, tap on ->
 │   Tab/⇧Tab (apps), backtick (the app's windows), ←→/HL (desks), ↓/J (into the desks, then the
 │   desk's windows), ↑/K (back to apps), 1-9, D (this desk only), M (bring), F (float/tile in
-│   place, on-screen workspaces only), Q/⇧H (quit/hide app), Esc -> ⌘ up commits; a ⌘ release
-│   heard before the press, a lost release (the tick reads ⌘), a tap timeout and a hold all end
+│   place, on-screen workspaces only), Q/⇧H (quit/hide app, tiling on only), Esc -> ⌘ up
+│   commits; a ⌘ release heard before the press, a lost release (the tick reads ⌘), a tap timeout and a hold all end
 │   it. The row keeps its order while a session runs and the selection follows the window
 │   number across moves and floats. Covered by src/switcher/tests.rs
 ├── Drag and drop (Action::SwitcherDrop -> SwitcherCommand::Place -> WorkerAction::SwitcherPlace):

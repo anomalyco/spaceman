@@ -288,8 +288,14 @@ screen. The switcher shows only app icons and app names,
 never window titles, and fades in place under Reduce Motion.
 
 `⌘Tab` keeps working while another app holds Secure Input (a password field), since macOS
-delivers `⌘` chords then; the keys in the table other than `Tab` need Secure Input off. The keys
-are read by position on an ANSI keyboard. Native `⌘Tab` is back the moment tiling pauses,
+delivers `⌘` chords then; the keys in the table other than `Tab` need Secure Input off. `Tab`,
+`Esc`, the arrows and `1`-`9` are read by position; the letters and backtick follow the active
+keyboard layout, as the shortcuts do, so on AZERTY `Q` quits from the key labelled `Q` and the
+key labelled `A` does nothing. A key pressed with `⌥` or `⌃` as well as `⌘` goes to the app, and
+`Q` and `⇧H` do nothing while tiling is paused. A quick `⌘Tab` from a window Spaceman doesn't
+manage (Settings, Spotlight, a dialog) goes back to the last window it does. When another app
+(AltTab, say) already has the Dock's `⌘Tab` off, Spaceman leaves it off and never turns it back
+on. Native `⌘Tab` is back the moment tiling pauses,
 Settings › Shortcuts records a chord, the setup tour practices its shortcuts, or Spaceman quits or
 crashes; `spaceman ctl restore-command-tab` brings it back by hand, and `spaceman doctor` reports
 `symbolic_cmd_tab_override`.

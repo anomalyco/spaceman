@@ -16,7 +16,9 @@ The source build requires:
 - a `Developer ID Application` signing identity.
 
 The documented numbered-workspace shortcuts assume an ANSI number row. Other keyboard layouts may
-not produce every required physical shortcut.
+not produce every required physical shortcut. On layouts that type ASCII punctuation only through
+Option (German QWERTZ's `Option+L` `@` and `Option+5`-`9` `[ ] | { }`), the built-in shortcuts on
+those chords are skipped; see [Configuration › Shortcuts](configuration.md#shortcuts).
 
 `Launch at Login` uses macOS Service Management's `SMAppService` and therefore requires a properly
 signed application bundle. macOS may require explicit approval under **System Settings > General >

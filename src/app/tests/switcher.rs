@@ -448,3 +448,83 @@ fn the_switcher_snapshot_is_title_free() {
     let chips: Vec<_> = two.floating.iter().map(|chip| chip.window_id).collect();
     assert_eq!(chips, vec![35]);
 }
+
+#[test]
+fn an_unmanaged_window_s_focus_leaves_no_active_window_so_a_quick_command_tab_returns() {
+    let mut runtime = desks();
+    report(&mut runtime, 10);
+    let snapshot = report(&mut runtime, 20);
+    assert_eq!(
+        snapshot.active.as_ref().map(|window| window.window),
+        Some(20)
+    );
+    assert_eq!(
+        snapshot.previous_target().map(|window| window.window),
+        Some(10)
+    );
+    assert_eq!(snapshot.focused_visible_workspace, Some(WorkspaceId::ONE));
+
+    // Settings, Spotlight or a dialog takes focus: no workspace owns it.
+    let snapshot = report(&mut runtime, 99);
+    assert_eq!(
+        history(&runtime),
+        vec![20, 10],
+        "unmanaged windows have no history"
+    );
+    assert_eq!(snapshot.active, None);
+    // A quick ⌘Tab goes back to the window focus left, not past it.
+    assert_eq!(
+        snapshot.previous_target().map(|window| window.window),
+        Some(20)
+    );
+    assert_eq!(snapshot.focused_visible_workspace, Some(WorkspaceId::ONE));
+    let tiles: Vec<_> = snapshot.displays[0].workspaces[0]
+        .tiles
+        .iter()
+        .map(|tile| (tile.tile.key, tile.active))
+        .collect();
+    assert_eq!(
+        tiles,
+        vec![(10, false), (20, false)],
+        "no tile draws as focused"
+    );
+
+    // Focus comes back: the window is active again.
+    let snapshot = report(&mut runtime, 20);
+    assert_eq!(
+        snapshot.active.as_ref().map(|window| window.window),
+        Some(20)
+    );
+}
+
+#[test]
+fn a_recent_float_keeps_its_chip_past_the_chip_limit() {
+    let mut runtime = desks();
+    // Workspace 2 already floats 35; ten more puts it past the limit.
+    let extra: Vec<u32> = (50..60).collect();
+    for &id in &extra {
+        runtime.workspaces.own_floating(window(id), ws(2));
+    }
+    // The last of them by window order is the one focused most recently.
+    runtime.note_mru_focus(&window(59));
+    let snapshot = runtime.switcher_snapshot(&outputs(), None);
+    let two = snapshot
+        .displays
+        .iter()
+        .flat_map(|display| &display.workspaces)
+        .find(|card| card.workspace == ws(2))
+        .unwrap();
+    let chips: Vec<_> = two.floating.iter().map(|chip| chip.window_id).collect();
+    assert_eq!(chips.len(), HUD_MAX_FLOATING, "{chips:?}");
+    assert!(chips.contains(&59), "{chips:?}");
+    let mut sorted = chips.clone();
+    sorted.sort_unstable();
+    assert_eq!(chips, sorted, "chips keep their window order");
+    let ranked = two
+        .floating
+        .iter()
+        .find(|chip| chip.window_id == 59)
+        .unwrap();
+    assert_eq!(ranked.rank, Some(0));
+    assert!(!ranked.active, "nothing has focus in this snapshot");
+}

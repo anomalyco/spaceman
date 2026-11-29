@@ -225,11 +225,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.sync_scratchpad(&outputs);
         self.check_arrangement(&outputs);
         self.reconcile_mru();
-        Some(WorkerResult::Status {
-            result,
-            debug: Box::new(self.debug_state(&outputs)),
-            switcher: Box::new(self.switcher_snapshot(&outputs)),
-        })
+        Some(self.published_status(result, &outputs))
     }
 
     fn execute_action(

@@ -301,6 +301,7 @@ fn basic_preview() -> SwitcherPreview {
     ];
     let snapshot = UiSwitcherSnapshot {
         active: Some(recent[0].clone()),
+        focused_visible_workspace: Some(recent[0].workspace),
         recent,
         unvisited: Vec::new(),
         displays: one_display(vec![
@@ -364,6 +365,7 @@ fn multi_display_preview() -> SwitcherPreview {
     ];
     let snapshot = UiSwitcherSnapshot {
         active: Some(recent[0].clone()),
+        focused_visible_workspace: Some(recent[0].workspace),
         recent,
         unvisited: Vec::new(),
         displays: vec![
@@ -449,6 +451,7 @@ fn floats_preview() -> SwitcherPreview {
     ];
     let snapshot = UiSwitcherSnapshot {
         active: Some(recent[0].clone()),
+        focused_visible_workspace: Some(recent[0].workspace),
         recent,
         unvisited: Vec::new(),
         displays: one_display(vec![
@@ -511,6 +514,7 @@ fn multi_window_preview() -> SwitcherPreview {
     ];
     let snapshot = UiSwitcherSnapshot {
         active: Some(recent[0].clone()),
+        focused_visible_workspace: Some(recent[0].workspace),
         recent,
         unvisited: Vec::new(),
         displays: one_display(vec![
