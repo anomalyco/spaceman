@@ -41,6 +41,7 @@ mod stacked_resize;
 mod startup;
 mod state_machine;
 mod switch_repeat;
+mod switcher;
 mod switching;
 mod tear_regressions;
 mod three_display;

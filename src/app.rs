@@ -63,6 +63,7 @@ mod scratchpad;
 mod space_transition;
 mod stale_parked;
 mod state_writer;
+mod switcher;
 mod switching;
 mod window_overlay;
 mod worker;
@@ -73,6 +74,10 @@ pub use bridge::{
     UiAction, UiAgentSnapshot, UiBridge, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout,
     UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiUpdateStatus,
     UiWindowOverlayNews, hud_preview_rect,
+};
+pub use switcher::{
+    UiSwitcherDisplay, UiSwitcherFloat, UiSwitcherSnapshot, UiSwitcherTile, UiSwitcherWindow,
+    UiSwitcherWorkspace,
 };
 pub use window_overlay::{
     UiWindowOverlay, UiWindowOverlayDisplay, UiWindowOverlayWindow, UiWindowOverlayWorkspace,
@@ -274,6 +279,13 @@ pub(crate) enum Action {
 pub(crate) enum WorkerAction {
     Retile,
     SwitchWorkspace(WorkspaceId),
+    /// The Desk Switcher's commit: show `workspace` and focus exactly `target` on it in one
+    /// worker turn, so no other window of it takes focus on the way; no target focuses the
+    /// workspace's entry window as a switch does.
+    SwitchTarget {
+        workspace: WorkspaceId,
+        target: Option<crate::window_mru::SwitchWindowTarget>,
+    },
     /// Pointer-initiated workspace selection from the status menu or Workspace HUD:
     /// switches and focuses without triggering mouse-follows-focus warping.
     SelectWorkspace(WorkspaceId),
@@ -339,6 +351,14 @@ impl WorkerAction {
             Self::SwitchWorkspace(workspace) | Self::SelectWorkspace(workspace) => {
                 format!("switch to workspace {workspace} queued")
             }
+            Self::SwitchTarget {
+                workspace,
+                target: Some(target),
+            } => format!("switch to {target} on workspace {workspace} queued"),
+            Self::SwitchTarget {
+                workspace,
+                target: None,
+            } => format!("switch to workspace {workspace} queued"),
             Self::WorkspaceBackAndForth => "workspace back-and-forth queued".into(),
             Self::MoveWorkspaceToDisplay(_) => "move workspace to display queued".into(),
             Self::Swipe(..) => "swipe queued".into(),
@@ -465,6 +485,8 @@ enum WorkerResult {
     Status {
         result: Result<CycleStatus, String>,
         debug: Box<RuntimeDebug>,
+        /// The Desk Switcher's view after the command, failed ones included.
+        switcher: Box<UiSwitcherSnapshot>,
     },
     Restored {
         failed: usize,

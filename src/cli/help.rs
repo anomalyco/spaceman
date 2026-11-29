@@ -272,6 +272,8 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "",
         "Workspaces:",
         "  switch <workspace>         Switch to workspace 1-10 or A-Z",
+        "  switch-target <workspace> [--slot <id> | --window <id>]",
+        "                             Switch to a workspace and focus that tile or window on it",
         "  back-and-forth             Toggle between the current and previous workspace",
         "  move-workspace [next|prev|<display>]",
         "                             Move the focused workspace to another display (default: next)",

@@ -86,7 +86,7 @@ fn compare_dispatch(
     let mut dispatched = fixture();
     let mut expected = fixture();
     let expected_result = direct(&mut expected);
-    let Some(WorkerResult::Status { result, debug }) =
+    let Some(WorkerResult::Status { result, debug, .. }) =
         dispatched.execute(command, &AtomicBool::new(false))
     else {
         panic!("an action or gesture must return status, including on failure")

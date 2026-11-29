@@ -5,7 +5,7 @@ use crate::{
     onboarding_plan::{Arrangement, Inventory},
 };
 
-use super::{Action, UiWindowOverlay, WindowOverlayCommand, WorkerAction};
+use super::{Action, UiSwitcherSnapshot, UiWindowOverlay, WindowOverlayCommand, WorkerAction};
 
 /// Normalized preview coordinate space for HUD split rectangles.
 pub const HUD_PREVIEW_RECT: Rect = Rect {
@@ -366,6 +366,8 @@ struct SharedState {
     pending_toast: Option<UiHudToast>,
     pending_window_overlay: Option<UiWindowOverlayNews>,
     pending_inventory: Option<Inventory>,
+    /// The Desk Switcher's latest view; read on demand, so publishing it wakes nothing.
+    switcher: Option<UiSwitcherSnapshot>,
     config_changed: bool,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -420,6 +422,23 @@ impl UiBridge {
             inventory: shared.pending_inventory.take(),
             config_changed: std::mem::take(&mut shared.config_changed),
         }
+    }
+
+    /// The Desk Switcher's view as of the worker's last command, without asking the worker.
+    #[must_use]
+    pub fn switcher(&self) -> Option<UiSwitcherSnapshot> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher
+            .clone()
+    }
+
+    pub(super) fn publish_switcher(&self, snapshot: UiSwitcherSnapshot) {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher = Some(snapshot);
     }
 
     pub fn send(&self, action: UiAction) {

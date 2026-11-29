@@ -29,6 +29,7 @@ impl CommandOrigin {
     pub(super) const fn of(action: &WorkerAction) -> Self {
         match action {
             WorkerAction::SwitchWorkspace(_)
+            | WorkerAction::SwitchTarget { .. }
             | WorkerAction::WorkspaceBackAndForth
             | WorkerAction::MoveWorkspaceToDisplay(_)
             | WorkerAction::CycleFocus

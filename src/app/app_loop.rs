@@ -344,10 +344,15 @@ impl MainThreadAgent {
                 self.latest_debug = Some(*debug);
             }
             match result {
-                WorkerResult::Status { result, debug } if self.automatic => {
+                WorkerResult::Status {
+                    result,
+                    debug,
+                    switcher,
+                } if self.automatic => {
                     self.worker.finish_command();
                     self.cancelled.store(false, Ordering::Release);
                     self.latest_debug = Some(*debug);
+                    self.bridge.publish_switcher(*switcher);
                     // Newer input routinely cancels background work; only
                     // genuine failures are worth a log line.
                     if let Err(error) = &result
@@ -405,7 +410,7 @@ impl MainThreadAgent {
                     self.ui_dirty = true;
                     show_result(result, status_text.as_deref());
                 }
-                WorkerResult::Status { result, debug } => {
+                WorkerResult::Status { result, debug, .. } => {
                     self.worker.finish_command();
                     self.latest_debug = Some(*debug);
                     if let Err(error) = result

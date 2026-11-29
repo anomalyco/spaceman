@@ -14,6 +14,7 @@ use super::commands::{CommandOrigin, WorkspaceFocusOutcome};
 mod moves;
 mod repeat;
 mod steps;
+mod target;
 
 pub(super) use repeat::RepeatSwitch;
 
@@ -334,6 +335,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // Focus is already here; nothing lags behind a request.
                 let accepted = self.backend.focus_window(&window);
                 self.focus.end_request();
+                if accepted {
+                    self.note_mru_focus(&window);
+                }
                 accepted
             } else {
                 self.request_focus(&window, [stale_window.clone()])

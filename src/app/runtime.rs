@@ -224,9 +224,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         };
         self.sync_scratchpad(&outputs);
         self.check_arrangement(&outputs);
+        self.reconcile_mru();
         Some(WorkerResult::Status {
             result,
             debug: Box::new(self.debug_state(&outputs)),
+            switcher: Box::new(self.switcher_snapshot(&outputs)),
         })
     }
 
@@ -271,15 +273,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // A menu-bar or HUD click on the workspace already up re-focuses it;
             // clicking it again must not jump to another window.
             WorkerAction::SelectWorkspace(workspace) => {
-                let status = self.switch_with(
-                    workspace,
-                    outputs.clone(),
-                    cancelled,
-                    RepeatSwitch::KeepFocus,
-                    origin,
-                )?;
-                self.note_workspace_choice(workspace, &outputs);
-                Ok(status)
+                self.switch_target(workspace, None, outputs, cancelled, origin)
+            }
+            WorkerAction::SwitchTarget { workspace, target } => {
+                self.switch_target(workspace, target, outputs, cancelled, origin)
             }
             WorkerAction::WorkspaceBackAndForth => {
                 self.workspace_back_and_forth(outputs, cancelled)

@@ -76,6 +76,27 @@ Back-and-forth                                             // ws.back-and-forth
 ├── Target on screen but empty -> only shows its HUD; focus history is left alone
 └── Target hidden -> its own display switches to it and focuses its remembered tile
 
+Switch to an exact window (Desk Switcher foundation)        // ws.switch-target
+├── ctl switch-target <ws> --window <id> | --slot <id> -> one worker turn: reveal the workspace,
+│   park the outgoing one, focus exactly that tile or float; the workspace's remembered window is
+│   never focused on the way, and the focus left behind is guarded so no focus follow pulls back
+├── Target already on screen (this or another display) -> focus moves there, nothing is parked
+├── Switch fails (a window can't be parked or revealed) -> rolled back like any switch, and the
+│   workspace's remembered tile and float are put back
+├── No such window on the workspace -> "Workspace <ws> has no slot|window <id>", nothing moves
+└── ctl switch-target <ws> -> a plain switch (KeepFocus: no repeat-press tile cycling)
+Window history (title-free, worker side)                   // ws.window-mru
+├── Every managed window, across workspaces, most recently focused first: tiles by
+│   (workspace, slot), floats (summoned Scratchpad windows included) by window
+├── Reordered only by accepted focus: a report a focus request or departure guard holds back
+│   (Accessibility lagging after a switch) changes nothing
+├── A native tab that takes over a slot keeps the slot's place; a window that moves workspace or
+│   floats keeps its place under its new identity; closed, retired and hidden Scratchpad windows
+│   leave
+└── After every worker command the main thread gets a UiSwitcherSnapshot (history, active window,
+    each display's workspace cards with HUD tile rects, MRU ranks and float chips): bundle IDs,
+    slot keys and window numbers only, never titles. Nothing draws it yet
+
 Move workspace to another display                          // ws.move-workspace
 ├── Option+Shift+Tab / ctl move-workspace [next|prev|<display>]
 ├── Orders displays left-to-right; wraps around for next/prev; persists assignment to config.toml
@@ -418,7 +439,7 @@ Keyboard (while tiling is enabled)
 └── Option+Shift+Tab            -> move focused workspace to next display
 Trackpad: three-finger swipe left/right -> next/previous workspace (turn macOS's three-finger
           "Swipe between full-screen applications" off or move it to four fingers)
-CLI: spaceman ctl switch | back-and-forth | move-workspace | move | move-tab | move-app | pin
+CLI: spaceman ctl switch | switch-target | back-and-forth | move-workspace | move | move-tab | move-app | pin
      (switch next|prev and move next|prev [--follow] with [labs] workspace_steps = true)
 Config: ~/Library/Application Support/Spaceman/config.toml -> [[rules]], [[workspaces]],
         [settings] workspace_order (edits apply when the file changes; new named-workspace shortcuts register on the next app start)
@@ -444,6 +465,18 @@ on the same letter.
   `workspace_back_and_forth_bounces_between_the_last_two_focused_workspaces`,
   `workspace_back_and_forth_on_one_display_switches_like_before`,
   `switching_to_an_unconfigured_named_workspace_is_rejected`.
+- Switch target and window history: Unit (FakeBackend), `src/app/tests/switcher.rs`:
+  `history_orders_windows_across_workspaces_by_accepted_focus`,
+  `a_held_back_focus_report_does_not_reorder_the_history`,
+  `a_native_tab_replacement_keeps_its_slots_place`,
+  `hidden_scratchpad_and_retired_windows_leave_the_history`,
+  `switch_target_reveals_the_workspace_and_focuses_the_exact_tile` (only the target is focused,
+  and a lagging report of the parked window does not follow back),
+  `switch_target_focuses_a_float_by_its_window`, `switch_target_on_a_shown_workspace_only_moves_focus`,
+  `a_failed_switch_target_rolls_back`, `switch_target_rejects_a_window_the_workspace_does_not_have`,
+  `the_switcher_snapshot_is_title_free`. Unit, `src/window_mru.rs` (ordering, slot rebinding,
+  quick-tap target, per-workspace filter, resolution and cap); `src/control.rs`:
+  `parses_switch_target`. Gap: no UI reads the snapshot yet (Desk Switcher, PR 6 of the plan).
 - Unit (FakeBackend), `src/app/tests/workspace_order.rs`: `settings.workspace_order` orders
   `listed_workspaces` (unlisted workspaces follow in the default order; an entry neither enables a
   letter nor lists an empty workspace), the HUD row and three-finger swipes, and a config reload

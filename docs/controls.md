@@ -298,6 +298,8 @@ spaceman ctl debug
 spaceman ctl switch 2
 spaceman ctl switch next
 spaceman ctl switch prev
+spaceman ctl switch-target 2 --window 4021
+spaceman ctl switch-target 2 --slot 7
 spaceman ctl back-and-forth
 spaceman ctl move-workspace
 spaceman ctl move-workspace prev
@@ -347,7 +349,12 @@ and shows it on every workspace of its display, or unpins it (no built-in shortc
 `[labs] workspace_steps = true` and have no built-in shortcut: `switch` steps through the focused
 display's visible and occupied workspaces as a swipe does, and `move` sends the focused window to the
 next or previous enabled workspace of its display, empty ones included; both stop at either end
-(see [Configuration › Labs](configuration.md#labs)). `resize width|height POINTS` resizes the focused window to that width or
+(see [Configuration › Labs](configuration.md#labs)). `switch-target WORKSPACE` switches to a workspace and
+focuses one exact window on it in the same step, without focusing the workspace's remembered window
+on the way: `--window ID` names a tile or float by the `window_id` `ctl debug` lists, `--slot ID`
+names a tile by its slot; with neither it switches as `switch` does from the menu (no repeat-press
+cycling). A workspace already on screen only takes focus, and a failed switch leaves the workspace's
+remembered window as it was. It is the commit the upcoming `⌘Tab` Desk Switcher uses. `resize width|height POINTS` resizes the focused window to that width or
 height (its own frame, gaps excluded) by moving its boundary at the nearest split along that axis;
 the split's other tiles give or take the difference in proportion, never below 50 points. `balance`
 equalizes the focused tile's immediate split while respecting nested minimum sizes; it does not
