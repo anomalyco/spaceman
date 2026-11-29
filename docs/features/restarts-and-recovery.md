@@ -66,7 +66,8 @@ Diagnose                                                   // recover.doctor
 ├── Settings › Activity ([labs] activity = true) -> 24h health, recent journal rows, procwatch
 │                                vitals, Save snapshot
 ├── spaceman doctor [hours] -> starts, restorations, recalls, wrong placements, anomalies,
-│                                last arrangement
+│                                Input & Shortcuts (live Secure Input + holder, modifier immunity,
+│                                blocked Option presses, key tap timeouts), last arrangement
 ├── spaceman ctl wrong -> marks the journal and snapshots the arrangement right now
 ├── spaceman ctl debug / spaceman hud -> live sanitized model
 └── agent.log (+ .prev) -> decisions, slow worker commands, worker errors (not routine cancellations)

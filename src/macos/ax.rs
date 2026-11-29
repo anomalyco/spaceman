@@ -281,7 +281,7 @@ pub(super) fn window_server_bounds(entry: &CFDictionary) -> Option<Rect> {
         })
 }
 
-fn dictionary_value<'a, T: ConcreteType>(
+pub(super) fn dictionary_value<'a, T: ConcreteType>(
     dictionary: &'a CFDictionary,
     key: &CFString,
 ) -> Option<&'a T> {

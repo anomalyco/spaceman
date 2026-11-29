@@ -376,8 +376,15 @@ loaded state, exit restorations, remembered placements recalled or left unclaime
 (windows the user moved to another workspace by hand within 120 seconds of Spaceman placing them, by
 placement source: active workspace, recall, or rule), the times `ctl wrong` was run, and every
 model/screen disagreement that lasted at least three seconds, grouped by kind with counts, total and
-longest durations, and the applications involved. It ends with the last known per-workspace
-arrangement. It reads files directly and works while the agent is stopped. The journaled kinds are:
+longest durations, and the applications involved. Its **Input & Shortcuts** section reads Secure
+Input live (`secure_input: off`, or `active (pid 812, 1Password)` with the app macOS reports
+holding it) and whether `[shortcuts] modifier` keeps working through it
+(`modifier_secure_input_immune`, true for `ctrl` or `cmd` modifiers), then counts `secure_input_blocked`
+(an Option press Secure Input kept from a shortcut, once per hold), `secure_input_held` (holds of
+1.5 seconds or longer, the longest, and the apps), and `event_tap_timeout` (macOS turned off the
+key tap because Spaceman answered slowly; Spaceman turns it back on). It ends with the last known
+per-workspace arrangement. It reads files directly and works while the agent is stopped. The
+journaled anomaly kinds are:
 
 | Kind | Meaning |
 | --- | --- |

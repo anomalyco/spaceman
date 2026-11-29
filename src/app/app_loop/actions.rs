@@ -90,8 +90,10 @@ impl MainThreadAgent {
     pub(super) fn drain_actions(&mut self) {
         while let Ok(action) = self.actions.try_recv() {
             if self.exit_intent.is_some() {
-                if action == Action::Terminate {
-                    termination::cancel_pending();
+                match action {
+                    Action::Terminate => termination::cancel_pending(),
+                    Action::Hotkey(id) => self.hotkey_dropped(id, "Spaceman is quitting"),
+                    _ => {}
                 }
                 continue;
             }
@@ -261,6 +263,8 @@ impl MainThreadAgent {
                     self.interrupt_window_overlay();
                     self.option_key_down(key_code, modifiers);
                 }
+                Action::OptionDown(modifiers) => self.option_down(modifiers),
+                Action::KeyTapDisabled(reason) => self.key_tap_disabled(reason),
                 Action::Worker(action) => {
                     if self.automatic
                         && crate::app::input::admits_action(&action, self.swipe_fingers, || {

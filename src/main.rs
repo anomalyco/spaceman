@@ -162,15 +162,53 @@ fn print_usage(executable: &str) {
 fn run_doctor(hours: Option<u64>) -> Result<String, String> {
     let (live, rotated) = spaceman::journal::default_paths().ok_or("HOME is unavailable")?;
     let (lines, skipped) = spaceman::journal::read(&[&rotated, &live])?;
+    let now = spaceman::journal::unix_millis();
+    let since = doctor_since(now, hours);
+    #[cfg(target_os = "macos")]
+    let report =
+        spaceman::journal::summarize_with_input(&lines, since, now, skipped, &live_input());
+    #[cfg(not(target_os = "macos"))]
+    let report = spaceman::journal::summarize(&lines, since, now, skipped);
     if lines.is_empty() && skipped == 0 {
+        // The live Input & Shortcuts state still helps before the agent ever ran.
+        let rest = report
+            .strip_prefix("No journal events in this period.")
+            .unwrap_or_default();
         return Ok(format!(
-            "No arrangement journal at {} yet. It is written by a running Spaceman agent.",
+            "No arrangement journal at {} yet. It is written by a running Spaceman agent.{rest}",
             live.display()
         ));
     }
-    let now = spaceman::journal::unix_millis();
-    let since = doctor_since(now, hours);
-    Ok(spaceman::journal::summarize(&lines, since, now, skipped))
+    Ok(report)
+}
+
+/// Secure Event Input as this process reads it now, and whether the configured shortcuts
+/// pause under it. Names the holding app only, never a window.
+#[cfg(target_os = "macos")]
+fn live_input() -> spaceman::journal::LiveInput {
+    use spaceman::macos::secure_input;
+    let secure_input = if secure_input::enabled() {
+        match secure_input::holder() {
+            Some(holder) => format!(
+                "active (pid {}, {})",
+                holder.pid,
+                holder.name.as_deref().unwrap_or("unknown app")
+            ),
+            None => "active (macOS reports no holder)".to_owned(),
+        }
+    } else {
+        "off".to_owned()
+    };
+    let config = spaceman::config::Config::load().ok();
+    let shortcuts = config.as_ref().map(spaceman::config::Config::shortcuts);
+    spaceman::journal::LiveInput {
+        secure_input,
+        modifier_immune: shortcuts.map(|shortcuts| shortcuts.modifier.works_during_secure_input()),
+        paused_bindings: shortcuts.map_or(
+            0,
+            spaceman::shortcuts::Shortcuts::bindings_paused_by_secure_input,
+        ),
+    }
 }
 
 fn doctor_since(now: u64, hours: Option<u64>) -> u64 {

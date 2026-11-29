@@ -23,6 +23,12 @@ pub(crate) const COMMAND_KEY: u32 = 1 << 8;
 pub(crate) const SHIFT_KEY: u32 = 1 << 9;
 pub(crate) const OPTION_KEY: u32 = 1 << 11;
 pub(crate) const CONTROL_KEY: u32 = 1 << 12;
+
+/// Whether Secure Event Input stops a hotkey with these Carbon modifiers: WindowServer skips
+/// every chord without ⌘ or ⌃ while any process holds it, and the key reaches the focused app.
+pub(crate) const fn pauses_under_secure_input(modifiers: u32) -> bool {
+    modifiers & (COMMAND_KEY | CONTROL_KEY) == 0
+}
 const SIGNATURE: u32 = u32::from_be_bytes(*b"SPMN");
 
 #[repr(C)]
@@ -578,6 +584,13 @@ impl Hotkeys {
             registration.key_code == key_code && registration.modifiers == modifiers
         })?;
         u32::try_from(index).ok()
+    }
+
+    /// Whether any registered shortcut stops working while Secure Event Input is held.
+    pub(crate) fn pause_under_secure_input(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|registration| pauses_under_secure_input(registration.modifiers))
     }
 
     pub fn matches_current_layout(&self) -> Result<bool, String> {

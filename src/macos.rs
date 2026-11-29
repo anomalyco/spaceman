@@ -7,6 +7,7 @@ mod events;
 mod keys;
 mod option_click;
 mod presenter;
+pub mod secure_input;
 mod spaces;
 mod swipes;
 mod tabs;
@@ -46,7 +47,7 @@ pub use displays::{
     outputs,
 };
 pub use events::WindowEventMonitor;
-pub use keys::{KeyMonitor, key_press};
+pub use keys::{KeyEvent, KeyMonitor, TapDisabled, key_press};
 pub use option_click::OptionClickGuard;
 pub use presenter::{
     AppSink, AxBackend, EnhancedUi, InteractivePresenter, PresenterBackend, PresenterStats,

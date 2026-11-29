@@ -6,12 +6,24 @@ const HOTKEY_HEAL_COOLDOWN: Duration = Duration::from_secs(5);
 impl MainThreadAgent {
     pub(super) fn hotkey_delivered(&mut self, id: u32) {
         let Some((action, description)) = self.hotkey_binding(id) else {
+            // Carbon delivered a press for a table it just replaced or released.
+            log_event!("hotkey: dropped id {id}: no shortcut is registered for it now");
             return;
         };
-        log_event!("hotkey: {description}");
         self.hotkey_delivery.delivered(id, Instant::now());
         if self.automatic {
+            log_event!("hotkey: {description}");
             self.queue_worker_input(QueuedInput::Action(action));
+        } else {
+            log_event!("hotkey: {description} ignored: tiling is paused");
+        }
+    }
+
+    /// Logs a delivered hotkey that does nothing, with why.
+    pub(super) fn hotkey_dropped(&self, id: u32, why: &str) {
+        match self.hotkey_binding(id) {
+            Some((_, description)) => log_event!("hotkey: {description} ignored: {why}"),
+            None => log_event!("hotkey: id {id} ignored: {why}"),
         }
     }
 

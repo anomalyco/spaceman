@@ -43,6 +43,17 @@ impl Default for Shortcuts {
 }
 
 impl Shortcuts {
+    /// How many `[shortcuts]` bindings stop working while Secure Event Input is held.
+    #[must_use]
+    pub fn bindings_paused_by_secure_input(&self) -> usize {
+        self.bindings
+            .iter()
+            .filter(|binding| {
+                binding.command.is_some() && !binding.chord.modifiers.works_during_secure_input()
+            })
+            .count()
+    }
+
     /// Whether `other` registers different hotkeys: the same chords and commands spelled
     /// another way (`alt+h` or `option+H`), in another order, or changing
     /// `option_click_keep_visible` (which applies live without re-registering Carbon
@@ -118,6 +129,13 @@ impl Modifiers {
             shift: true,
             ..self
         }
+    }
+
+    /// Whether a shortcut holding these keeps working while Secure Event Input is held (a
+    /// password field has focus): macOS skips every chord without ⌘ or ⌃ then.
+    #[must_use]
+    pub const fn works_during_secure_input(self) -> bool {
+        self.command || self.control
     }
 
     /// Whether a chord holding these can be a global shortcut: one of ⌥, ⌘ or ⌃.

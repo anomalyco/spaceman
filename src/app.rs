@@ -60,6 +60,7 @@ mod parking;
 mod pins;
 mod runtime;
 mod scratchpad;
+mod secure_input;
 mod space_transition;
 mod stale_parked;
 mod state_writer;
@@ -242,6 +243,10 @@ pub(crate) enum Action {
     Hotkey(u32),
     /// The keyboard tap saw an Option key press (virtual key, Carbon modifiers).
     OptionKeyDown(u32, u32),
+    /// Option went down with these Carbon modifiers; heard even under Secure Event Input.
+    OptionDown(u32),
+    /// macOS turned the keyboard tap off (it is already back on).
+    KeyTapDisabled(crate::macos::TapDisabled),
     ToggleAutomatic,
     /// The first-run setup tour finished, so its hold on tiling ends.
     FinishSetup,

@@ -9,7 +9,11 @@ the on-screen Core Graphics window list, display topology, keyboard input source
 and mouse-button state needed for tiling and gestures. Two listen-only event taps watch three- and
 four-finger trackpad swipes and Option key presses. The key tap reads only the virtual key code and
 modifier flags of presses with Option held, never characters, to notice a Spaceman shortcut macOS
-did not deliver; other presses are ignored and nothing is stored. The setup tour's Try it step uses
+did not deliver, and the moment Option goes down, to say so when Secure Input keeps a shortcut
+from running; other presses are ignored and nothing is stored. To name the app holding Secure
+Input, Spaceman reads `IsSecureEventInputEnabled()` and the process ID macOS lists for this
+session's console user in the IORegistry, then that process's executable path; it never enables
+Secure Input itself. The setup tour's Try it step uses
 the same kind of tap, only while that step is on screen, to hear the four shortcuts it teaches.
 While the setup window has the keyboard on that step, Spaceman's global hotkeys are held off, so
 those shortcuts move the step's miniature desktop and no real window.
@@ -85,7 +89,9 @@ Local files live under `~/Library/Application Support/Spaceman/`:
   diagnostics on stderr instead;
 - `journal.jsonl` and `journal.jsonl.1`: the arrangement journal summarized by `spaceman doctor`.
   It records process IDs, window-server IDs, bundle identifiers, frames, workspace ownership, parked
-  state, and debounced model/screen disagreements, never window titles; mode `0600`, rotated past
+  state, debounced model/screen disagreements, and Secure Input holds of 1.5 seconds or longer or
+  that swallowed an Option press (the process ID and app name macOS reports holding it, and how
+  long), never window titles or keys typed; mode `0600`, rotated past
   4 MiB with one previous generation kept. App-bundle and terminal launches both write it;
 - `control.sock`: local Unix control socket, mode `0600`;
 - `control.lock`: single-agent lock, mode `0600`.

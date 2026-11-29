@@ -327,6 +327,14 @@ option_click_keep_visible = true      # optional (default: true); Option-clickin
 as a chord, needs `alt`, `cmd`, or `ctrl`, and can't include `shift`, which the built-in Move
 shortcuts add. Bindings are exact chords and don't follow it.
 
+While any app holds Secure Input (a focused password field, a terminal's Secure Keyboard Entry, a
+password manager), macOS skips every shortcut without `ctrl` or `cmd`, so the default `alt`
+shortcuts pause and the key types its character instead (`Option+1` types `¡`). Pressing `Option`
+then shows a HUD toast naming the app macOS reports, such as
+`⌥ shortcuts paused — Secure Input active (1Password)`; past 1.5 seconds the menu also shows
+`Shortcuts paused by 1Password (Secure Input)` and **Change Shortcut Modifier…**, both gone as soon
+as it ends. `"ctrl+alt"`, `"cmd+alt"`, and `"ctrl+alt+cmd"` keep working through Secure Input.
+
 `option_click_keep_visible` (default `true`, **Settings › Shortcuts › Modifier › Keep app visible on
 Option-click**) stops macOS from hiding the current app on Option-click (and from hiding all other
 apps on Option+Command-click) when clicking another app's window while tiling is enabled. It strips

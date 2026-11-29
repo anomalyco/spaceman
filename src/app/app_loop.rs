@@ -12,6 +12,7 @@ mod hover;
 mod live_shortcuts;
 mod probe;
 mod restart;
+mod secure_input;
 mod setup;
 mod status_text;
 mod window_overlay;
@@ -81,6 +82,8 @@ pub struct MainThreadAgent {
     hotkey_hold: live_shortcuts::HotkeyHold,
     hotkey_delivery: DeliveryWatch,
     last_hotkey_heal: Option<Instant>,
+    /// Secure Event Input pausing shortcuts, and keyboard tap shutdowns.
+    shortcut_pause: secure_input::ShortcutPause,
     accessibility: bool,
     automatic: bool,
     hud: bool,
@@ -218,6 +221,7 @@ impl MainThreadAgent {
             hotkey_hold: live_shortcuts::HotkeyHold::None,
             hotkey_delivery: DeliveryWatch::default(),
             last_hotkey_heal: None,
+            shortcut_pause: secure_input::ShortcutPause::default(),
             accessibility: trusted,
             automatic,
             hud: init.hud,
@@ -299,8 +303,15 @@ impl MainThreadAgent {
         }
         if self.keys.is_none() {
             let sender = self.actions_sender.clone();
-            match macos::KeyMonitor::install(move |key_code, modifiers| {
-                drop(sender.send(Action::OptionKeyDown(key_code, modifiers)));
+            match macos::KeyMonitor::install(move |event| {
+                drop(sender.send(match event {
+                    macos::KeyEvent::OptionChord {
+                        key_code,
+                        modifiers,
+                    } => Action::OptionKeyDown(key_code, modifiers),
+                    macos::KeyEvent::OptionDown { modifiers } => Action::OptionDown(modifiers),
+                    macos::KeyEvent::TapDisabled(reason) => Action::KeyTapDisabled(reason),
+                }));
             }) {
                 Ok(monitor) => self.keys = Some(monitor),
                 Err(error) => log_event!("hotkey delivery check unavailable: {error}"),
@@ -472,6 +483,7 @@ impl MainThreadAgent {
         self.drain_controls();
         self.drain_actions();
         self.tick_window_overlay();
+        self.tick_secure_input();
 
         if self.worker.is_restoring()
             && !self.worker.is_busy()
