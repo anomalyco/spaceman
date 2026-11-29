@@ -95,7 +95,7 @@ Window history (title-free, worker side)                   // ws.window-mru
 │   leave
 └── After every worker command the main thread gets a UiSwitcherSnapshot (history, active window,
     each display's workspace cards with HUD tile rects, MRU ranks and float chips): bundle IDs,
-    slot keys and window numbers only, never titles. Nothing draws it yet
+    slot keys and window numbers only, never titles; drawn by agent/src/switcher/
 
 Move workspace to another display                          // ws.move-workspace
 ├── Option+Shift+Tab / ctl move-workspace [next|prev|<display>]
@@ -256,8 +256,11 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 │   Tab/⇧Tab, backtick, ←→/HL, ↑↓/KJ, 1-9, M (bring), Q/⇧H (quit/hide app), Esc -> ⌘ up commits;
 │   a ⌘ release heard before the press, a lost release (the tick reads ⌘), a tap timeout and a
 │   hold all end it. Covered by src/switcher/tests.rs
-└── UiNews::switcher carries UiSwitcherState (open, selection, filter, snapshot) for the panel
-    still to come
+└── Desk Switcher UI (agent/src/switcher/): prewarmed KeyPolicy::None non-activating Rune NSPanel
+    driven by UiNews::switcher; miniature desk cards via hud::grow::scale_tile_in, Fullscreen
+    stack decks, floating/Scratchpad chips, Display N rows on multi-display, critically damped
+    springing focus ring (cross-fades under Reduce Motion), pointer hover & click-to-commit,
+    zero window titles, and clean Workspace HUD handoff
 
 Focus follows                                              // ws.focus-follow
 ├── Focusing a window that lives on a hidden workspace (Dock, Cmd+Tab, notification)

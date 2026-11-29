@@ -413,16 +413,34 @@ fn online_displays() -> Option<Vec<u32>> {
 /// only; empty elsewhere.
 #[must_use]
 pub fn display_ids() -> HashMap<String, u32> {
+    display_sizes()
+        .into_iter()
+        .map(|(id, (display_id, _))| (id, display_id))
+        .collect()
+}
+
+/// Each connected display's Core Graphics ID and full frame size in points, keyed by the ID
+/// `outputs` gives it. Main thread only; empty elsewhere.
+#[must_use]
+pub fn display_sizes() -> HashMap<String, (u32, (f32, f32))> {
     autoreleasepool(|_| {
         let Some(marker) = MainThreadMarker::new() else {
             return HashMap::new();
         };
         let screens = NSScreen::screens(marker);
         (0..screens.count())
-            .filter_map(|index| screen_display_id(&screens.objectAtIndex(index)))
-            .map(|display_id| {
+            .filter_map(|index| {
+                let screen = screens.objectAtIndex(index);
+                let display_id = screen_display_id(&screen)?;
+                let frame = screen.frame();
                 let id = display_uuid(display_id).unwrap_or_else(|| display_id.to_string());
-                (id, display_id)
+                Some((
+                    id,
+                    (
+                        display_id,
+                        (frame.size.width as f32, frame.size.height as f32),
+                    ),
+                ))
             })
             .collect()
     })

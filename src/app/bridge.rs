@@ -6,8 +6,8 @@ use crate::{
 };
 
 use super::{
-    Action, UiSwitcherSnapshot, UiSwitcherState, UiWindowOverlay, WindowOverlayCommand,
-    WorkerAction,
+    Action, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState, UiWindowOverlay,
+    WindowOverlayCommand, WorkerAction,
 };
 
 /// Normalized preview coordinate space for HUD split rectangles.
@@ -69,6 +69,10 @@ pub enum UiAction {
     MarkWrong,
     /// A Window overlay card's button.
     WindowOverlay(WindowOverlayCommand),
+    /// Pointer hovered a target inside the Desk Switcher overlay.
+    SwitcherHover(UiSwitcherSelection),
+    /// Pointer clicked a target inside the Desk Switcher overlay.
+    SwitcherCommit(UiSwitcherSelection),
 }
 
 impl From<UiAction> for Action {
@@ -96,6 +100,8 @@ impl From<UiAction> for Action {
             UiAction::Retile => Self::Worker(WorkerAction::Retile),
             UiAction::MarkWrong => Self::Worker(WorkerAction::MarkWrong(None)),
             UiAction::WindowOverlay(command) => Self::Worker(WorkerAction::WindowOverlay(command)),
+            UiAction::SwitcherHover(selection) => Self::SwitcherHover(selection),
+            UiAction::SwitcherCommit(selection) => Self::SwitcherCommit(selection),
         }
     }
 }

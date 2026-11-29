@@ -242,6 +242,8 @@ impl MainThreadAgent {
                 Action::Key(event) => self.key_event(event),
                 Action::CommandTab { backward } => self.command_tab_pressed(backward),
                 Action::SwitcherTap(event) => self.switcher_tap(event),
+                Action::SwitcherHover(selection) => self.switcher_hover(selection),
+                Action::SwitcherCommit(selection) => self.switcher_commit(selection),
                 Action::Worker(action) => {
                     if self.automatic
                         && crate::app::input::admits_action(&action, self.swipe_fingers, || {

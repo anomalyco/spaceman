@@ -258,13 +258,21 @@ selected window. While it is open:
 | `Q` / `⇧H` | Quit or hide the selected window's app |
 | `Esc` | Close without switching |
 
+The centered obsidian Desk Switcher panel shows every workspace as a miniature desk card (grouped
+into `Display 1`, `Display 2`, … rows when multiple displays hold windows), with app icons in
+each tile's real layout geometry, a stacked deck for multi-window Fullscreen Layout workspaces,
+and floating / Scratchpad window chips tucked beneath their desk card. A focus ring springs to the
+selected tile, chip or workspace as you press keys or move the pointer; clicking any tile, chip or
+workspace switches straight to it without stealing focus, and the Workspace HUD hands off cleanly
+once the switcher closes. The panel shows only app icons and app names, never window titles, and
+fades in place under Reduce Motion.
+
 `⌘Tab` keeps working while another app holds Secure Input (a password field), since macOS
 delivers `⌘` chords then; the keys in the table other than `Tab` need Secure Input off. The keys
 are read by position on an ANSI keyboard. Native `⌘Tab` is back the moment tiling pauses,
 Settings › Shortcuts records a chord, the setup tour practices its shortcuts, or Spaceman quits or
 crashes; `spaceman ctl restore-command-tab` brings it back by hand, and `spaceman doctor` reports
-`symbolic_cmd_tab_override`. The switcher panel itself is still to come: for now a held `⌘Tab`
-selects without drawing.
+`symbolic_cmd_tab_override`.
 
 ## Menu
 

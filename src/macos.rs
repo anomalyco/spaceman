@@ -45,8 +45,8 @@ pub use ax::{
 };
 pub use display_link::{DisplayFrame, DisplayLink, DisplayLinkError};
 pub use displays::{
-    DisplayOutput, DisplayOutputs, DisplayTopology, display_ids, display_topology, displays_asleep,
-    outputs,
+    DisplayOutput, DisplayOutputs, DisplayTopology, display_ids, display_sizes, display_topology,
+    displays_asleep, outputs,
 };
 pub use events::WindowEventMonitor;
 pub use keys::{KeyEvent, KeyMonitor, TapDisabled, key_press};

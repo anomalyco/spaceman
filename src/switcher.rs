@@ -303,6 +303,44 @@ impl Switcher {
         }
     }
 
+    /// Pointer hovered a tile, floating chip or workspace card while open: updates selection
+    /// so releasing `⌘` commits the hovered item and subsequent `Tab` steps from it.
+    pub fn hover(&mut self, workspace: WorkspaceId, target: Option<SwitchWindowTarget>) -> Outcome {
+        if !self.is_open() {
+            return Outcome::default();
+        }
+        let next =
+            match target {
+                Some(target) => {
+                    let Some(index) = self.choices.windows.iter().position(|choice| {
+                        choice.workspace == workspace && choice.target == target
+                    }) else {
+                        return Outcome::default();
+                    };
+                    Selection::Window(index)
+                }
+                None => Selection::Workspace(workspace),
+            };
+        if self.selection == Some(next) {
+            return Outcome::default();
+        }
+        self.selection = Some(next);
+        Outcome::changed()
+    }
+
+    /// Pointer clicked a tile, floating chip or workspace card while open: closes the switcher
+    /// and switches directly to that target.
+    pub fn click(&mut self, workspace: WorkspaceId, target: Option<SwitchWindowTarget>) -> Outcome {
+        if !self.is_open() {
+            return Outcome::default();
+        }
+        let closed = self.close();
+        Outcome {
+            command: Some(SwitcherCommand::Switch { workspace, target }),
+            ..closed
+        }
+    }
+
     /// Ends the session without switching: `Esc`, a hold on the hotkeys, tiling stopping, or
     /// macOS turning a tap off.
     pub fn cancel(&mut self) -> Outcome {

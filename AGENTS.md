@@ -38,6 +38,7 @@ This file is the current engineering contract. README and `docs/` describe curre
   queue, status, restore-before-exit coordination, in-process
   Settings window (`General`, `Layout`, `Rules`, `Workspaces`, `Shortcuts`, `Activity`, `Labs`), first-run onboarding
   tour (`agent/src/onboarding.rs`, `agent/src/onboarding/`), non-activating Workspace HUD overlay (`agent/src/hud.rs`),
+  non-activating `⌘Tab` Desk Switcher overlay (`agent/src/switcher/`),
   Playground (`⇧⌘D` / `--playground`), and the worker boundary.
 - `agent/src/controls.rs`, `agent/src/controls/`, `agent/src/design_tokens.rs`: the Settings design
   system — layout tokens (`METRICS`, `WINDOW`, `MODAL`, `KEYS`), `Paint` type roles, cards and

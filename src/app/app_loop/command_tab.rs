@@ -247,6 +247,24 @@ impl MainThreadAgent {
         self.switcher_outcome(outcome);
     }
 
+    /// Pointer hovered a tile, float chip or workspace card in the Desk Switcher panel.
+    pub(super) fn switcher_hover(&mut self, selection: UiSwitcherSelection) {
+        let outcome = self
+            .command_tab
+            .switcher
+            .hover(selection.workspace, selection.target);
+        self.switcher_outcome(outcome);
+    }
+
+    /// Pointer clicked a tile, float chip or workspace card in the Desk Switcher panel.
+    pub(super) fn switcher_commit(&mut self, selection: UiSwitcherSelection) {
+        let outcome = self
+            .command_tab
+            .switcher
+            .click(selection.workspace, selection.target);
+        self.switcher_outcome(outcome);
+    }
+
     /// What the scoped tap heard while the switcher showed.
     pub(super) fn switcher_tap(&mut self, event: SwitcherTapEvent) {
         let outcome = match event {

@@ -256,6 +256,10 @@ pub(crate) enum Action {
     },
     /// What the `⌘Tab` switcher's scoped key tap heard while the switcher showed.
     SwitcherTap(crate::macos::switcher_tap::SwitcherTapEvent),
+    /// Pointer hovered a tile, floating chip or workspace card in the open Desk Switcher.
+    SwitcherHover(UiSwitcherSelection),
+    /// Pointer clicked a tile, floating chip or workspace card in the open Desk Switcher.
+    SwitcherCommit(UiSwitcherSelection),
     ToggleAutomatic,
     /// The first-run setup tour finished, so its hold on tiling ends.
     FinishSetup,

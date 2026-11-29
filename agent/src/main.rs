@@ -19,6 +19,7 @@ mod onboarding;
 mod panes;
 mod playground;
 mod rules;
+mod switcher;
 mod updates;
 mod view;
 mod window_overlay;
@@ -61,9 +62,12 @@ pub struct Ui {
     window: Option<rune::AppHandle<Ui>>,
     hud_driver: Option<hud::HudDriver>,
     window_overlay: Option<window_overlay::WindowOverlayDriver>,
+    switcher_driver: Option<switcher::SwitcherDriver>,
     pub hud_preview: Option<hud::HudPreview>,
     /// The window overlay's Playground stage.
     pub overlay_preview: Option<window_overlay::OverlayPreview>,
+    /// The Desk Switcher's Playground stage.
+    pub switcher_preview: Option<switcher::SwitcherPreview>,
     frame_remembered: bool,
     pub tour: Option<onboarding::Tour>,
     pub drag: Option<map::Drag>,
@@ -115,8 +119,10 @@ impl Ui {
             window: None,
             hud_driver: None,
             window_overlay: None,
+            switcher_driver: None,
             hud_preview: None,
             overlay_preview: None,
+            switcher_preview: None,
             frame_remembered: false,
             tour: None,
             drag: None,
@@ -218,6 +224,7 @@ impl Ui {
         onboarding::dismiss(self);
         self.hud_preview = None;
         self.overlay_preview = None;
+        self.switcher_preview = None;
         let pane = match target.pane {
             Some(deep_pane) => match Pane::from_deep_link(deep_pane) {
                 Some(pane) if pane.visible(self.doc.labs()) => pane,
@@ -507,7 +514,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             && ui.tour.is_none()
             && ui.hud_preview.is_none()
             && ui.overlay_preview.is_none()
-            && ui.overlay_preview.is_none(),
+            && ui.switcher_preview.is_none(),
         ui.fixture,
     );
     let Some(bridge) = ui.bridge.clone() else {
@@ -524,7 +531,22 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             changed |= onboarding::poll(ui, tx);
         }
     }
-    if let Some(hud_event) = news.hud
+    if let Some(switcher_state) = news.switcher
+        && let Some(driver) = &ui.switcher_driver
+    {
+        if switcher_state.open
+            && let Some(hud) = &ui.hud_driver
+        {
+            hud.dismiss();
+        }
+        driver.apply(switcher_state);
+    }
+    let switcher_open = ui
+        .switcher_driver
+        .as_ref()
+        .is_some_and(switcher::SwitcherDriver::is_open);
+    if !switcher_open
+        && let Some(hud_event) = news.hud
         && let Some(driver) = &ui.hud_driver
     {
         driver.trigger(hud_event);
@@ -689,6 +711,7 @@ pub(crate) fn live_app(
     let initial_hud = doc.hud();
     let initial_style = doc.hud_style();
     let initial_position = doc.hud_position();
+    let initial_command_tab = doc.labs().command_tab;
     let hud_bridge = bridge.clone();
     let mut app = base_app()
         .init(move || Ui::load_live(doc, bridge, initial_tour, accessibility, initial_target))
@@ -699,6 +722,16 @@ pub(crate) fn live_app(
         overlay_bridge.send(UiAction::WindowOverlay(command));
     });
     let overlay = window_overlay::install(&mut app, &send);
+    let switcher_bridge = hud_bridge.clone();
+    let switcher_send: switcher::CommandSink = Arc::new(move |action| match action {
+        switcher::SwitcherAction::Hover(selection) => {
+            switcher_bridge.send(UiAction::SwitcherHover(selection));
+        }
+        switcher::SwitcherAction::Commit(selection) => {
+            switcher_bridge.send(UiAction::SwitcherCommit(selection));
+        }
+    });
+    let switcher_driver = switcher::install(&mut app, initial_command_tab, &switcher_send);
     let hud_sink = Arc::new(hud::LiveHudSink::new(hud_bridge, app.handle()));
     let hud_driver = hud::install(
         &mut app,
@@ -710,6 +743,7 @@ pub(crate) fn live_app(
     app.handle().update_if(move |ui, _| {
         ui.hud_driver = Some(hud_driver);
         ui.window_overlay = Some(overlay);
+        ui.switcher_driver = Some(switcher_driver);
         false
     });
     app

@@ -6,7 +6,7 @@ use rune::{Anim, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 use crate::{
     Pane, Ui,
     controls::{self, METRICS, Paint, WINDOW},
-    hud, onboarding, panes, window_overlay,
+    hud, onboarding, panes, switcher, window_overlay,
 };
 
 /// The traffic lights sit over the sidebar, so the navigation starts below them.
@@ -62,6 +62,9 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             p.hair,
             cx.is_reduced_motion(),
         ));
+    }
+    if let Some(preview) = &ui.switcher_preview {
+        layer.push(switcher::stage(preview, p.hair, cx.is_reduced_motion()));
     }
     rune_kit::root(window, layer)
 }

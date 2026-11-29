@@ -386,3 +386,37 @@ fn nothing_to_switch_to_commits_nothing() {
     hidden.press(start, false, true, offscreen);
     assert_eq!(hidden.command_up().command, switch(1, 10));
 }
+
+#[test]
+fn hovering_moves_selection_and_clicking_commits_immediately() {
+    let start = Instant::now();
+    // Closed or armed sessions ignore hover and click.
+    let mut closed = Switcher::default();
+    assert_eq!(
+        closed.hover(workspace(3), Some(SwitchWindowTarget::Slot(SlotId(40)))),
+        Outcome::default()
+    );
+    assert_eq!(
+        closed.click(workspace(3), Some(SwitchWindowTarget::Slot(SlotId(40)))),
+        Outcome::default()
+    );
+
+    let mut switcher = opened(start);
+    assert_eq!(selected_slot(&switcher), Some(20));
+    let hovered = switcher.hover(workspace(3), Some(SwitchWindowTarget::Slot(SlotId(40))));
+    assert!(hovered.changed && hovered.command.is_none());
+    assert_eq!(selected_slot(&switcher), Some(40));
+    // Re-hovering the same target is a no-op.
+    assert_eq!(
+        switcher.hover(workspace(3), Some(SwitchWindowTarget::Slot(SlotId(40)))),
+        Outcome::default()
+    );
+    // Hovering an empty workspace selects it.
+    assert!(switcher.hover(workspace(4), None).changed);
+    assert_eq!(switcher.selected(), Some((workspace(4), None)));
+    // Clicking a target closes the switcher and commits immediately.
+    let clicked = switcher.click(workspace(1), Some(SwitchWindowTarget::Slot(SlotId(30))));
+    assert!(clicked.changed);
+    assert_eq!(clicked.command, switch(1, 30));
+    assert!(!switcher.is_active());
+}
