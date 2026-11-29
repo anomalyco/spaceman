@@ -34,17 +34,22 @@ use crate::{
 };
 
 const ADVANCE_BEAT: Duration = Duration::from_millis(700);
+/// Wait briefly after Quit / Turn off before re-reading conflicts, so an app that quits
+/// asynchronously disappears once it actually exits rather than optimistically.
+const CONFLICT_RECHECK_BEAT: Duration = Duration::from_millis(450);
 
 pub struct Tour {
     pub flow: Flow,
-    /// What is on and would fight Spaceman, read as the permission step opens.
+    /// What is on and would fight Spaceman, read on Setup and Arrange.
     pub conflicts: Vec<Conflict>,
     /// The Arrange step's plan.
     pub board: Board,
     /// The Try it step's miniature desktop, and what is pressed on it.
     pub play: try_it::Play,
+    /// Concise notice shown on Arrange when Undo couldn't resize some windows back.
+    pub undo_notice: Option<String>,
     advance_at: Option<Instant>,
-    completed: bool,
+    recheck_conflicts_at: Option<Instant>,
     /// Arrange & start was pressed, so tiling runs with the plan applied.
     started: bool,
     /// The step the tour's side effects (reading conflicts, asking for the plan, listening
@@ -53,21 +58,27 @@ pub struct Tour {
     /// Hears the Try it step's shortcuts while it shows in a live window.
     #[cfg(target_os = "macos")]
     keys: Option<keys::Listener>,
+    /// Test-only override for onboarding persistence files, avoiding global app-support state.
+    #[cfg(test)]
+    state_dir: Option<std::path::PathBuf>,
 }
 
 impl Tour {
-    fn new(flow: Flow, completed: bool) -> Self {
+    fn new(flow: Flow) -> Self {
         Self {
             flow,
             conflicts: Vec::new(),
             board: Board::default(),
             play: try_it::Play::default(),
+            undo_notice: None,
             advance_at: None,
-            completed,
+            recheck_conflicts_at: None,
             started: false,
             synced: None,
             #[cfg(target_os = "macos")]
             keys: None,
+            #[cfg(test)]
+            state_dir: None,
         }
     }
 
@@ -77,12 +88,12 @@ impl Tour {
             accessibility,
             ..ui_setup_state(ui)
         };
-        Self::new(Flow::new(step, status, false), false)
+        Self::new(Flow::new(step, status, false))
     }
 
     pub fn manual(ui: &mut Ui) -> Self {
         look_up_demo_apps(ui);
-        Self::new(Flow::new(Step::Welcome, ui_setup_state(ui), true), true)
+        Self::new(Flow::new(Step::Welcome, ui_setup_state(ui), true))
     }
 
     /// Whether the key tap hears `mv`'s chord, so the window's own key events leave it alone.
@@ -114,9 +125,12 @@ impl Tour {
         if step == Step::Setup && asked && !accessibility {
             flow.on(Input::GrantAccessibility);
         }
-        let mut tour = Self::new(flow, false);
+        let mut tour = Self::new(flow);
         tour.board = Board::fixture_laptop();
         tour.started = step == Step::TryIt;
+        if step == Step::TryIt {
+            tour.play.sync_chords(&demo::chords(ui));
+        }
         // A scene shows the data it was given, not this Mac's.
         tour.synced = Some(step);
         for bundle_id in tour.board.bundle_ids() {
@@ -137,6 +151,7 @@ fn look_up_demo_apps(ui: &mut Ui) {
 pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
     let status = ui_setup_state(ui);
     let live = !ui.fixture;
+    let chords = demo::chords(ui);
     let Some(tour) = &mut ui.tour else {
         return false;
     };
@@ -152,15 +167,25 @@ pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
             effect = tour.flow.on(Input::Continue);
         }
     }
-    if status.accessibility && !tour.completed {
-        tour.completed = true;
+    let mut conflicts_changed = false;
+    if tour
+        .recheck_conflicts_at
+        .is_some_and(|at| at.elapsed() >= CONFLICT_RECHECK_BEAT)
+    {
+        tour.recheck_conflicts_at = None;
         if live {
-            flow::record_completion();
+            let refreshed = conflicts::current();
+            conflicts_changed = refreshed != tour.conflicts;
+            tour.conflicts = refreshed;
         }
     }
     apply(ui, effect);
     remember_step(ui, step_before);
     sync(ui);
+    let chords_synced = ui
+        .tour
+        .as_mut()
+        .is_some_and(|tour| tour.flow.step() == Step::TryIt && tour.play.sync_chords(&chords));
     let settled = settle_play(ui, tx);
     if let Some(at) = ui.tour.as_ref().and_then(|tour| tour.advance_at) {
         tx.wake_after(
@@ -169,8 +194,15 @@ pub fn poll(ui: &mut Ui, tx: &mut Tx) -> bool {
                 .max(Duration::from_millis(1)),
         );
     }
+    if let Some(at) = ui.tour.as_ref().and_then(|tour| tour.recheck_conflicts_at) {
+        tx.wake_after(
+            CONFLICT_RECHECK_BEAT
+                .saturating_sub(at.elapsed())
+                .max(Duration::from_millis(1)),
+        );
+    }
     let after = ui.tour.as_ref().map(|tour| tour.flow.view());
-    after.as_ref() != Some(&before) || settled
+    after.as_ref() != Some(&before) || settled || conflicts_changed || chords_synced
 }
 
 /// Lets a pressed key back up, a learned lesson's tick go and the Workspace HUD leave once
@@ -217,11 +249,26 @@ pub fn inventory(ui: &mut Ui, mut inventory: Inventory) -> bool {
     true
 }
 
+/// The worker reported that Undo couldn't resize `kept` windows back to their pre-arrangement
+/// frames; surface a concise notice on the Arrange step.
+pub fn undo_kept(ui: &mut Ui, kept: usize) -> bool {
+    let Some(tour) = &mut ui.tour else {
+        return false;
+    };
+    tour.undo_notice = spaceman::app::undo_partial_restore_message(kept);
+    tour.undo_notice.is_some()
+}
+
 /// A move's shortcut was pressed on the Try it step at `now` on the window's clock: its keys
 /// go down and the miniature desktop makes the move. `None` anywhere else.
 pub fn press(ui: &mut Ui, mv: Move, now: f64) -> Option<demo::Pressed> {
+    let chords = demo::chords(ui);
     match &mut ui.tour {
-        Some(tour) if tour.flow.step() == Step::TryIt => Some(tour.play.press(mv, now)),
+        Some(tour) if tour.flow.step() == Step::TryIt => {
+            let pressed = tour.play.press(mv, now);
+            tour.play.sync_chords(&chords);
+            Some(pressed)
+        }
         _ => None,
     }
 }
@@ -257,36 +304,62 @@ pub fn pressed(ui: &mut Ui, mv: Move, tx: &mut Tx) -> bool {
 /// and listens for the new chords at once, so they can be tried on the spot.
 pub fn set_modifier(ui: &mut Ui, modifier: Modifiers) {
     crate::panes::shortcuts::set_modifier(ui, modifier);
-    if !ui.fixture
-        && ui
-            .tour
-            .as_ref()
-            .is_some_and(|tour| tour.flow.step() == Step::TryIt)
+    let chords = demo::chords(ui);
+    if let Some(tour) = &mut ui.tour
+        && tour.flow.step() == Step::TryIt
     {
-        listen_on_try_it(ui, Step::TryIt);
+        tour.play.sync_chords(&chords);
+        if !ui.fixture {
+            listen_on_try_it(ui, Step::TryIt);
+        }
     }
 }
 
+/// Runs `attempt` on `conflicts[index]` and replaces `conflicts` with `refresh()` instead of
+/// optimistically deleting the row. Returns `Some(still_present)` when `index` existed.
+fn resolve_with(
+    conflicts: &mut Vec<Conflict>,
+    index: usize,
+    attempt: impl FnOnce(&Conflict) -> bool,
+    refresh: impl FnOnce() -> Vec<Conflict>,
+) -> Option<bool> {
+    let target = conflicts.get(index)?.clone();
+    let _ = attempt(&target);
+    *conflicts = refresh();
+    Some(conflicts.contains(&target))
+}
+
 /// The button on a conflict's row: turn the macOS feature off, or quit the other window
-/// manager. The row goes once that worked.
+/// manager. Live tours re-read `conflicts::current()` rather than removing the row
+/// optimistically, and re-check after a short beat if the conflict hasn't cleared yet.
 pub fn resolve(ui: &mut Ui, index: usize) {
     let live = !ui.fixture;
     let Some(tour) = &mut ui.tour else {
         return;
     };
-    let Some(conflict) = tour.conflicts.get(index) else {
+    if !live {
+        if index < tour.conflicts.len() {
+            tour.conflicts.remove(index);
+        }
         return;
-    };
-    if !live || conflicts::resolve(conflict) {
-        tour.conflicts.remove(index);
+    }
+    if resolve_with(
+        &mut tour.conflicts,
+        index,
+        conflicts::resolve,
+        conflicts::current,
+    ) == Some(true)
+    {
+        tour.recheck_conflicts_at = Some(Instant::now());
     }
 }
 
-/// Brings the tour's side effects in line with the step on screen: the permission step reads
+/// Brings the tour's side effects in line with the step on screen: Setup and Arrange read
 /// what is in the way, Arrange asks the worker for the open windows, and Try it listens for
 /// its shortcuts with the window kept above the tiles and the real hotkeys held off.
 fn sync(ui: &mut Ui) {
     let live = !ui.fixture;
+    let chords = demo::chords(ui);
     let Some(tour) = &mut ui.tour else {
         return;
     };
@@ -296,11 +369,18 @@ fn sync(ui: &mut Ui) {
     }
     tour.synced = Some(step);
     tour.board.drag = None;
+    if step != Step::Arrange {
+        tour.undo_notice = None;
+    }
+    if step == Step::TryIt {
+        tour.play.sync_chords(&chords);
+    }
     if !live {
         return;
     }
-    if step == Step::Setup {
+    if matches!(step, Step::Setup | Step::Arrange) {
         tour.conflicts = conflicts::current();
+        tour.recheck_conflicts_at = None;
     }
     listen_on_try_it(ui, step);
     if step == Step::Arrange {
@@ -336,14 +416,34 @@ pub fn dismiss(ui: &mut Ui) {
     input(ui, Input::Dismiss);
 }
 
+fn persist_step(_tour: &Tour, fixture: bool, step: Step) {
+    #[cfg(test)]
+    if let Some(dir) = &_tour.state_dir {
+        drop(flow::record_step_at(dir, step));
+        return;
+    }
+    if !fixture {
+        flow::record_step(step);
+    }
+}
+
+fn persist_completion(_tour: &Tour, fixture: bool) {
+    #[cfg(test)]
+    if let Some(dir) = &_tour.state_dir {
+        drop(flow::record_completion_at(dir));
+        return;
+    }
+    if !fixture {
+        flow::record_completion();
+    }
+}
+
 fn remember_step(ui: &Ui, before: Step) {
-    if !ui.fixture
-        && let Some(tour) = &ui.tour
+    if let Some(tour) = &ui.tour
         && !tour.flow.manual()
-        && !tour.completed
         && tour.flow.step() != before
     {
-        flow::record_step(tour.flow.step());
+        persist_step(tour, ui.fixture, tour.flow.step());
     }
 }
 
@@ -378,6 +478,7 @@ fn apply(ui: &mut Ui, effect: Effect) {
         Effect::Undo => {
             if let Some(tour) = &mut ui.tour {
                 tour.started = false;
+                tour.undo_notice = None;
                 tour.play = try_it::Play::default();
             }
             ui.undo_arrangement();
@@ -392,11 +493,14 @@ fn apply(ui: &mut Ui, effect: Effect) {
 /// and a `tile` rule for each built-in floating utility the plan tiles; no window is routed by
 /// rule, so a browser's or a terminal's next window opens where you are.
 fn arrange_and_start(ui: &mut Ui) {
+    let chords = demo::chords(ui);
     let Some(tour) = &mut ui.tour else {
         return;
     };
     tour.started = true;
+    tour.undo_notice = None;
     tour.play = try_it::Play::default();
+    tour.play.sync_chords(&chords);
     let arrangement = tour.board.plan.arrangement();
     let (floats, tiles) = tour
         .board
@@ -456,9 +560,7 @@ fn finish(ui: &mut Ui) {
         crate::host::float_setup_window(false);
         crate::host::set_shortcut_practice(false);
     }
-    if !ui.fixture {
-        flow::record_completion();
-    }
+    persist_completion(&tour, ui.fixture);
     if tour.flow.manual() {
         return;
     }

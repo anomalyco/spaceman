@@ -103,7 +103,13 @@ impl Paint {
         self.k.c.success.fg
     }
     pub fn warning(self) -> Color {
-        self.k.c.warning.fg
+        if self.k.dark {
+            self.k.c.warning.fg
+        } else {
+            // The theme's light `warning.fg` (#cb9f34) sits around 2.4:1 on light surfaces;
+            // amber step 11 (#ad5700) is the scale's AA ink (>= 4.8:1 on #fafafa and #ffffff).
+            rune_theme_opencode::scale("amber", false, 11)
+        }
     }
     pub fn danger(self) -> Color {
         self.k.c.danger.fg

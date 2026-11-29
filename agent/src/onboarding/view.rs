@@ -1,8 +1,7 @@
 //! The four-step Rune setup tour view: Welcome, Accessibility, Your workspaces, and Try it.
 
 use rune::{
-    Color, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row,
-    text,
+    Color, El, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, glyphs};
 
@@ -20,12 +19,6 @@ const LEAD: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
 const STEP_ENTER: Spring = Spring::new(0.3, 0.0);
 const STEP_EXIT: Spring = Spring::new(0.25, 0.0);
 
-static ACCESSIBILITY_ICON: Icon = Icon {
-    name: "spaceman-accessibility",
-    view: 16.0,
-    body: include_str!("../../assets/layout.svg"),
-};
-
 fn title_style(dark: bool) -> TextStyle {
     TextStyle::new(26.0, if dark { 540.0 } else { 600.0 })
         .lh(32.0)
@@ -39,7 +32,13 @@ pub fn overlay(ui: &Ui, p: Paint, still: bool) -> Option<El> {
     let step_body = match view.step {
         Step::Welcome => welcome(p),
         Step::Setup => setup(p, &view, &tour.conflicts),
-        Step::Arrange => workspaces(ui, p, &tour.board),
+        Step::Arrange => workspaces(
+            ui,
+            p,
+            &tour.board,
+            &tour.conflicts,
+            tour.undo_notice.as_deref(),
+        ),
         Step::TryIt => try_it::view(ui, p, &view, &tour.play, still),
     };
     let width = step_width(view.step);
@@ -132,8 +131,15 @@ fn primary_label(view: &View, nothing_to_arrange: bool) -> (&'static str, bool) 
 fn footer(p: Paint, view: &View, nothing_to_arrange: bool, width: f32) -> El {
     let (label, forward) = primary_label(view, nothing_to_arrange);
     let enabled = view.step != Step::Setup || view.ready;
+    // In light mode a dimmed Contrast button either stays a heavy grey pill or loses its white
+    // label; a disabled Neutral button reads unmistakably disabled while keeping the label crisp.
+    let variant = if enabled || p.k.dark {
+        ButtonVariant::Contrast
+    } else {
+        ButtonVariant::Neutral
+    };
     let mut btn = Button::new(label)
-        .variant(ButtonVariant::Contrast)
+        .variant(variant)
         .control_size(ControlSize::Large);
     if forward {
         btn = btn.label_with(move |font, ink| {
@@ -152,12 +158,17 @@ fn footer(p: Paint, view: &View, nothing_to_arrange: bool, width: f32) -> El {
             .key("tour-continue")
             .default_button()
     } else {
-        btn.disabled(true)
+        let disabled = btn
+            .disabled(true)
             .build(p.k)
             .px(12.0)
             .radius(p.k.radius.md)
-            .opacity(if p.k.dark { 0.3 } else { 1.0 })
-            .key("tour-continue")
+            .key("tour-continue");
+        if p.k.dark {
+            disabled.opacity(0.3)
+        } else {
+            disabled
+        }
     };
     let start = match view.step {
         Step::TryIt => Some(controls::quiet_button(
@@ -324,39 +335,13 @@ fn welcome_hero(p: Paint) -> El {
     )
 }
 
-/// The permission step asks for one thing. Under it, one quiet row for each thing that would
-/// fight Spaceman for the same windows and is really on; nothing when none is.
-fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
-    let waiting = view.accessibility == controls::PermissionControl::Waiting;
-    let access_desc = if view.ready {
-        (
-            "Moves windows and listens for Option shortcuts.".to_owned(),
-            p.muted(),
-        )
-    } else if waiting {
-        (spaceman::permission_guide::add_instructions(), p.warning())
-    } else {
-        (
-            "Needed to move windows and register Option shortcuts.".to_owned(),
-            p.muted(),
-        )
-    };
-    let access_kind = if view.ready {
-        ButtonKind::Secondary
-    } else {
-        ButtonKind::Primary
-    };
-    let access_row = controls::icon_row(
-        p,
-        "setup-accessibility",
-        &ACCESSIBILITY_ICON,
-        spaceman::permission_guide::list_name(),
-        Some(access_desc),
-        controls::permission_control(p, "setup-grant", view.accessibility, access_kind, |ui| {
-            input(ui, Input::GrantAccessibility);
-        }),
-    );
-    let conflict_rows: Vec<El> = conflicts
+/// One quiet row for each thing that would fight Spaceman for the same windows and is really on;
+/// nothing when none is.
+fn conflict_card(p: Paint, conflicts: &[Conflict]) -> Option<El> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let rows = conflicts
         .iter()
         .enumerate()
         .map(|(index, conflict)| {
@@ -375,6 +360,41 @@ fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
             )
         })
         .collect();
+    Some(controls::card(p, "conflict-card", rows))
+}
+
+/// The permission step asks for one thing. Under it, one quiet row for each thing that would
+/// fight Spaceman for the same windows and is really on; nothing when none is.
+fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
+    let waiting = view.accessibility == controls::PermissionControl::Waiting;
+    let access_desc = if view.ready {
+        (
+            "Moves windows and runs your shortcuts.".to_owned(),
+            p.muted(),
+        )
+    } else if waiting {
+        (spaceman::permission_guide::add_instructions(), p.warning())
+    } else {
+        (
+            "Needed to move windows and run your shortcuts.".to_owned(),
+            p.muted(),
+        )
+    };
+    let access_kind = if view.ready {
+        ButtonKind::Secondary
+    } else {
+        ButtonKind::Primary
+    };
+    let access_row = controls::icon_row(
+        p,
+        "setup-accessibility",
+        &rune_theme_opencode::icons::LOCK,
+        spaceman::permission_guide::list_name(),
+        Some(access_desc),
+        controls::permission_control(p, "setup-grant", view.accessibility, access_kind, |ui| {
+            input(ui, Input::GrantAccessibility);
+        }),
+    );
     col()
         .key("setup")
         .gap(24.0)
@@ -384,18 +404,29 @@ fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
                 .key("setup-cards")
                 .gap(12.0)
                 .child(controls::card(p, "setup-card", vec![access_row]))
-                .children(
-                    (!conflict_rows.is_empty())
-                        .then(|| controls::card(p, "conflict-card", conflict_rows)),
-                ),
+                .children(conflict_card(p, conflicts)),
         )
 }
 
-fn workspaces(ui: &Ui, p: Paint, board: &Board) -> El {
+fn workspaces(
+    ui: &Ui,
+    p: Paint,
+    board: &Board,
+    conflicts: &[Conflict],
+    undo_notice: Option<&str>,
+) -> El {
     col()
         .key("workspaces")
-        .gap(24.0)
+        .gap(20.0)
         .center()
         .child(title_block(p, "Your workspaces", None))
         .child(arrange::view(ui, p, board))
+        .children(undo_notice.map(|notice| {
+            text(notice)
+                .key("undo-notice")
+                .font(p.description())
+                .color(p.warning())
+                .align(rune::Align::Center)
+        }))
+        .children(conflict_card(p, conflicts).map(|card| card.w(WIDTH)))
 }

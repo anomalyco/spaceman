@@ -105,7 +105,7 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
                 p,
                 "accessibility",
                 spaceman::permission_guide::list_name(),
-                Some(("Required to move and resize windows".into(), c.warning.fg)),
+                Some(("Required to move and resize windows".into(), p.warning())),
                 controls::button(
                     p,
                     "grant",
@@ -132,7 +132,13 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
                     p,
                     "tiling",
                     "Automatic tiling",
-                    Some(("Requires Accessibility permission".into(), p.muted())),
+                    Some((
+                        format!(
+                            "Requires {} permission",
+                            spaceman::permission_guide::list_name()
+                        ),
+                        p.muted(),
+                    )),
                     controls::status_dot(c.border_strong),
                 )
             },
@@ -145,7 +151,7 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
                 true,
                 Some((
                     "Waiting for approval in System Settings › Login Items".to_owned(),
-                    c.warning.fg,
+                    p.warning(),
                 )),
             ),
             UiLaunchAtLogin::Failed(error) => (false, Some((error.clone(), c.danger.fg))),

@@ -369,6 +369,8 @@ pub struct UiNews {
     pub switcher: Option<UiSwitcherState>,
     /// The open windows the setup tour asked for, title-free.
     pub inventory: Option<Inventory>,
+    /// Windows whose original size Undo couldn't restore.
+    pub undo_kept: Option<usize>,
     pub config_changed: bool,
 }
 
@@ -381,6 +383,7 @@ struct SharedState {
     pending_window_overlay: Option<UiWindowOverlayNews>,
     pending_switcher: Option<UiSwitcherState>,
     pending_inventory: Option<Inventory>,
+    pending_undo_kept: Option<usize>,
     /// The Desk Switcher's latest view; read on demand, so publishing it wakes nothing.
     switcher: Option<UiSwitcherSnapshot>,
     config_changed: bool,
@@ -416,6 +419,7 @@ impl UiBridge {
             || shared.pending_window_overlay.is_some()
             || shared.pending_switcher.is_some()
             || shared.pending_inventory.is_some()
+            || shared.pending_undo_kept.is_some()
             || shared.config_changed;
         shared.waker = Some(Arc::clone(&waker));
         drop(shared);
@@ -437,6 +441,7 @@ impl UiBridge {
             window_overlay: shared.pending_window_overlay.take(),
             switcher: shared.pending_switcher.take(),
             inventory: shared.pending_inventory.take(),
+            undo_kept: shared.pending_undo_kept.take(),
             config_changed: std::mem::take(&mut shared.config_changed),
         }
     }
@@ -533,6 +538,20 @@ impl UiBridge {
         }
     }
 
+    pub(super) fn publish_undo_kept(&self, kept: usize) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_undo_kept = Some(kept);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
     pub(super) fn publish(&self, snapshot: UiAgentSnapshot, config_changed: bool) {
         let waker = {
             let mut shared = self
@@ -598,6 +617,7 @@ mod tests {
                 window_overlay: None,
                 switcher: None,
                 inventory: None,
+                undo_kept: None,
                 config_changed: false,
             }
         );
@@ -618,6 +638,7 @@ mod tests {
                 window_overlay: None,
                 switcher: None,
                 inventory: None,
+                undo_kept: None,
                 config_changed: true,
             }
         );
@@ -638,6 +659,7 @@ mod tests {
                 window_overlay: None,
                 switcher: None,
                 inventory: None,
+                undo_kept: None,
                 config_changed: false,
             }
         );
@@ -653,6 +675,7 @@ mod tests {
                 window_overlay: None,
                 switcher: None,
                 inventory: None,
+                undo_kept: None,
                 config_changed: false,
             }
         );

@@ -564,6 +564,9 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     if let Some(inventory) = news.inventory {
         changed |= onboarding::inventory(ui, inventory);
     }
+    if let Some(kept) = news.undo_kept {
+        changed |= onboarding::undo_kept(ui, kept);
+    }
     if news.config_changed {
         changed |= ui.on_config_changed();
     } else if ui.doc.reload_pending() && ui.drag.is_none() {

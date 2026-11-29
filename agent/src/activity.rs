@@ -351,7 +351,10 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
             (active, p.success())
         }
         Some(agent) if !agent.accessibility => (
-            "Paused · Accessibility permission required".into(),
+            format!(
+                "Paused · {} permission required",
+                spaceman::permission_guide::list_name()
+            ),
             p.warning(),
         ),
         Some(_) => ("Paused · Parked windows restored".into(), p.muted()),

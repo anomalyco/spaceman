@@ -574,7 +574,7 @@ fn strip(ui: &Ui, p: Paint, board: &Board, geometry: &Geometry, aimed: bool) -> 
         // One window or none: say so where the Floating line would be.
         return Some(
             line.child(
-                text("Nothing to arrange yet. New windows tile on the workspace you're on.")
+                text("Nothing to arrange yet. New windows tile on the workspace you\u{2019}re on.")
                     .key("starter")
                     .font(p.row_title())
                     .color(p.muted()),

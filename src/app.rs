@@ -69,6 +69,7 @@ mod window_overlay;
 mod worker;
 
 pub use app_loop::{MainThreadAgent, TickOutcome};
+pub use arrange::undo_partial_restore_message;
 pub use bridge::{
     HUD_MAX_DISPLAYS, HUD_MAX_FLOATING, HUD_MAX_TILES, HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT,
     UiAction, UiAgentSnapshot, UiBridge, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout,
@@ -607,6 +608,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     })
     .map_err(|error| format!("failed to install app signal handler: {error}"))?;
     let cancelled = Arc::new(AtomicBool::new(false));
+    let bridge = UiBridge::new(actions_sender.clone());
     spawn_worker(
         worker_commands,
         worker_results,
@@ -615,8 +617,8 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
         parked,
         config,
         workspace_state,
+        bridge.clone(),
     );
-    let bridge = UiBridge::new(actions_sender.clone());
     Ok((
         PreparedAgent {
             actions,

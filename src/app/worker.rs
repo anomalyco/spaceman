@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_worker(
     commands: Receiver<WorkerCommand>,
     results: Sender<WorkerResult>,
@@ -8,6 +9,7 @@ pub(super) fn spawn_worker(
     parked: HashMap<crate::PhysicalWindowId, crate::Rect>,
     config: Config,
     workspace_state: Option<crate::workspace::WorkspaceState>,
+    bridge: UiBridge,
 ) {
     thread::spawn(move || {
         let mut config_stamp = crate::config::modified();
@@ -50,6 +52,12 @@ pub(super) fn spawn_worker(
             else {
                 return;
             };
+            if let Some(kept) = runtime.take_undo_kept()
+                && let Some(message) = arrange::undo_partial_restore_message(kept)
+            {
+                bridge.publish_toast(UiHudToast::paused(message));
+                bridge.publish_undo_kept(kept);
+            }
             let elapsed = started.elapsed();
             if elapsed >= SLOW_WORKER_COMMAND {
                 log_event!(

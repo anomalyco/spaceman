@@ -9,6 +9,16 @@ use crate::onboarding_plan::{ArrangedSlot, Arrangement, Inventory, Lane, OpenWin
 
 use super::*;
 
+/// Concise notice when Undo restored parked windows but some windows kept their tiled size.
+#[must_use]
+pub fn undo_partial_restore_message(kept: usize) -> Option<String> {
+    match kept {
+        0 => None,
+        1 => Some("1 window kept its tiled size".to_owned()),
+        count => Some(format!("{count} windows kept their tiled size")),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ArrangeState {
     /// Where the arrangement sends windows no workspace owns yet, until the cycle that adopts
@@ -18,6 +28,8 @@ pub(super) struct ArrangeState {
     floats: HashSet<crate::PhysicalWindowId>,
     /// Each window's frame before the last arrangement, for Undo.
     undo: HashMap<crate::PhysicalWindowId, crate::Rect>,
+    /// How many windows couldn't be resized back on the last Undo (`Some` only when > 0).
+    undo_kept: Option<usize>,
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
@@ -253,6 +265,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .count();
         if kept > 0 {
             log_event!("undo arrangement: {kept} window(s) kept their tiled size");
+            self.arranging.undo_kept = Some(kept);
         }
         for (window, _) in &windows {
             if let Some(owner) = self.workspaces.workspace_of_any(window) {
@@ -261,5 +274,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.flush_workspace_state();
         self.restored(failed)
+    }
+
+    /// Takes the count of windows whose original size Undo couldn't restore, once.
+    pub(super) fn take_undo_kept(&mut self) -> Option<usize> {
+        self.arranging.undo_kept.take()
     }
 }

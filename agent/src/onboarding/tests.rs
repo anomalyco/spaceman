@@ -572,3 +572,153 @@ fn tiling_a_built_in_float_on_the_board_saves_a_tile_rule() {
         .collect();
     assert_eq!(added, [(Some(STICKIES.to_owned()), Place::Tile)]);
 }
+
+#[test]
+fn granting_accessibility_does_not_complete_tour_before_arrange() {
+    use rune::{Env, Runtime};
+
+    let dir = temp_dir("grant-before-arrange");
+    assert_eq!(launch_step_at(&dir, false), Some(Step::Welcome));
+
+    let mut ui = crate::playground::blank_fixture();
+    super::tour_scene(&mut ui, Step::Welcome, false, false);
+    ui.tour.as_mut().unwrap().state_dir = Some(dir.clone());
+
+    // Step from Welcome to Setup: records "setup".
+    super::input(&mut ui, Input::Continue);
+    assert_eq!(ui.tour.as_ref().unwrap().flow.step(), Step::Setup);
+    assert_eq!(saved_step_at(&dir), Some(Step::Setup));
+
+    // Grant Accessibility and run poll(): must NOT record completion before Arrange.
+    ui.agent.as_mut().unwrap().accessibility = true;
+    let mut rt = Runtime::new(ui, crate::view::view, (920.0, 660.0), Env::new(true, 2.0));
+    rt.update_if(|ui, tx| {
+        super::poll(ui, tx);
+        false
+    });
+    assert!(
+        !completion_recorded_at(&dir),
+        "granting Accessibility must not mark onboarding complete before Arrange"
+    );
+    // Quitting immediately after grant still resumes onto Arrange on relaunch.
+    let resumed_from_setup = launch_step_at(&dir, true).expect("tour must still resume");
+    assert_eq!(
+        Flow::new(resumed_from_setup, state(true, false), false).step(),
+        Step::Arrange
+    );
+
+    // Advance onto Arrange, then drop/quit the tour before clicking Arrange & start or Skip.
+    rt.update_if(|ui, _| {
+        super::input(ui, Input::Continue);
+        assert_eq!(ui.tour.as_ref().unwrap().flow.step(), Step::Arrange);
+        ui.tour = None;
+        false
+    });
+    assert!(!completion_recorded_at(&dir));
+    assert_eq!(
+        launch_step_at(&dir, true),
+        Some(Step::Arrange),
+        "dropping the tour on Arrange must resume on Arrange next launch"
+    );
+
+    // Finishing the tour (Skip or Done) is what records completion.
+    let mut ui = crate::playground::blank_fixture();
+    super::tour_scene(&mut ui, Step::Arrange, true, false);
+    ui.tour.as_mut().unwrap().state_dir = Some(dir.clone());
+    super::input(&mut ui, Input::Skip);
+    assert!(completion_recorded_at(&dir));
+    assert_eq!(launch_step_at(&dir, true), None);
+
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
+fn light_mode_warning_ink_passes_wcag_aa_contrast() {
+    fn luminance(color: rune::Color) -> f64 {
+        let linear = |channel: f32| {
+            let v = f64::from(channel);
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+    fn contrast(a: rune::Color, b: rune::Color) -> f64 {
+        let (l1, l2) = (luminance(a), luminance(b));
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    let light = crate::controls::Paint::new(false, 2.0);
+    let fg = light.warning();
+    let on_card = contrast(fg, light.k.c.bg_base);
+    let on_page = contrast(fg, light.k.c.bg_deep);
+    assert!(on_card >= 4.5, "warning on light card: {on_card:.2}:1");
+    assert!(on_page >= 4.5, "warning on light page: {on_page:.2}:1");
+}
+
+#[test]
+fn conflict_resolution_re_reads_actual_state_and_edge_tiling_checks_all_switches() {
+    use super::conflicts::edge_tiling_on;
+
+    // Edge tiling is active if any of the three macOS 15+ switches is unset (default on) or true.
+    assert!(edge_tiling_on([None, None, None]));
+    assert!(edge_tiling_on([Some(false), None, Some(false)]));
+    assert!(edge_tiling_on([Some(false), Some(false), Some(true)]));
+    assert!(!edge_tiling_on([Some(false), Some(false), Some(false)]));
+
+    // A refused quit or ignored defaults write must NOT optimistically delete the row.
+    let mut conflicts = vec![
+        Conflict::StageManager,
+        Conflict::WindowManager("AeroSpace".into()),
+    ];
+    let still_present = super::resolve_with(
+        &mut conflicts,
+        1,
+        |_| true,
+        || {
+            vec![
+                Conflict::StageManager,
+                Conflict::WindowManager("AeroSpace".into()),
+            ]
+        },
+    );
+    assert_eq!(still_present, Some(true));
+    assert_eq!(conflicts.len(), 2);
+
+    // Once re-reading shows it cleared, the row disappears.
+    let still_present = super::resolve_with(
+        &mut conflicts,
+        0,
+        |_| true,
+        || vec![Conflict::WindowManager("AeroSpace".into())],
+    );
+    assert_eq!(still_present, Some(false));
+    assert_eq!(conflicts, vec![Conflict::WindowManager("AeroSpace".into())]);
+}
+
+#[test]
+fn undo_partial_restore_notice_surfaces_on_arrange_and_clears_on_rearrange() {
+    let mut ui = crate::playground::blank_fixture();
+    super::tour_scene(&mut ui, Step::Arrange, true, false);
+    assert!(!super::undo_kept(&mut ui, 0));
+    assert_eq!(ui.tour.as_ref().unwrap().undo_notice, None);
+
+    assert!(super::undo_kept(&mut ui, 2));
+    assert_eq!(
+        ui.tour.as_ref().unwrap().undo_notice.as_deref(),
+        Some("2 windows kept their tiled size")
+    );
+    // Renders cleanly on Arrange alongside conflicts in both themes.
+    ui.tour.as_mut().unwrap().conflicts = vec![Conflict::EdgeTiling];
+    for dark in [true, false] {
+        let p = crate::controls::Paint::new(dark, 2.0);
+        assert!(super::overlay(&ui, p, false).is_some());
+    }
+
+    // Arranging again clears the previous notice.
+    super::input(&mut ui, Input::Continue);
+    assert_eq!(ui.tour.as_ref().unwrap().undo_notice, None);
+}
