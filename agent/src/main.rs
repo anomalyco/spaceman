@@ -730,6 +730,9 @@ pub(crate) fn live_app(
         switcher::SwitcherAction::Commit(selection) => {
             switcher_bridge.send(UiAction::SwitcherCommit(selection));
         }
+        switcher::SwitcherAction::Drop(drop) => {
+            switcher_bridge.send(UiAction::SwitcherDrop(drop));
+        }
     });
     let switcher_driver = switcher::install(&mut app, initial_command_tab, &switcher_send);
     let hud_sink = Arc::new(hud::LiveHudSink::new(hud_bridge, app.handle()));

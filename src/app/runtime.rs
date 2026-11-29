@@ -283,6 +283,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 target,
                 to,
             } => self.switcher_bring(workspace, target, to, outputs, cancelled, origin),
+            WorkerAction::SwitcherPlace(place) => self.switcher_place(place, outputs, cancelled),
             WorkerAction::WorkspaceBackAndForth => {
                 self.workspace_back_and_forth(outputs, cancelled)
             }

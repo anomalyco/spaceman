@@ -6,8 +6,8 @@ use crate::{
 };
 
 use super::{
-    Action, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState, UiWindowOverlay,
-    WindowOverlayCommand, WorkerAction,
+    Action, UiSwitcherDrop, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState,
+    UiWindowOverlay, WindowOverlayCommand, WorkerAction,
 };
 
 /// Normalized preview coordinate space for HUD split rectangles.
@@ -73,6 +73,8 @@ pub enum UiAction {
     SwitcherHover(UiSwitcherSelection),
     /// Pointer clicked a target inside the Desk Switcher overlay.
     SwitcherCommit(UiSwitcherSelection),
+    /// Pointer dropped a window on a workspace or its float shelf inside the Desk Switcher.
+    SwitcherDrop(UiSwitcherDrop),
 }
 
 impl From<UiAction> for Action {
@@ -102,6 +104,7 @@ impl From<UiAction> for Action {
             UiAction::WindowOverlay(command) => Self::Worker(WorkerAction::WindowOverlay(command)),
             UiAction::SwitcherHover(selection) => Self::SwitcherHover(selection),
             UiAction::SwitcherCommit(selection) => Self::SwitcherCommit(selection),
+            UiAction::SwitcherDrop(drop) => Self::SwitcherDrop(drop),
         }
     }
 }

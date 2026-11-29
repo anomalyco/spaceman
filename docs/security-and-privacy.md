@@ -22,7 +22,7 @@ With `[labs] command_tab = true` the Option key tap also notes Command coming up
 switcher session. The switcher adds one active tap at `kCGHIDEventTap`, created off and turned on
 only while the switcher is on screen, never while you type: it reads virtual key codes and the
 Shift flag, never characters, and swallows only the switcher's own keys (`Tab`, `Esc`, backtick,
-arrows, `H`/`J`/`K`/`L`, `1`-`9`, `M`, `Q`). `Q` and `Shift+H` ask the selected window's
+arrows, `H`/`J`/`K`/`L`, `1`-`9`, `D`, `F`, `M`, `Q`). `Q` and `Shift+H` ask the selected window's
 app to quit or hide through `NSRunningApplication`, as `⌘Q` and `⌘H` in it would.
 
 The permission is broad because macOS grants Accessibility at application scope. Spaceman limits its

@@ -249,23 +249,36 @@ selected window. While it is open:
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `⇧Tab` | Next or previous window, most recent first |
-| backtick | Only the current workspace's windows, or every window again |
+| `Tab` / `⇧Tab` | Next or previous app, most recent first, at its most recent window |
+| backtick / `⇧` backtick | Next or previous window of the selected app |
 | `←` `→` or `H` `L` | The previous or next workspace (an empty one switches with no window to focus) |
-| `↑` `↓` or `K` `J` | The previous or next window on the selected workspace |
+| `↓` or `J` | Into the desk tray, then the next window on the selected workspace |
+| `↑` or `K` | Back up to the app row |
 | `1`-`9` | That workspace |
+| `D` | Only the current workspace's windows, or every window again |
 | `M` | Bring the selected window to the current workspace and focus it there |
+| `F` | Float the selected window, or tile it again, where it is (its workspace must be on screen) |
 | `Q` / `⇧H` | Quit or hide the selected window's app |
 | `Esc` | Close without switching |
 
-The centered obsidian Desk Switcher panel shows every workspace as a miniature desk card (grouped
-into `Display 1`, `Display 2`, … rows when multiple displays hold windows), with app icons in
+The switcher is two obsidian pills. The top one holds one icon per app in the order you last used
+them, dots under an app with more than one window, and a lit pedestal tinted from the app's icon
+that springs to the selected app, its name beneath (`Calculator · Floating`). The desk tray below
+shows every workspace as a miniature desk (side by side, or stacked under `Display 1`, `Display 2`,
+… labels when several displays hold windows, portrait displays drawn upright), with app icons in
 each tile's real layout geometry, a stacked deck for multi-window Fullscreen Layout workspaces,
-and floating / Scratchpad window chips tucked beneath their desk card. A focus ring springs to the
-selected tile, chip or workspace as you press keys or move the pointer; clicking any tile, chip or
-workspace switches straight to it without stealing focus, and the Workspace HUD hands off cleanly
-once the switcher closes. The panel shows only app icons and app names, never window titles, and
-fades in place under Reduce Motion.
+and a recessed Float Shelf of floating / Scratchpad window chips under a desk that has them. The
+tray rests dimmed while you flick through apps and wakes under the pointer, on `↓`, or while you
+drag. A focus ring springs to the selected tile, chip or workspace, and the selected app's other
+windows glow. Clicking any app, tile, chip or workspace switches straight to it without stealing
+focus, and the Workspace HUD hands off cleanly once the switcher closes.
+
+Drag a tile, a float chip or an app icon onto a desk to move that window there, or onto a Float
+Shelf or the `Float` drop each desk shows while you drag to float it there; dropping a float on a
+desk tiles it. A ghost beside the pointer names the app and where it would land, the target lights
+up, and the switcher stays open with the moved window still selected; floating or tiling needs the
+window's own workspace or the target on screen. The switcher shows only app icons and app names,
+never window titles, and fades in place under Reduce Motion.
 
 `⌘Tab` keeps working while another app holds Secure Input (a password field), since macOS
 delivers `⌘` chords then; the keys in the table other than `Tab` need Secure Input off. The keys

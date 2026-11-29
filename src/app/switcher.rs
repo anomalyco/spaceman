@@ -14,6 +14,9 @@ pub struct UiSwitcherSnapshot {
     pub active: Option<UiSwitcherWindow>,
     /// Managed windows across every workspace, most recently focused first.
     pub recent: Vec<UiSwitcherWindow>,
+    /// The workspaces' windows never focused yet, display by display in the cards' order: the
+    /// switcher can go to them too.
+    pub unvisited: Vec<UiSwitcherWindow>,
     /// Each display's row of workspaces, as the Workspace HUD lists them.
     pub displays: Vec<UiSwitcherDisplay>,
 }
@@ -37,8 +40,31 @@ pub struct UiSwitcherState {
     pub selected: Option<UiSwitcherSelection>,
     /// The grave key's filter is on: only the current workspace's windows.
     pub current_only: bool,
+    /// The keyboard moved into the desk tray (`←/→`, `↓`, a digit or a drop), so it shows at
+    /// full strength.
+    pub in_desks: bool,
+    /// The app row: each app once, in the session's order, with its windows most recent first.
+    pub apps: Vec<UiSwitcherApp>,
     /// The snapshot the session chooses from.
     pub snapshot: UiSwitcherSnapshot,
+}
+
+/// A window dropped in the open switcher: onto `to`'s desk (`float: Some(false)`, tiled there)
+/// or its float shelf (`Some(true)`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UiSwitcherDrop {
+    pub workspace: WorkspaceId,
+    pub target: SwitchWindowTarget,
+    pub to: WorkspaceId,
+    pub float: Option<bool>,
+}
+
+/// One app in the switcher's row. Never a title.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiSwitcherApp {
+    pub bundle: Option<String>,
+    /// Its windows, most recent first.
+    pub windows: Vec<UiSwitcherSelection>,
 }
 
 /// A workspace and, unless it has none, the window on it.
@@ -54,6 +80,8 @@ pub struct UiSwitcherWindow {
     pub workspace: WorkspaceId,
     pub target: SwitchWindowTarget,
     pub bundle: Option<String>,
+    /// Its window number, which a move or float keeps.
+    pub window: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,6 +108,8 @@ pub struct UiSwitcherWorkspace {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiSwitcherTile {
     pub tile: UiHudTile,
+    /// The window number of the slot's window, when it has one.
+    pub window: Option<u32>,
     /// Its place in [`UiSwitcherSnapshot::recent`], 0 being the most recent.
     pub rank: Option<usize>,
     pub active: bool,
@@ -203,6 +233,52 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.switch_target(to, target, outputs, cancelled, origin)
     }
 
+    /// A drop in the open `⌘Tab` switcher, or its `F`: puts the window `target` names on
+    /// `workspace` onto `to`, floating (`Some(true)`), tiled (`Some(false)`) or as it is,
+    /// without switching. Floating and tiling happen where the window is on screen: before
+    /// the move when its own workspace shows, after it otherwise, and not at all (nothing
+    /// moves) when neither shows.
+    pub(super) fn switcher_place(
+        &mut self,
+        place: UiSwitcherDrop,
+        outputs: macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> Result<CycleStatus, String> {
+        let UiSwitcherDrop {
+            workspace,
+            target,
+            to,
+            float,
+        } = place;
+        let window = self
+            .switch_target_window(workspace, target)
+            .ok_or_else(|| format!("Workspace {workspace} has no {target}"))?;
+        let floating = self.workspaces.floating_workspace_of(&window).is_some();
+        let toggle = float.is_some_and(|float| float != floating);
+        let moves = to != workspace;
+        let here = self.is_visible(workspace, &outputs);
+        if toggle && !here && !self.is_visible(to, &outputs) {
+            return Err(format!(
+                "Workspace {to} is not on screen, so its windows cannot float or tile from here"
+            ));
+        }
+        let mut status = None;
+        if toggle && (!moves || here) {
+            status = Some(self.toggle_float_window(window.clone(), outputs.clone(), cancelled)?);
+            if moves {
+                status = Some(self.move_window(window, to, outputs.clone(), cancelled)?);
+            }
+        } else {
+            if moves {
+                status = Some(self.move_window(window.clone(), to, outputs.clone(), cancelled)?);
+            }
+            if toggle {
+                status = Some(self.toggle_float_window(window, outputs.clone(), cancelled)?);
+            }
+        }
+        Ok(status.unwrap_or_else(|| self.status(0, &outputs)))
+    }
+
     /// The Desk Switcher's snapshot: the history and every display's workspace cards.
     pub(super) fn switcher_snapshot(&self, outputs: &macos::DisplayOutputs) -> UiSwitcherSnapshot {
         let mru = self.focus.mru();
@@ -213,7 +289,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .any(|resolved| resolved.workspace == entry.workspace)
         });
         let active = front.map(|entry| &entry.identity);
-        let displays = self
+        let displays: Vec<UiSwitcherDisplay> = self
             .hud_for(WorkspaceId::ONE, UiHudKind::Workspace, None, outputs)
             .displays
             .into_iter()
@@ -234,6 +310,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .entries()
                 .map(|entry| self.switcher_window(entry))
                 .collect(),
+            unvisited: self.unvisited_windows(&displays),
             displays,
         }
     }
@@ -243,7 +320,46 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             workspace: entry.workspace,
             target: entry.identity.target(),
             bundle: self.bundle_id(&entry.window.app).map(str::to_owned),
+            window: entry.window.window_id,
         }
+    }
+
+    /// Every window the cards show that the history has no place for yet.
+    fn unvisited_windows(&self, displays: &[UiSwitcherDisplay]) -> Vec<UiSwitcherWindow> {
+        let mut unvisited = Vec::new();
+        for layout in displays.iter().flat_map(|display| &display.workspaces) {
+            let workspace = layout.workspace;
+            let tiles = layout
+                .tiles
+                .iter()
+                .filter(|tile| tile.rank.is_none())
+                .filter_map(|tile| {
+                    let target = SwitchWindowTarget::Slot(crate::SlotId(tile.tile.key));
+                    Some((target, tile.window?, tile.tile.bundle.clone()))
+                });
+            let floats = layout
+                .floating
+                .iter()
+                .filter(|float| float.rank.is_none())
+                .map(|float| {
+                    let target = SwitchWindowTarget::Window(float.window_id);
+                    (target, float.window_id, float.bundle.clone())
+                });
+            for (target, window, bundle) in tiles.chain(floats) {
+                let seen = unvisited
+                    .iter()
+                    .any(|known: &UiSwitcherWindow| known.window == window);
+                if !seen {
+                    unvisited.push(UiSwitcherWindow {
+                        workspace,
+                        target,
+                        bundle,
+                        window,
+                    });
+                }
+            }
+        }
+        unvisited
     }
 
     fn switcher_workspace(
@@ -261,9 +377,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     workspace,
                     slot: crate::SlotId(tile.key),
                 };
+                let window = self
+                    .switch_target_window(
+                        workspace,
+                        SwitchWindowTarget::Slot(crate::SlotId(tile.key)),
+                    )
+                    .map(|window| window.window_id);
                 UiSwitcherTile {
                     rank: mru.rank(&identity),
                     active: active == Some(&identity),
+                    window,
                     tile,
                 }
             })

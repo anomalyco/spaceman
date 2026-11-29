@@ -1,6 +1,7 @@
-//! Playground & headless `--snap` scenes for the Desk Switcher: renders the real switcher stage
-//! over a mock desktop of light and dark windows so contrast, glass rim, concentric radii, layout
-//! density and focus ring legibility can be verified visually via `scripts/snap-set.sh`.
+//! Playground & headless `--snap` scenes for the Desk Switcher: renders the real Two Pills
+//! stage over a mock desktop of light and dark windows so contrast, glass rims, concentric
+//! radii, layout density, the pedestal, focus ring and drag feedback can be verified visually
+//! via `scripts/snap-set.sh`.
 
 use std::collections::HashMap;
 
@@ -8,16 +9,19 @@ use rune::{El, col, el, oklch, row};
 use spaceman::{
     Rect, SlotId, WorkspaceId,
     app::{
-        HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT, UiHudTile, UiSwitcherDisplay, UiSwitcherFloat,
-        UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState, UiSwitcherTile, UiSwitcherWindow,
-        UiSwitcherWorkspace,
+        HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT, UiHudTile, UiSwitcherApp, UiSwitcherDisplay,
+        UiSwitcherFloat, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState, UiSwitcherTile,
+        UiSwitcherWindow, UiSwitcherWorkspace,
     },
     window_mru::SwitchWindowTarget,
 };
 
 use super::{
     cards::{StageView, render_stage},
+    drag::{DragSource, DragState},
+    layout::DropTarget,
     look,
+    pill::StageLayout,
 };
 use crate::{
     Pane, Ui, apps,
@@ -43,18 +47,127 @@ pub struct SwitcherPreview {
     state: UiSwitcherState,
     icons: Icons,
     names: HashMap<String, String>,
+    tints: HashMap<String, [f32; 3]>,
+    drag: Option<DragState>,
 }
 
 impl SwitcherPreview {
-    fn new(state: UiSwitcherState) -> Self {
+    /// The session's app row and the rest of the state, as the agent loop publishes them.
+    fn new(snapshot: UiSwitcherSnapshot, selected: UiSwitcherSelection) -> Self {
+        let snapshot = with_unvisited(snapshot);
+        let state = UiSwitcherState {
+            open: true,
+            selected: Some(selected),
+            current_only: false,
+            in_desks: false,
+            apps: apps_of(&snapshot, None),
+            snapshot,
+        };
         let mut catalog = apps::Catalog::default();
         let (icons, names) = catalog.icons_and_names(super::bundles(&state.snapshot));
+        let tints = catalog.tints(super::bundles(&state.snapshot));
         Self {
             state,
             icons,
             names,
+            tints,
+            drag: None,
         }
     }
+
+    /// Holds a drag of `selection` at `target`'s centre: a desk screen or its Float pill.
+    fn dragging(mut self, selection: UiSwitcherSelection, target: DropTarget) -> Self {
+        let stage = StageLayout::build(&self.state, 0.5);
+        let card = stage
+            .canvas
+            .cards()
+            .find(|card| card.workspace == target.workspace());
+        let point = card.map_or((0.0, 0.0), |card| {
+            let [x, y, w, h] = match target {
+                DropTarget::Desk(_) => card.screen,
+                DropTarget::Float(_) => card.shelf.unwrap_or(card.float_drop),
+            };
+            let (cx, cy) = stage.canvas_origin;
+            (cx + x + w * 0.62, cy - look::TRAY_LIFT + y + h * 0.58)
+        });
+        let bundle = self
+            .state
+            .apps
+            .iter()
+            .find(|app| app.windows.contains(&selection))
+            .and_then(|app| app.bundle.clone());
+        self.drag = Some(DragState::fixture(
+            DragSource::of(&self.state, selection, bundle),
+            point,
+            Some(target),
+        ));
+        self
+    }
+}
+
+/// Appends every tile and float the history has no place for, as the worker does.
+fn with_unvisited(mut snapshot: UiSwitcherSnapshot) -> UiSwitcherSnapshot {
+    for ws in snapshot
+        .displays
+        .iter()
+        .flat_map(|display| &display.workspaces)
+    {
+        let tiles = ws
+            .tiles
+            .iter()
+            .filter(|tile| tile.rank.is_none())
+            .map(|tile| {
+                (
+                    SwitchWindowTarget::Slot(SlotId(tile.tile.key)),
+                    tile.window.unwrap_or_default(),
+                    tile.tile.bundle.clone(),
+                )
+            });
+        let floats = ws
+            .floating
+            .iter()
+            .filter(|float| float.rank.is_none())
+            .map(|float| {
+                (
+                    SwitchWindowTarget::Window(float.window_id),
+                    float.window_id,
+                    float.bundle.clone(),
+                )
+            });
+        for (target, window, bundle) in tiles.chain(floats) {
+            snapshot.unvisited.push(UiSwitcherWindow {
+                workspace: ws.workspace,
+                target,
+                bundle,
+                window,
+            });
+        }
+    }
+    snapshot
+}
+
+/// The app row the session would show: windows grouped by app in order of their most recent
+/// one, only `only`'s when the `D` filter is on.
+fn apps_of(snapshot: &UiSwitcherSnapshot, only: Option<WorkspaceId>) -> Vec<UiSwitcherApp> {
+    let mut apps: Vec<UiSwitcherApp> = Vec::new();
+    let windows = snapshot.recent.iter().chain(&snapshot.unvisited);
+    for window in windows.filter(|window| only.is_none_or(|ws| window.workspace == ws)) {
+        let selection = UiSwitcherSelection {
+            workspace: window.workspace,
+            target: Some(window.target),
+        };
+        match apps
+            .iter_mut()
+            .find(|app| window.bundle.is_some() && app.bundle == window.bundle)
+        {
+            Some(app) => app.windows.push(selection),
+            None => apps.push(UiSwitcherApp {
+                bundle: window.bundle.clone(),
+                windows: vec![selection],
+            }),
+        }
+    }
+    apps
 }
 
 fn ws(number: u8) -> WorkspaceId {
@@ -74,6 +187,20 @@ fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
     }
 }
 
+fn slot(workspace: WorkspaceId, key: u64) -> UiSwitcherSelection {
+    UiSwitcherSelection {
+        workspace,
+        target: Some(SwitchWindowTarget::Slot(SlotId(key))),
+    }
+}
+
+fn floating(workspace: WorkspaceId, window_id: u32) -> UiSwitcherSelection {
+    UiSwitcherSelection {
+        workspace,
+        target: Some(SwitchWindowTarget::Window(window_id)),
+    }
+}
+
 fn tile(
     key: u64,
     bundle: &str,
@@ -87,6 +214,7 @@ fn tile(
             rect: rect(frame.0, frame.1, frame.2, frame.3),
             bundle: Some(bundle.to_owned()),
         },
+        window: u32::try_from(key).ok(),
         rank,
         active,
     }
@@ -101,11 +229,12 @@ fn float_win(window_id: u32, bundle: &str, rank: Option<usize>, active: bool) ->
     }
 }
 
-fn recent_slot(workspace: WorkspaceId, slot: u64, bundle: &str) -> UiSwitcherWindow {
+fn recent_slot(workspace: WorkspaceId, key: u64, bundle: &str) -> UiSwitcherWindow {
     UiSwitcherWindow {
         workspace,
-        target: SwitchWindowTarget::Slot(SlotId(slot)),
+        target: SwitchWindowTarget::Slot(SlotId(key)),
         bundle: Some(bundle.to_owned()),
+        window: u32::try_from(key).unwrap_or_default(),
     }
 }
 
@@ -114,11 +243,42 @@ fn recent_float(workspace: WorkspaceId, window_id: u32, bundle: &str) -> UiSwitc
         workspace,
         target: SwitchWindowTarget::Window(window_id),
         bundle: Some(bundle.to_owned()),
+        window: window_id,
     }
 }
 
-/// Single display, four workspaces: Main split (active), Columns (selected), Fullscreen deck of 3
-/// windows, and single Calendar tile.
+fn workspace(
+    number: WorkspaceId,
+    fullscreen: bool,
+    tiles: Vec<UiSwitcherTile>,
+    floating: Vec<UiSwitcherFloat>,
+) -> UiSwitcherWorkspace {
+    let rank = tiles
+        .iter()
+        .map(|tile| tile.rank)
+        .chain(floating.iter().map(|float| float.rank))
+        .flatten()
+        .min();
+    UiSwitcherWorkspace {
+        workspace: number,
+        fullscreen,
+        tiles,
+        floating,
+        rank,
+    }
+}
+
+fn one_display(workspaces: Vec<UiSwitcherWorkspace>) -> Vec<UiSwitcherDisplay> {
+    vec![UiSwitcherDisplay {
+        id: "main".to_owned(),
+        visible: Some(ws(1)),
+        portrait: false,
+        workspaces,
+    }]
+}
+
+/// Single display, four workspaces: Main split (active), Columns (Mail selected), a Fullscreen
+/// deck of three windows, and a single Calendar tile.
 fn basic_preview() -> SwitcherPreview {
     let (w, h) = (HUD_PREVIEW_RECT.width, HUD_PREVIEW_RECT.height);
     let recent = vec![
@@ -135,66 +295,50 @@ fn basic_preview() -> SwitcherPreview {
     let snapshot = UiSwitcherSnapshot {
         active: Some(recent[0].clone()),
         recent,
-        displays: vec![UiSwitcherDisplay {
-            id: "main".to_owned(),
-            visible: Some(ws(1)),
-            portrait: false,
-            workspaces: vec![
-                UiSwitcherWorkspace {
-                    workspace: ws(1),
-                    fullscreen: false,
-                    tiles: vec![
-                        tile(101, TERMINAL, (0, 0, 860, h), Some(0), true),
-                        tile(102, SAFARI, (860, 0, w - 860, h / 2), Some(2), false),
-                        tile(103, NOTES, (860, h / 2, w - 860, h / 2), Some(6), false),
-                    ],
-                    floating: Vec::new(),
-                    rank: Some(0),
-                },
-                UiSwitcherWorkspace {
-                    workspace: ws(2),
-                    fullscreen: false,
-                    tiles: vec![
-                        tile(201, MESSAGES, (0, 0, w / 2, h), Some(4), false),
-                        tile(202, MAIL, (w / 2, 0, w / 2, h), Some(1), false),
-                    ],
-                    floating: Vec::new(),
-                    rank: Some(1),
-                },
-                UiSwitcherWorkspace {
-                    workspace: ws(3),
-                    fullscreen: true,
-                    tiles: vec![
-                        tile(301, FINDER, (0, 0, w, h), Some(3), false),
-                        tile(302, MUSIC, (0, 0, w, h), Some(5), false),
-                        tile(303, PREVIEW, (0, 0, w, h), Some(7), false),
-                    ],
-                    floating: Vec::new(),
-                    rank: Some(3),
-                },
-                UiSwitcherWorkspace {
-                    workspace: ws(4),
-                    fullscreen: false,
-                    tiles: vec![tile(401, CALENDAR, (0, 0, w, h), Some(8), false)],
-                    floating: Vec::new(),
-                    rank: Some(8),
-                },
-            ],
-        }],
+        unvisited: Vec::new(),
+        displays: one_display(vec![
+            workspace(
+                ws(1),
+                false,
+                vec![
+                    tile(101, TERMINAL, (0, 0, 860, h), Some(0), true),
+                    tile(102, SAFARI, (860, 0, w - 860, h / 2), Some(2), false),
+                    tile(103, NOTES, (860, h / 2, w - 860, h / 2), Some(6), false),
+                ],
+                Vec::new(),
+            ),
+            workspace(
+                ws(2),
+                false,
+                vec![
+                    tile(201, MESSAGES, (0, 0, w / 2, h), Some(4), false),
+                    tile(202, MAIL, (w / 2, 0, w / 2, h), Some(1), false),
+                ],
+                Vec::new(),
+            ),
+            workspace(
+                ws(3),
+                true,
+                vec![
+                    tile(301, FINDER, (0, 0, w, h), Some(3), false),
+                    tile(302, MUSIC, (0, 0, w, h), Some(5), false),
+                    tile(303, PREVIEW, (0, 0, w, h), Some(7), false),
+                ],
+                Vec::new(),
+            ),
+            workspace(
+                ws(4),
+                false,
+                vec![tile(401, CALENDAR, (0, 0, w, h), Some(8), false)],
+                Vec::new(),
+            ),
+        ]),
     };
-    SwitcherPreview::new(UiSwitcherState {
-        open: true,
-        selected: Some(UiSwitcherSelection {
-            workspace: ws(2),
-            target: Some(SwitchWindowTarget::Slot(SlotId(202))),
-        }),
-        current_only: false,
-        snapshot,
-    })
+    SwitcherPreview::new(snapshot, slot(ws(2), 202))
 }
 
-/// Two displays: landscape primary (workspaces 1, 2, 3) and portrait secondary (4, 5, named A),
-/// with focus ring selecting a tile on named workspace A.
+/// Two displays side by side: landscape (workspaces 1, 2, 3) and portrait (4, 5, named A), the
+/// ring on a tile of named workspace A.
 fn multi_display_preview() -> SwitcherPreview {
     let (w, h) = (HUD_PREVIEW_RECT.width, HUD_PREVIEW_RECT.height);
     let (pw, ph) = (
@@ -214,39 +358,37 @@ fn multi_display_preview() -> SwitcherPreview {
     let snapshot = UiSwitcherSnapshot {
         active: Some(recent[0].clone()),
         recent,
+        unvisited: Vec::new(),
         displays: vec![
             UiSwitcherDisplay {
                 id: "display-1".to_owned(),
                 visible: Some(ws(1)),
                 portrait: false,
                 workspaces: vec![
-                    UiSwitcherWorkspace {
-                        workspace: ws(1),
-                        fullscreen: false,
-                        tiles: vec![
+                    workspace(
+                        ws(1),
+                        false,
+                        vec![
                             tile(101, TERMINAL, (0, 0, 860, h), Some(0), true),
                             tile(102, PREVIEW, (860, 0, w - 860, h), None, false),
                         ],
-                        floating: Vec::new(),
-                        rank: Some(0),
-                    },
-                    UiSwitcherWorkspace {
-                        workspace: ws(2),
-                        fullscreen: false,
-                        tiles: vec![
+                        Vec::new(),
+                    ),
+                    workspace(
+                        ws(2),
+                        false,
+                        vec![
                             tile(201, MAIL, (0, 0, w / 2, h), Some(3), false),
                             tile(202, MESSAGES, (w / 2, 0, w / 2, h), None, false),
                         ],
-                        floating: Vec::new(),
-                        rank: Some(3),
-                    },
-                    UiSwitcherWorkspace {
-                        workspace: ws(3),
-                        fullscreen: true,
-                        tiles: vec![tile(301, FINDER, (0, 0, w, h), Some(5), false)],
-                        floating: Vec::new(),
-                        rank: Some(5),
-                    },
+                        Vec::new(),
+                    ),
+                    workspace(
+                        ws(3),
+                        true,
+                        vec![tile(301, FINDER, (0, 0, w, h), Some(5), false)],
+                        Vec::new(),
+                    ),
                 ],
             },
             UiSwitcherDisplay {
@@ -254,50 +396,39 @@ fn multi_display_preview() -> SwitcherPreview {
                 visible: Some(ws(4)),
                 portrait: true,
                 workspaces: vec![
-                    UiSwitcherWorkspace {
-                        workspace: ws(4),
-                        fullscreen: false,
-                        tiles: vec![
+                    workspace(
+                        ws(4),
+                        false,
+                        vec![
                             tile(401, NOTES, (0, 0, pw, ph / 2), Some(2), false),
                             tile(402, MESSAGES, (0, ph / 2, pw, ph / 2), None, false),
                         ],
-                        floating: Vec::new(),
-                        rank: Some(2),
-                    },
-                    UiSwitcherWorkspace {
-                        workspace: ws(5),
-                        fullscreen: false,
-                        tiles: vec![tile(501, CALENDAR, (0, 0, pw, ph), Some(6), false)],
-                        floating: Vec::new(),
-                        rank: Some(6),
-                    },
-                    UiSwitcherWorkspace {
-                        workspace: ws_a,
-                        fullscreen: false,
-                        tiles: vec![
+                        Vec::new(),
+                    ),
+                    workspace(
+                        ws(5),
+                        false,
+                        vec![tile(501, CALENDAR, (0, 0, pw, ph), Some(6), false)],
+                        Vec::new(),
+                    ),
+                    workspace(
+                        ws_a,
+                        false,
+                        vec![
                             tile(601, SAFARI, (0, 0, pw, ph / 2), Some(1), false),
                             tile(602, MUSIC, (0, ph / 2, pw, ph / 2), Some(4), false),
                         ],
-                        floating: Vec::new(),
-                        rank: Some(1),
-                    },
+                        Vec::new(),
+                    ),
                 ],
             },
         ],
     };
-    SwitcherPreview::new(UiSwitcherState {
-        open: true,
-        selected: Some(UiSwitcherSelection {
-            workspace: ws_a,
-            target: Some(SwitchWindowTarget::Slot(SlotId(601))),
-        }),
-        current_only: false,
-        snapshot,
-    })
+    SwitcherPreview::new(snapshot, slot(ws_a, 601))
 }
 
-/// Workspaces with floating & Scratchpad window chips nestled under their cards, plus an empty
-/// workspace: selection ring sits cleanly on a floating chip.
+/// Floating and Scratchpad windows on recessed Float Shelves under their desks, an empty
+/// workspace, and the ring on a shelf chip.
 fn floats_preview() -> SwitcherPreview {
     let (w, h) = (HUD_PREVIEW_RECT.width, HUD_PREVIEW_RECT.height);
     let recent = vec![
@@ -312,77 +443,130 @@ fn floats_preview() -> SwitcherPreview {
     let snapshot = UiSwitcherSnapshot {
         active: Some(recent[0].clone()),
         recent,
-        displays: vec![UiSwitcherDisplay {
-            id: "main".to_owned(),
-            visible: Some(ws(1)),
-            portrait: false,
-            workspaces: vec![
-                UiSwitcherWorkspace {
-                    workspace: ws(1),
-                    fullscreen: false,
-                    tiles: vec![
-                        tile(101, TERMINAL, (0, 0, w / 2, h), Some(0), true),
-                        tile(102, PREVIEW, (w / 2, 0, w / 2, h), None, false),
-                    ],
-                    floating: vec![float_win(901, CALCULATOR, Some(1), false)],
-                    rank: Some(0),
-                },
-                UiSwitcherWorkspace {
-                    workspace: ws(2),
-                    fullscreen: false,
-                    tiles: vec![tile(201, SAFARI, (0, 0, w, h), Some(3), false)],
-                    floating: vec![
-                        float_win(902, NOTES, Some(2), false),
-                        float_win(903, SETTINGS, Some(4), false),
-                        float_win(904, MUSIC, Some(5), false),
-                    ],
-                    rank: Some(2),
-                },
-                UiSwitcherWorkspace {
-                    workspace: ws(3),
-                    fullscreen: false,
-                    tiles: vec![
-                        tile(301, MAIL, (0, 0, w / 2, h), Some(6), false),
-                        tile(302, MESSAGES, (w / 2, 0, w / 2, h), None, false),
-                    ],
-                    floating: Vec::new(),
-                    rank: Some(6),
-                },
-                UiSwitcherWorkspace {
-                    workspace: ws(4),
-                    fullscreen: false,
-                    tiles: Vec::new(),
-                    floating: Vec::new(),
-                    rank: None,
-                },
-            ],
-        }],
+        unvisited: Vec::new(),
+        displays: one_display(vec![
+            workspace(
+                ws(1),
+                false,
+                vec![
+                    tile(101, TERMINAL, (0, 0, w / 2, h), Some(0), true),
+                    tile(102, PREVIEW, (w / 2, 0, w / 2, h), None, false),
+                ],
+                vec![float_win(901, CALCULATOR, Some(1), false)],
+            ),
+            workspace(
+                ws(2),
+                false,
+                vec![tile(201, SAFARI, (0, 0, w, h), Some(3), false)],
+                vec![
+                    float_win(902, NOTES, Some(2), false),
+                    float_win(903, SETTINGS, Some(4), false),
+                    float_win(904, MUSIC, Some(5), false),
+                ],
+            ),
+            workspace(
+                ws(3),
+                false,
+                vec![
+                    tile(301, MAIL, (0, 0, w / 2, h), Some(6), false),
+                    tile(302, MESSAGES, (w / 2, 0, w / 2, h), None, false),
+                ],
+                Vec::new(),
+            ),
+            workspace(ws(4), false, Vec::new(), Vec::new()),
+        ]),
     };
-    SwitcherPreview::new(UiSwitcherState {
-        open: true,
-        selected: Some(UiSwitcherSelection {
-            workspace: ws(1),
-            target: Some(SwitchWindowTarget::Window(901)),
-        }),
-        current_only: false,
-        snapshot,
-    })
+    SwitcherPreview::new(snapshot, floating(ws(1), 901))
 }
 
-/// Same desktop as `basic_preview`, with backtick `current_only` filter active so other
-/// workspaces dim quietly and the filter pill shows in the header.
+/// `basic_preview` with `D` on: only workspace 1's apps in the row, the other desks dimmed.
 fn current_only_preview() -> SwitcherPreview {
     let mut preview = basic_preview();
     preview.state.current_only = true;
+    preview.state.apps = apps_of(&preview.state.snapshot, Some(ws(1)));
+    preview.state.selected = Some(slot(ws(1), 102));
+    preview
+}
+
+/// Terminal lives on three desks: `\\`` picked its second window, so its second pip is lit,
+/// the ring sits on workspace 2's Terminal and the other two glow.
+fn multi_window_preview() -> SwitcherPreview {
+    let (w, h) = (HUD_PREVIEW_RECT.width, HUD_PREVIEW_RECT.height);
+    let recent = vec![
+        recent_slot(ws(1), 101, TERMINAL),
+        recent_slot(ws(1), 102, SAFARI),
+        recent_slot(ws(2), 201, TERMINAL),
+        recent_slot(ws(2), 202, MAIL),
+        recent_slot(ws(1), 103, TERMINAL),
+        recent_slot(ws(3), 301, NOTES),
+        recent_float(ws(3), 901, CALCULATOR),
+        recent_slot(ws(4), 401, MESSAGES),
+    ];
+    let snapshot = UiSwitcherSnapshot {
+        active: Some(recent[0].clone()),
+        recent,
+        unvisited: Vec::new(),
+        displays: one_display(vec![
+            workspace(
+                ws(1),
+                false,
+                vec![
+                    tile(101, TERMINAL, (0, 0, w / 2, h), Some(0), true),
+                    tile(102, SAFARI, (w / 2, 0, w / 2, h / 2), Some(1), false),
+                    tile(103, TERMINAL, (w / 2, h / 2, w / 2, h / 2), Some(4), false),
+                ],
+                Vec::new(),
+            ),
+            workspace(
+                ws(2),
+                false,
+                vec![
+                    tile(201, TERMINAL, (0, 0, 820, h), Some(2), false),
+                    tile(202, MAIL, (820, 0, w - 820, h), Some(3), false),
+                ],
+                Vec::new(),
+            ),
+            workspace(
+                ws(3),
+                false,
+                vec![tile(301, NOTES, (0, 0, w, h), Some(5), false)],
+                vec![float_win(901, CALCULATOR, Some(6), false)],
+            ),
+            workspace(
+                ws(4),
+                false,
+                vec![tile(401, MESSAGES, (0, 0, w, h), Some(7), false)],
+                Vec::new(),
+            ),
+        ]),
+    };
+    SwitcherPreview::new(snapshot, slot(ws(2), 201))
+}
+
+/// `→` walked onto empty workspace 4: the tray is awake, the pedestal steps aside and the name
+/// reads the workspace.
+fn desks_preview() -> SwitcherPreview {
+    let mut preview = floats_preview();
+    preview.state.in_desks = true;
     preview.state.selected = Some(UiSwitcherSelection {
-        workspace: ws(1),
-        target: Some(SwitchWindowTarget::Slot(SlotId(102))),
+        workspace: ws(4),
+        target: None,
     });
     preview
 }
 
+/// Safari's tile dragged from workspace 1 over workspace 3's desk.
+fn dragging_preview() -> SwitcherPreview {
+    basic_preview().dragging(slot(ws(1), 102), DropTarget::Desk(ws(3)))
+}
+
+/// Messages' icon dragged from the pill down onto workspace 4's Float pill.
+fn dragging_float_preview() -> SwitcherPreview {
+    multi_window_preview().dragging(slot(ws(4), 401), DropTarget::Float(ws(4)))
+}
+
 /// Full-window Playground stage: mock desktop with dark & light windows behind the centered
-/// obsidian glass Desk Switcher stage.
+/// Two Pills.
 pub fn stage(preview: &SwitcherPreview, hair: f32, reduce_motion: bool) -> El {
     let backdrop = el()
         .key("switcher-backdrop")
@@ -399,8 +583,11 @@ pub fn stage(preview: &SwitcherPreview, hair: f32, reduce_motion: bool) -> El {
         still: reduce_motion,
         icons: &preview.icons,
         names: &preview.names,
+        tints: &preview.tints,
         hair,
         live: false,
+        tray_hovered: false,
+        drag: preview.drag.as_ref(),
     };
 
     el().key("switcher-stage-root")
@@ -501,5 +688,13 @@ pub(crate) const SCENES: &[PlaygroundScene] = &[
     ("switcher-floats", |ui| scene(ui, floats_preview())),
     ("switcher-current-only", |ui| {
         scene(ui, current_only_preview());
+    }),
+    ("switcher-multi-window", |ui| {
+        scene(ui, multi_window_preview());
+    }),
+    ("switcher-desks", |ui| scene(ui, desks_preview())),
+    ("switcher-dragging", |ui| scene(ui, dragging_preview())),
+    ("switcher-dragging-float", |ui| {
+        scene(ui, dragging_float_preview());
     }),
 ];

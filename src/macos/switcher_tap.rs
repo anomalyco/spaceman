@@ -91,12 +91,14 @@ impl Drop for SwitcherTap {
 }
 
 /// The switcher key on virtual key `key_code` (ANSI positions), and whether its auto-repeat
-/// counts again. `H`, `J`, `K` and `L` are the arrows; `⇧H` hides.
+/// counts again. `H`, `J`, `K` and `L` are the arrows; `⇧H` hides, `⇧\`` steps back.
 fn switcher_key(key_code: i64, shift: bool) -> Option<(SwitcherKey, bool)> {
     let key = match key_code {
         48 => SwitcherKey::Tab { backward: shift },
         53 => SwitcherKey::Escape,
-        50 => SwitcherKey::Grave,
+        50 => SwitcherKey::Grave { backward: shift },
+        2 => SwitcherKey::ThisDesk,
+        3 => SwitcherKey::Float,
         4 if shift => SwitcherKey::Hide,
         123 | 4 => SwitcherKey::Left,
         124 | 37 => SwitcherKey::Right,
@@ -118,6 +120,7 @@ fn switcher_key(key_code: i64, shift: bool) -> Option<(SwitcherKey, bool)> {
     let repeats = matches!(
         key,
         SwitcherKey::Tab { .. }
+            | SwitcherKey::Grave { .. }
             | SwitcherKey::Left
             | SwitcherKey::Right
             | SwitcherKey::Up
@@ -209,6 +212,12 @@ mod tests {
             Some((SwitcherKey::Workspace(9), false))
         );
         assert_eq!(switcher_key(46, false), Some((SwitcherKey::Bring, false)));
+        assert_eq!(
+            switcher_key(50, true),
+            Some((SwitcherKey::Grave { backward: true }, true))
+        );
+        assert_eq!(switcher_key(2, false), Some((SwitcherKey::ThisDesk, false)));
+        assert_eq!(switcher_key(3, false), Some((SwitcherKey::Float, false)));
         // Keys the switcher has no use for pass through to the focused app.
         assert_eq!(switcher_key(0, false), None);
         assert_eq!(switcher_key(29, false), None, "0 is not a workspace key");

@@ -1,21 +1,26 @@
-//! Desk Switcher view: obsidian glass stage, selected-window header (app name + workspace,
-//! never a window title), miniature workspace desk cards on `hud::grow::scale_tile_in`,
-//! critically damped springing focus ring, and a quiet keycap footer. Shared between the live
-//! overlay and Playground scenes.
+//! The Desk Switcher's stage: the `⌘Tab` app pill on top and, [`look::PILL_GAP`] below, the
+//! desk tray of miniature workspace cards (`hud::grow::scale_tile_in`), each with its Float
+//! Shelf, under one critically damped springing focus ring. The tray's contents rest at
+//! [`look::TRAY_REST_OPACITY`] while Tab flicks through apps and wake (full strength, a
+//! [`look::TRAY_LIFT`] lift) under the pointer, from the arrow keys or while dragging; its glass
+//! stays opaque so a bright page behind never greys it. No footer, never a window title.
+//! Shared between the live overlay and Playground scenes.
 
 use std::collections::HashMap;
 
-use rune::{Cursor, El, Shadow, Transition, col, el, row, text, tok::motion::pair::SETTLE};
+use rune::{Cursor, El, Shadow, Transition, el, row, text, tok::motion::pair::SETTLE};
 use spaceman::{
     WorkspaceId,
     app::{UiSwitcherSelection, UiSwitcherState},
-    window_mru::SwitchWindowTarget,
 };
 
 use super::{
     SwitcherOverlay,
-    layout::{CanvasLayout, CardLayout, DisplayLayout, RingTarget},
-    look, tiles,
+    drag::{DragState, ghost},
+    layout::{CardLayout, DisplayLayout, DropTarget, RingTarget},
+    look,
+    pill::{StageLayout, render_pill},
+    tiles,
 };
 use crate::{apps, hud::Icons};
 
@@ -33,8 +38,38 @@ pub struct StageView<'a> {
     pub still: bool,
     pub icons: &'a Icons,
     pub names: &'a HashMap<String, String>,
+    pub tints: &'a HashMap<String, [f32; 3]>,
     pub hair: f32,
     pub live: bool,
+    /// The pointer is over the tray.
+    pub tray_hovered: bool,
+    pub drag: Option<&'a DragState>,
+}
+
+impl StageView<'_> {
+    /// A drag past its slop is under way.
+    fn dragging(&self) -> bool {
+        self.drag.is_some_and(|drag| drag.moved)
+    }
+
+    /// Where the drag would land, while dragging.
+    fn drop_target(&self) -> Option<DropTarget> {
+        self.drag.filter(|drag| drag.moved)?.target
+    }
+
+    fn tray_awake(&self) -> bool {
+        self.state.in_desks || self.tray_hovered || self.dragging()
+    }
+
+    /// How far the tray has lifted: what a point on its canvas needs to land where it shows.
+    #[must_use]
+    pub fn tray_lift(&self) -> f32 {
+        if self.tray_awake() {
+            look::TRAY_LIFT
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Complete Desk Switcher stage wrapped in its entrance/exit motion.
@@ -44,299 +79,215 @@ pub fn render_stage(view: &StageView<'_>) -> El {
     } else {
         (look::EXIT, 0.0)
     };
-    let scale = if view.shown || view.still {
-        1.0
-    } else {
-        look::REST_SCALE
-    };
-    let drop = if view.shown || view.still {
-        0.0
-    } else {
-        look::ENTER_DROP
-    };
-
-    let layout = CanvasLayout::build(&view.state.snapshot, view.hair);
-    let mut stage = col()
+    let rest = view.shown || view.still;
+    let layout = StageLayout::build(view.state, view.hair);
+    let mut stage = el()
         .key("switcher-stage")
-        .padding(look::STAGE_PAD)
-        .child(top_bar(view))
-        .child(cards_canvas(view, &layout))
-        .child(footer(view.hair));
-
-    stage = look::glass(stage, view.hair);
-    if view.live {
-        stage = stage
-            .hit()
-            .on_background_press(|_: &mut SwitcherOverlay| {});
+        .size(layout.width, layout.height)
+        .child(render_pill(view, &layout))
+        .child(render_tray(view, &layout));
+    if let Some(drag) = view.drag.filter(|drag| drag.moved) {
+        stage = stage.child(ghost(view, drag, layout.width));
     }
     if view.fresh {
         stage = stage.instant_changes();
     }
-
     row()
         .key("switcher-slot")
         .center()
         .opacity(opacity)
         .opacity_motion(spring)
-        .scale(scale)
+        .scale(if rest { 1.0 } else { look::REST_SCALE })
         .scale_motion(spring)
-        .offset(0.0, drop)
+        .offset(0.0, if rest { 0.0 } else { look::ENTER_DROP })
         .offset_motion(spring)
         .child(stage)
 }
 
-/// Selected app icon + app name + workspace badge (never a window title!), plus the backtick
-/// filter pill when `current_only` is active.
-fn top_bar(view: &StageView<'_>) -> El {
-    let info = selected_summary(view);
-    let mut left = row().key("switcher-title").gap(7.0).center_y();
-    if let Some(bundle) = &info.bundle {
-        left = left.child(app_icon(view.icons, bundle, 18.0));
+fn render_tray(view: &StageView<'_>, stage: &StageLayout) -> El {
+    let [x, y, w, h] = stage.tray;
+    let awake = view.tray_awake();
+    let mut tray = look::glass(
+        el().key("switcher-tray").absolute(x, y).size(w, h),
+        look::TRAY_RADIUS,
+        view.hair,
+    )
+    .offset(0.0, -view.tray_lift())
+    .offset_motion(look::WAKE);
+    if view.live {
+        tray = tray
+            .hit()
+            .on_background_press(|_: &mut SwitcherOverlay| {})
+            .on_hover_change(|overlay: &mut SwitcherOverlay, inside, _| {
+                overlay.on_tray_hover(inside);
+            });
     }
-    let mut labels = row().key("switcher-labels").gap(5.0).center_y().child(
-        text(&info.primary)
-            .key("switcher-primary")
-            .font(look::selected_app_style())
-            .color(look::text()),
-    );
-    if let Some(secondary) = &info.secondary {
-        labels = labels
-            .child(
-                text("·")
-                    .key("switcher-sep")
-                    .font(look::selected_meta_style())
-                    .color(look::faint()),
-            )
-            .child(
-                text(secondary)
-                    .key("switcher-secondary")
-                    .font(look::selected_meta_style())
-                    .color(look::quiet()),
-            );
-    }
-    left = left.child(labels);
-
-    let filter_pill = view.state.current_only.then(|| {
-        let label = current_workspace(view).map_or_else(
-            || "Current workspace only".to_owned(),
-            |ws| format!("Workspace {ws} only"),
-        );
-        row()
-            .key("switcher-filter")
-            .h(20.0)
-            .px(8.0)
-            .radius(6.0)
-            .fill(look::white(0.10))
-            .border(view.hair, look::white(0.18))
-            .center_y()
-            .child(
-                text(label)
-                    .key("switcher-filter-text")
-                    .font(look::filter_pill_style())
-                    .color(look::text()),
-            )
-    });
-
-    row()
-        .key("switcher-top")
-        .w_full()
-        .h(22.0)
-        .mb(14.0)
-        .center_y()
-        .child(left)
-        .child(el().key("switcher-top-spacer").grow(1.0))
-        .children(filter_pill)
+    tray.child(
+        canvas(view, stage)
+            .opacity(if awake { 1.0 } else { look::TRAY_REST_OPACITY })
+            .opacity_motion(look::WAKE),
+    )
 }
 
-struct SelectedSummary {
-    bundle: Option<String>,
-    primary: String,
-    secondary: Option<String>,
-}
-
-fn selected_summary(view: &StageView<'_>) -> SelectedSummary {
-    let Some(selection) = view.selected else {
-        return SelectedSummary {
-            bundle: None,
-            primary: "No open windows".to_owned(),
-            secondary: None,
-        };
-    };
-    let ws = selection.workspace;
-    let Some(target) = selection.target else {
-        return SelectedSummary {
-            bundle: None,
-            primary: format!("Workspace {ws}"),
-            secondary: Some("Empty".to_owned()),
-        };
-    };
-
-    let (bundle, kind) = find_window_meta(view, ws, target);
-    let app_name = bundle.as_deref().map_or_else(
-        || format!("Workspace {ws}"),
-        |id| {
-            view.names
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| apps::fallback_name(id))
-        },
-    );
-    let secondary = match kind {
-        Some(tag) => Some(format!("Workspace {ws} · {tag}")),
-        None => Some(format!("Workspace {ws}")),
-    };
-    SelectedSummary {
-        bundle,
-        primary: app_name,
-        secondary,
-    }
-}
-
-fn find_window_meta(
-    view: &StageView<'_>,
-    workspace: WorkspaceId,
-    target: SwitchWindowTarget,
-) -> (Option<String>, Option<&'static str>) {
-    for display in &view.state.snapshot.displays {
-        for entry in &display.workspaces {
-            if entry.workspace != workspace {
-                continue;
-            }
-            match target {
-                SwitchWindowTarget::Slot(slot) => {
-                    if let Some(tile) = entry.tiles.iter().find(|t| t.tile.key == slot.0) {
-                        let tag = entry.fullscreen.then_some("Fullscreen");
-                        return (tile.tile.bundle.clone(), tag);
-                    }
-                }
-                SwitchWindowTarget::Window(window_id) => {
-                    if let Some(float) = entry.floating.iter().find(|f| f.window_id == window_id) {
-                        return (float.bundle.clone(), Some("Floating"));
-                    }
-                }
-            }
-        }
-    }
-    let from_recent = view
-        .state
-        .snapshot
-        .recent
-        .iter()
-        .find(|w| w.workspace == workspace && w.target == target)
-        .and_then(|w| w.bundle.clone());
-    (from_recent, None)
-}
-
-fn current_workspace(view: &StageView<'_>) -> Option<WorkspaceId> {
-    view.state
-        .snapshot
-        .active
-        .as_ref()
-        .map(|w| w.workspace)
-        .or_else(|| view.state.snapshot.displays.first().and_then(|d| d.visible))
-}
-
-fn next_mru_rank(view: &StageView<'_>) -> Option<usize> {
-    let active_rank = view.state.snapshot.active.as_ref().and_then(|active| {
-        view.state
-            .snapshot
-            .recent
-            .iter()
-            .position(|window| window == active)
-    });
-    match active_rank {
-        Some(0) => (view.state.snapshot.recent.len() > 1).then_some(1),
-        _ => (!view.state.snapshot.recent.is_empty()).then_some(0),
-    }
-}
-
-fn cards_canvas(view: &StageView<'_>, layout: &CanvasLayout) -> El {
+fn canvas(view: &StageView<'_>, stage: &StageLayout) -> El {
+    let layout = &stage.canvas;
     let mut canvas = el()
         .key("switcher-canvas")
+        .absolute(stage.canvas_origin.0 - stage.tray[0], look::TRAY_PAD_TOP)
         .size(layout.width, layout.height);
-
-    let next_rank = next_mru_rank(view);
-    let current_ws = current_workspace(view);
-    let active_ws = view.state.snapshot.active.as_ref().map(|w| w.workspace);
-
+    let current = current_workspace(view);
     for display in &layout.displays {
-        if let Some(label_y) = display.label_y {
-            canvas = canvas.child(display_header(display, label_y, active_ws));
+        if let Some(label) = display.label {
+            canvas = canvas.child(display_label(view, display, label));
         }
         for card in &display.cards {
-            let dimmed = view.state.current_only && current_ws != Some(card.workspace);
-            canvas = canvas.child(desk_card(view, card, next_rank, dimmed));
+            let dim = view.state.current_only && current != Some(card.workspace);
+            canvas = canvas.children(desk_card(view, card, current, dim));
         }
     }
-
+    // Tiles and chips are the canvas's own children, keyed by window, so one that moves to
+    // another desk flies there.
+    for display in &layout.displays {
+        for card in &display.cards {
+            let dim = view.state.current_only && current != Some(card.workspace);
+            canvas = canvas.children(tiles::windows(view, card, stage, dim));
+        }
+    }
     if let Some(selection) = view.selected
         && let Some(ring) = layout
             .focus_ring_for(selection)
             .or_else(|| layout.screen_ring_for(selection.workspace))
     {
-        canvas = canvas.child(focus_ring(ring, selection, view.still));
+        canvas = canvas.child(focus_ring(view, ring, selection));
     }
-
     canvas
 }
 
-fn display_header(display: &DisplayLayout, label_y: f32, active_ws: Option<WorkspaceId>) -> El {
-    let has_active = active_ws.is_some() && display.visible == active_ws;
-    let mut header = row()
+fn display_label(view: &StageView<'_>, display: &DisplayLayout, (x, y): (f32, f32)) -> El {
+    let here = view
+        .state
+        .snapshot
+        .active
+        .as_ref()
+        .is_some_and(|active| display.visible == Some(active.workspace));
+    let shape = if display.portrait {
+        "Portrait"
+    } else {
+        "Landscape"
+    };
+    row()
         .key(format!("display-label-{}", display.number))
-        .absolute(0.0, label_y)
+        .absolute(x, y)
         .h(look::DISPLAY_LABEL_H)
         .gap(6.0)
         .center_y()
+        .child(display_glyph(view.hair, display.portrait, here))
         .child(
             text(format!("Display {}", display.number))
                 .key(format!("display-name-{}", display.number))
                 .font(look::display_label_style())
-                .color(if has_active {
-                    look::quiet()
-                } else {
-                    look::faint()
-                }),
-        );
-    if has_active {
-        header = header.child(
-            el().key(format!("display-dot-{}", display.number))
-                .size(4.5, 4.5)
-                .radius(2.25)
-                .fill(look::white(0.55)),
-        );
-    }
-    header
+                .color(if here { look::quiet() } else { look::faint() }),
+        )
+        .label(format!("Display {}, {shape}", display.number))
 }
 
+/// A tiny monitor outline, on its side for a portrait display.
+fn display_glyph(hair: f32, portrait: bool, bright: bool) -> El {
+    let (w, h) = if portrait { (7.0, 10.0) } else { (11.0, 7.5) };
+    el().size(w, h)
+        .radius(1.5)
+        .border(hair.max(1.0), look::white(if bright { 0.62 } else { 0.38 }))
+        .a11y_hidden()
+}
+
+/// A desk's chrome: its header, recessed screen, Float Shelf and (while dragging) Float pill.
+/// Its windows are drawn by [`tiles::windows`].
 fn desk_card(
     view: &StageView<'_>,
     card: &CardLayout,
-    next_rank: Option<usize>,
-    dimmed: bool,
-) -> El {
-    let selected_here = view
-        .selected
-        .is_some_and(|sel| sel.workspace == card.workspace);
+    current: Option<WorkspaceId>,
+    dim: bool,
+) -> Vec<El> {
+    let ws = card.workspace;
+    let selected_here = view.selected.is_some_and(|sel| sel.workspace == ws);
+    let target = view.drop_target();
+    let opacity = if dim { 0.38 } else { 1.0 };
+    let mut parts = vec![header(view, card, selected_here, current).opacity(opacity)];
 
-    let mut group = el()
-        .key(format!("card-{}", card.workspace))
-        .absolute(card.x, card.y)
-        .size(card.width, card.total_h)
-        .opacity(if dimmed { 0.38 } else { 1.0 })
-        .opacity_motion(look::HOVER)
-        .child(card_header(view, card, selected_here))
-        .child(tiles::desk_screen(view, card, selected_here, next_rank));
-
-    for float in &card.floats {
-        group = group.child(tiles::float_chip(view, card.workspace, float, next_rank));
+    let [sx, sy, sw, sh] = card.screen;
+    let hot = target == Some(DropTarget::Desk(ws));
+    let mut screen = look::recessed(
+        el().key(format!("screen-{ws}"))
+            .absolute(sx, sy)
+            .size(sw, sh),
+        look::SCREEN_RADIUS,
+        view.hair,
+        selected_here || card.visible,
+    )
+    .opacity(opacity)
+    .opacity_motion(look::HOVER);
+    if hot {
+        screen = screen
+            .fill(look::white(0.07))
+            .border(1.5, look::white(0.62))
+            .outline(3.0, 1.0, look::white(0.10));
     }
+    if matches!(card.content, super::layout::CardContent::Empty) {
+        let selection = UiSwitcherSelection {
+            workspace: ws,
+            target: None,
+        };
+        screen = wire_press(
+            screen,
+            view.live,
+            selection,
+            format!("Switch to empty workspace {ws}"),
+        )
+        .child(
+            el().key(format!("empty-dot-{ws}"))
+                .absolute((sw - 5.0) / 2.0 - view.hair, (sh - 5.0) / 2.0 - view.hair)
+                .size(5.0, 5.0)
+                .radius(2.5)
+                .fill(look::white(if selected_here { 0.55 } else { 0.20 })),
+        );
+    }
+    parts.push(screen);
 
-    group
+    if let Some([fx, fy, fw, fh]) = card.shelf {
+        let hot = target == Some(DropTarget::Float(ws));
+        let mut shelf = look::recessed(
+            el().key(format!("shelf-{ws}"))
+                .absolute(fx, fy)
+                .size(fw, fh),
+            look::SHELF_RADIUS,
+            view.hair,
+            false,
+        )
+        .opacity(opacity)
+        .a11y_hidden();
+        if hot {
+            shelf = shelf.fill(look::white(0.08)).border(1.5, look::white(0.62));
+        }
+        parts.push(shelf);
+    }
+    if view.dragging() {
+        parts.push(float_drop(
+            view,
+            card,
+            target == Some(DropTarget::Float(ws)),
+        ));
+    }
+    parts
 }
 
-fn card_header(view: &StageView<'_>, card: &CardLayout, selected_here: bool) -> El {
-    let (badge_fill, badge_ink) = if selected_here {
+fn header(
+    view: &StageView<'_>,
+    card: &CardLayout,
+    selected_here: bool,
+    current: Option<WorkspaceId>,
+) -> El {
+    let ws = card.workspace;
+    let (fill, ink) = if selected_here {
         (look::text(), look::ink_on_bright())
     } else if card.visible {
         (look::white(0.14), look::text())
@@ -344,51 +295,84 @@ fn card_header(view: &StageView<'_>, card: &CardLayout, selected_here: bool) -> 
         (look::white(0.06), look::quiet())
     };
     let badge = row()
-        .key(format!("ws-badge-{}", card.workspace))
+        .key(format!("ws-badge-{ws}"))
         .h(18.0)
         .min_w(20.0)
         .px(6.0)
-        .radius(5.0)
-        .fill(badge_fill)
+        .radius(6.0)
+        .fill(fill)
         .center()
         .child(
-            text(card.workspace.to_string())
-                .key(format!("ws-num-{}", card.workspace))
+            text(ws.to_string())
+                .key(format!("ws-num-{ws}"))
                 .font(look::ws_badge_style(selected_here))
-                .color(badge_ink),
+                .color(ink),
         );
-
-    let mut cues = row()
-        .key(format!("ws-cues-{}", card.workspace))
-        .gap(5.0)
-        .center_y();
-    if card.fullscreen {
+    let mut cues = row().key(format!("ws-cues-{ws}")).gap(5.0).center_y();
+    let filtered_here = view.state.current_only && current == Some(ws);
+    if filtered_here && card.width >= 120.0 && !view.dragging() {
+        cues = cues.child(
+            text("Only this desk")
+                .key(format!("ws-only-{ws}"))
+                .font(look::whisper_style())
+                .color(look::quiet()),
+        );
+    }
+    if card.fullscreen && !view.dragging() {
         cues = cues.child(tiles::fullscreen_glyph(view.hair, selected_here));
     }
-    if card.visible {
+    if card.visible && !view.dragging() {
         cues = cues.child(
-            el().key(format!("ws-vis-{}", card.workspace))
+            el().key(format!("ws-vis-{ws}"))
                 .size(5.0, 5.0)
                 .radius(2.5)
                 .fill(look::white(if selected_here { 0.85 } else { 0.50 })),
         );
     }
-
     row()
-        .key(format!("ws-head-{}", card.workspace))
-        .absolute(0.0, 0.0)
+        .key(format!("ws-head-{ws}"))
+        .absolute(card.x, card.y)
         .size(card.width, look::HEADER_H)
         .px(1.0)
         .center_y()
         .child(badge)
-        .child(el().key(format!("ws-sp-{}", card.workspace)).grow(1.0))
+        .child(el().key(format!("ws-sp-{ws}")).grow(1.0))
         .child(cues)
 }
 
-/// The single springing selection focus ring, rendered above tiles with zero pointer capture so
-/// clicks and hover pass cleanly to the targets underneath.
-fn focus_ring(ring: RingTarget, selection: UiSwitcherSelection, still: bool) -> El {
-    let key = if still {
+/// The header's Float drop pill, only while dragging: floats the window on this desk.
+fn float_drop(view: &StageView<'_>, card: &CardLayout, hot: bool) -> El {
+    let [x, y, w, h] = card.float_drop;
+    let ink = if hot {
+        look::ink_on_bright()
+    } else {
+        look::quiet()
+    };
+    let mut pill = row()
+        .key(format!("float-drop-{}", card.workspace))
+        .absolute(x, y)
+        .size(w, h)
+        .radius(h / 2.0)
+        .fill(if hot { look::text() } else { look::black(0.22) })
+        .border(view.hair, look::white(if hot { 0.0 } else { 0.14 }))
+        .center()
+        .gap(4.0)
+        .transition(Transition::opacity().springs(SETTLE))
+        .child(tiles::float_glyph(view.hair, ink));
+    if w >= 44.0 {
+        pill = pill.child(
+            text("Float")
+                .key(format!("float-drop-text-{}", card.workspace))
+                .font(look::whisper_style())
+                .color(ink),
+        );
+    }
+    pill.label(format!("Float on workspace {}", card.workspace))
+}
+
+/// The single springing selection focus ring, above the tiles, never taking the pointer.
+fn focus_ring(view: &StageView<'_>, ring: RingTarget, selection: UiSwitcherSelection) -> El {
+    let key = if view.still {
         format!(
             "switcher-ring-{}-{:?}",
             selection.workspace, selection.target
@@ -397,87 +381,46 @@ fn focus_ring(ring: RingTarget, selection: UiSwitcherSelection, still: bool) -> 
         "switcher-focus-ring".to_owned()
     };
     let outset = look::RING_OUTSET;
-    let glow = Shadow {
-        y: 0.0,
-        blur: 10.0,
-        spread: 0.0,
-        color: look::white(0.18),
-        ..Shadow::default()
-    };
-    let mut el = el()
+    let mut ring_el = el()
         .key(key)
         .absolute(ring.x - outset, ring.y - outset)
         .size(ring.w + 2.0 * outset, ring.h + 2.0 * outset)
         .radius(ring.radius + outset)
         .border(look::RING_STROKE, look::ring_stroke())
-        .box_shadow(glow)
+        .box_shadow(Shadow {
+            blur: 12.0,
+            color: look::white(0.20),
+            ..Shadow::default()
+        })
+        .box_shadow(Shadow {
+            spread: 1.0,
+            color: look::black(0.30),
+            ..Shadow::default()
+        })
+        .opacity(if view.dragging() { 0.0 } else { 1.0 })
+        .opacity_motion(look::HOVER)
         .transition(Transition::opacity().springs(SETTLE))
         .a11y_hidden();
-    if !still {
-        el = el
+    if !view.still && !view.fresh {
+        ring_el = ring_el
             .motion(look::RING)
             .lead(look::RING_LEAD, look::RING_TRAIL);
     }
-    el
+    ring_el
 }
 
-fn footer(hair: f32) -> El {
-    let hint = |key_id: &str, keycap: &str, label: &str| {
-        row()
-            .key(key_id)
-            .gap(5.0)
-            .center_y()
-            .child(
-                row()
-                    .key(format!("{key_id}-cap"))
-                    .h(17.0)
-                    .min_w(18.0)
-                    .px(5.0)
-                    .radius(4.0)
-                    .fill(look::white(0.075))
-                    .border(hair, look::white(0.14))
-                    .center()
-                    .child(
-                        text(keycap)
-                            .key(format!("{key_id}-k"))
-                            .font(look::keycap_style())
-                            .color(look::quiet()),
-                    ),
-            )
-            .child(
-                text(label)
-                    .key(format!("{key_id}-l"))
-                    .font(look::hint_style())
-                    .color(look::faint()),
-            )
-    };
-
-    col()
-        .key("switcher-footer-wrap")
-        .w_full()
-        .mt(14.0)
-        .gap(10.0)
-        .child(
-            el().key("switcher-footer-rule")
-                .w_full()
-                .h(hair)
-                .fill(look::white(0.08)),
-        )
-        .child(
-            row()
-                .key("switcher-footer")
-                .w_full()
-                .gap(14.0)
-                .center_y()
-                .child(hint("hint-tab", "Tab", "cycle"))
-                .child(hint("hint-desk", "←→", "desks"))
-                .child(hint("hint-bring", "M", "bring here"))
-                .child(hint("hint-filter", "`", "this desk"))
-                .child(hint("hint-esc", "Esc", "cancel")),
-        )
+/// The workspace the user is on.
+pub(super) fn current_workspace(view: &StageView<'_>) -> Option<WorkspaceId> {
+    view.state
+        .snapshot
+        .active
+        .as_ref()
+        .map(|w| w.workspace)
+        .or_else(|| view.state.snapshot.displays.first().and_then(|d| d.visible))
 }
 
-pub(super) fn wire_target(
+/// A target that only hovers and presses: an empty desk.
+pub(super) fn wire_press(
     element: El,
     live: bool,
     selection: UiSwitcherSelection,
@@ -497,22 +440,17 @@ pub(super) fn wire_target(
         })
 }
 
-pub(super) fn tile_a11y_label(
-    view: &StageView<'_>,
-    bundle: Option<&str>,
-    workspace: WorkspaceId,
-) -> String {
-    match bundle {
-        Some(bundle) => {
-            let name = view
-                .names
+/// The app's display name (never a window title).
+pub(super) fn app_name(view: &StageView<'_>, bundle: Option<&str>) -> String {
+    bundle.map_or_else(
+        || "Window".to_owned(),
+        |bundle| {
+            view.names
                 .get(bundle)
                 .cloned()
-                .unwrap_or_else(|| apps::fallback_name(bundle));
-            format!("Switch to {name} on workspace {workspace}")
-        }
-        None => format!("Switch to workspace {workspace}"),
-    }
+                .unwrap_or_else(|| apps::fallback_name(bundle))
+        },
+    )
 }
 
 pub(super) fn app_icon(icons: &Icons, bundle: &str, size: f32) -> El {

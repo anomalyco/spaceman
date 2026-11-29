@@ -14,6 +14,8 @@ pub struct App {
     pub name: String,
     /// `None` when the app isn't installed here; the view draws its initial.
     pub icon: Option<Pixels>,
+    /// Its icon's dominant colour as sRGB `0.0..=1.0`, for a glow that matches the app.
+    pub tint: Option<[f32; 3]>,
 }
 
 #[derive(Default)]
@@ -53,6 +55,17 @@ impl Catalog {
             }
         }
         (icons, names)
+    }
+
+    /// Each looked-up app's icon colour, for an overlay's view.
+    pub fn tints<'a>(
+        &mut self,
+        bundle_ids: impl IntoIterator<Item = &'a String>,
+    ) -> HashMap<String, [f32; 3]> {
+        bundle_ids
+            .into_iter()
+            .filter_map(|bundle_id| Some((bundle_id.clone(), self.get(bundle_id).tint?)))
+            .collect()
     }
 
     pub fn insert(&mut self, bundle_id: &str, app: App) {
@@ -224,18 +237,21 @@ fn lookup(bundle_id: &str) -> App {
             return App {
                 name: fallback_name(bundle_id),
                 icon: None,
+                tint: None,
             };
         };
         let name = NSFileManager::defaultManager()
             .displayNameAtPath(&path)
             .to_string();
         let name = name.strip_suffix(".app").unwrap_or(&name).to_owned();
-        let icon = raster::fitted(&workspace.iconForFile(&path), ICON_PX).map(|(w, h, rgba)| {
+        let fitted = raster::fitted(&workspace.iconForFile(&path), ICON_PX);
+        let tint = fitted.as_ref().and_then(|(_, _, rgba)| tint(rgba));
+        let icon = fitted.map(|(w, h, rgba)| {
             let pixels = Pixels::new();
             pixels.set(w, h, rgba);
             pixels
         });
-        App { name, icon }
+        App { name, icon, tint }
     })
 }
 
@@ -244,7 +260,30 @@ fn lookup(bundle_id: &str) -> App {
     App {
         name: fallback_name(bundle_id),
         icon: None,
+        tint: None,
     }
+}
+
+/// An icon's dominant colour: its opaque pixels averaged, each weighted by how colourful it
+/// is, so a white plate or grey bezel doesn't wash a blue glyph out. `None` for an icon with
+/// no colour to speak of (a greyscale app), which then glows neutral.
+pub fn tint(rgba: &[u8]) -> Option<[f32; 3]> {
+    let mut sum = [0.0_f32; 3];
+    let mut weight = 0.0_f32;
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for pixel in pixels {
+        let [r, g, b, a] = pixel.map(|v| f32::from(v) / 255.0);
+        if a < 0.5 {
+            continue;
+        }
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        let w = a * chroma * chroma;
+        sum = [sum[0] + r * w, sum[1] + g * w, sum[2] + b * w];
+        weight += w;
+    }
+    let opaque = pixels.iter().filter(|pixel| pixel[3] >= 128).count();
+    // At least a few percent of the icon must carry real colour.
+    (weight > 0.012 * opaque.max(1) as f32).then(|| sum.map(|channel| channel / weight))
 }
 
 /// `com.tinyspeck.slackmacgap` → `Slackmacgap`: the last part of the ID, for apps not installed.

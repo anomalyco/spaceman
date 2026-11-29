@@ -1,11 +1,15 @@
-//! Non-activating `⌘Tab` Desk Switcher overlay: a prewarmed `KeyPolicy::None` Rune `NSPanel`
-//! showing each workspace as a miniature desk card (`hud::grow::scale_tile_in`) with a
-//! critically damped springing focus ring, floating / Scratchpad window chips, and mouse
-//! hover/click support. Never shows window titles or steals keyboard focus.
+//! Non-activating `⌘Tab` Desk Switcher overlay, Two Pills: a prewarmed `KeyPolicy::None` Rune
+//! `NSPanel` with a native-speed `⌘Tab` app pill (one icon per app, MRU order, window pips, a
+//! springing lit pedestal) and, below it, a detached desk tray of miniature workspace cards
+//! (`hud::grow::scale_tile_in`) with Float Shelves and a springing focus ring. Hover selects,
+//! a click commits, and any window or app icon drags onto another desk or shelf while the
+//! switcher stays open. Never shows window titles or steals keyboard focus.
 
 mod cards;
+mod drag;
 mod layout;
 mod look;
+mod pill;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -24,7 +28,7 @@ use rune::{
     Align, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput,
     OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Tx, row,
 };
-use spaceman::app::{UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState};
+use spaceman::app::{UiSwitcherDrop, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState};
 
 pub(crate) use stage::{SCENES, SwitcherPreview, stage};
 
@@ -34,8 +38,9 @@ use crate::{
 };
 
 /// Generous fixed panel size (well below full-screen so hidden prewarming never affects Mission
-/// Control Space thumbnails, while keeping the GPU swapchain warm for < 4 ms reveals).
-const PANEL_SIZE: (f32, f32) = (1060.0, 620.0);
+/// Control Space thumbnails, while keeping the GPU swapchain warm for < 4 ms reveals), with room
+/// around both pills for their shadows and a drag ghost.
+const PANEL_SIZE: (f32, f32) = (1120.0, 680.0);
 /// Brief fade (>= 33 ms) so AppKit marks the panel visible before Rune's occlusion check runs
 /// (avoiding its 250 ms retry), while the stage's own entrance spring carries the motion.
 const REVEAL_FADE: Duration = Duration::from_millis(33);
@@ -49,6 +54,8 @@ const FRESH_MS: u64 = 16;
 pub enum SwitcherAction {
     Hover(UiSwitcherSelection),
     Commit(UiSwitcherSelection),
+    /// A window dropped on a desk or Float Shelf; the switcher stays open.
+    Drop(UiSwitcherDrop),
 }
 
 /// Routes pointer hover/click actions from the overlay panel back to `UiBridge`.
@@ -60,8 +67,12 @@ pub(super) struct SwitcherOverlay {
     shown: bool,
     fresh: bool,
     hovered: Option<UiSwitcherSelection>,
+    /// The pointer is over the desk tray, which wakes it.
+    tray_hovered: bool,
+    drag: Option<drag::DragState>,
     icons: Icons,
     names: HashMap<String, String>,
+    tints: HashMap<String, [f32; 3]>,
     reduce_motion: bool,
     handle: Option<OverlayHandle<SwitcherOverlay>>,
     send: CommandSink,
@@ -74,16 +85,23 @@ impl SwitcherOverlay {
             shown: false,
             fresh: true,
             hovered: None,
+            tray_hovered: false,
+            drag: None,
             icons: Icons::new(),
             names: HashMap::new(),
+            tints: HashMap::new(),
             reduce_motion: false,
             handle: None,
             send,
         }
     }
 
+    fn dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.moved)
+    }
+
     pub(super) fn on_hover(&mut self, selection: UiSwitcherSelection, inside: bool) {
-        if !self.shown {
+        if !self.shown || self.dragging() {
             return;
         }
         if inside {
@@ -96,12 +114,33 @@ impl SwitcherOverlay {
         }
     }
 
+    /// The pointer entered app `index` in the pill: it selects that app's most recent window,
+    /// unless one of its windows is already selected (`\`` may have picked another).
+    pub(super) fn on_app_hover(&mut self, index: usize, inside: bool) {
+        let Some(app) = self.state.apps.get(index) else {
+            return;
+        };
+        let selected = self.hovered.or(self.state.selected);
+        if inside && selected.is_some_and(|selected| app.windows.contains(&selected)) {
+            return;
+        }
+        if let Some(&first) = app.windows.first() {
+            self.on_hover(first, inside);
+        }
+    }
+
+    pub(super) fn on_tray_hover(&mut self, inside: bool) {
+        self.tray_hovered = inside && self.shown;
+    }
+
     pub(super) fn on_click(&mut self, selection: UiSwitcherSelection) {
         if !self.shown {
             return;
         }
         self.shown = false;
         self.hovered = None;
+        self.tray_hovered = false;
+        self.drag = None;
         if let Some(handle) = &self.handle {
             handle.fade_out(LEAVE_FADE);
         }
@@ -185,6 +224,8 @@ impl SwitcherDriver {
             inner.handle.update(move |overlay, _| {
                 overlay.shown = false;
                 overlay.hovered = None;
+                overlay.tray_hovered = false;
+                overlay.drag = None;
                 if let Some(handle) = &overlay.handle {
                     handle.fade_out(LEAVE_FADE);
                 }
@@ -194,6 +235,7 @@ impl SwitcherDriver {
 
         let reduce_motion = hud::reduce_motion();
         let (icons, names) = inner.apps.icons_and_names(bundles(&state.snapshot));
+        let tints = inner.apps.tints(bundles(&state.snapshot));
         let sizes = display_sizes();
         let placement = target_display(&state.snapshot, &sizes);
         let retarget = inner.display != placement.id;
@@ -214,6 +256,7 @@ impl SwitcherDriver {
             overlay.state = state;
             overlay.icons.extend(icons);
             overlay.names.extend(names);
+            overlay.tints.extend(tints);
             overlay.reduce_motion = reduce_motion;
             // Keyboard/session state updates take precedence over stale pointer hover.
             if overlay.hovered != overlay.state.selected {
@@ -268,7 +311,7 @@ fn target_display(
     }
 }
 
-/// Every bundle ID referenced anywhere in `snapshot` (tiles, floats and MRU list).
+/// Every bundle ID referenced anywhere in `snapshot` (tiles, floats, history and the rest).
 pub(super) fn bundles(snapshot: &UiSwitcherSnapshot) -> impl Iterator<Item = &String> {
     let from_displays = snapshot
         .displays
@@ -279,7 +322,11 @@ pub(super) fn bundles(snapshot: &UiSwitcherSnapshot) -> impl Iterator<Item = &St
             let floats = ws.floating.iter().filter_map(|f| f.bundle.as_ref());
             tiles.chain(floats)
         });
-    let from_recent = snapshot.recent.iter().filter_map(|w| w.bundle.as_ref());
+    let from_recent = snapshot
+        .recent
+        .iter()
+        .chain(&snapshot.unvisited)
+        .filter_map(|w| w.bundle.as_ref());
     from_displays.chain(from_recent)
 }
 
@@ -316,15 +363,33 @@ fn overlay_view(overlay: &SwitcherOverlay, cx: &mut Cx<SwitcherOverlay>) -> El {
         still,
         icons: &overlay.icons,
         names: &overlay.names,
+        tints: &overlay.tints,
         hair,
         live: true,
+        tray_hovered: overlay.tray_hovered,
+        drag: overlay.drag.as_ref(),
     };
     let content = (overlay.shown || !overlay.state.snapshot.displays.is_empty())
         .then(|| cards::render_stage(&view));
-    row()
+    // While dragging, the whole panel takes the pointer, so crossing the gap between the pills
+    // (or their shadows) never drops the drag to the window below.
+    let capture = overlay.dragging().then(|| {
+        rune::el()
+            .key("switcher-drag-capture")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .hit()
+            .cursor(rune::Cursor::Grabbing)
+    });
+    rune::el()
         .key("switcher-root")
         .w_full()
         .h_full()
-        .center()
-        .children(content)
+        .children(capture)
+        .child(
+            row()
+                .key("switcher-center")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .children(content),
+        )
 }

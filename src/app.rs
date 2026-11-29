@@ -76,8 +76,8 @@ pub use bridge::{
     UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
-    UiSwitcherDisplay, UiSwitcherFloat, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState,
-    UiSwitcherTile, UiSwitcherWindow, UiSwitcherWorkspace,
+    UiSwitcherApp, UiSwitcherDisplay, UiSwitcherDrop, UiSwitcherFloat, UiSwitcherSelection,
+    UiSwitcherSnapshot, UiSwitcherState, UiSwitcherTile, UiSwitcherWindow, UiSwitcherWorkspace,
 };
 pub use window_overlay::{
     UiWindowOverlay, UiWindowOverlayDisplay, UiWindowOverlayWindow, UiWindowOverlayWorkspace,
@@ -260,6 +260,8 @@ pub(crate) enum Action {
     SwitcherHover(UiSwitcherSelection),
     /// Pointer clicked a tile, floating chip or workspace card in the open Desk Switcher.
     SwitcherCommit(UiSwitcherSelection),
+    /// Pointer dropped a window on a workspace or its float shelf in the open Desk Switcher.
+    SwitcherDrop(UiSwitcherDrop),
     ToggleAutomatic,
     /// The first-run setup tour finished, so its hold on tiling ends.
     FinishSetup,
@@ -305,6 +307,9 @@ pub(crate) enum WorkerAction {
         target: crate::window_mru::SwitchWindowTarget,
         to: WorkspaceId,
     },
+    /// The open `⌘Tab` switcher's drop or `F`: put `target` from `workspace` on `to`,
+    /// floating (`Some(true)`), tiled (`Some(false)`) or as it is, without switching.
+    SwitcherPlace(UiSwitcherDrop),
     /// Pointer-initiated workspace selection from the status menu or Workspace HUD:
     /// switches and focuses without triggering mouse-follows-focus warping.
     SelectWorkspace(WorkspaceId),
@@ -381,6 +386,13 @@ impl WorkerAction {
             Self::SwitcherBring { target, to, .. } => {
                 format!("bring {target} to workspace {to} queued")
             }
+            Self::SwitcherPlace(UiSwitcherDrop {
+                target, to, float, ..
+            }) => match float {
+                Some(true) => format!("float {target} on workspace {to} queued"),
+                Some(false) => format!("tile {target} on workspace {to} queued"),
+                None => format!("move {target} to workspace {to} queued"),
+            },
             Self::WorkspaceBackAndForth => "workspace back-and-forth queued".into(),
             Self::MoveWorkspaceToDisplay(_) => "move workspace to display queued".into(),
             Self::Swipe(..) => "swipe queued".into(),

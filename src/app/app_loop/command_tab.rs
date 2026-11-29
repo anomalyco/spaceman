@@ -18,7 +18,7 @@ use crate::{
         switcher_tap::{self, SwitcherTap, SwitcherTapEvent},
         symbolic_hotkeys::{self, SkyLightSwitch},
     },
-    switcher::{Choice, Choices, Outcome, Switcher, SwitcherCommand},
+    switcher::{Choice, Choices, Outcome, Switcher, SwitcherCommand, Zone},
 };
 
 pub(in crate::app) struct CommandTab {
@@ -111,10 +111,12 @@ fn choices(snapshot: Option<&UiSwitcherSnapshot>) -> Choices {
     let windows = snapshot
         .recent
         .iter()
+        .chain(&snapshot.unvisited)
         .map(|window| Choice {
             workspace: window.workspace,
             target: window.target,
             bundle: window.bundle.clone(),
+            window: window.window,
         })
         .collect();
     let mut workspaces = Vec::new();
@@ -139,6 +141,11 @@ fn choices(snapshot: Option<&UiSwitcherSnapshot>) -> Choices {
                 .first()
                 .and_then(|display| display.visible)
         }),
+        shown: snapshot
+            .displays
+            .iter()
+            .filter_map(|display| display.visible)
+            .collect(),
     }
 }
 
@@ -265,6 +272,15 @@ impl MainThreadAgent {
         self.switcher_outcome(outcome);
     }
 
+    /// Pointer dropped a window on a workspace or its float shelf in the open switcher.
+    pub(super) fn switcher_drop(&mut self, drop: UiSwitcherDrop) {
+        let outcome =
+            self.command_tab
+                .switcher
+                .place(drop.workspace, drop.target, drop.to, drop.float);
+        self.switcher_outcome(outcome);
+    }
+
     /// What the scoped tap heard while the switcher showed.
     pub(super) fn switcher_tap(&mut self, event: SwitcherTapEvent) {
         let outcome = match event {
@@ -326,6 +342,19 @@ impl MainThreadAgent {
                     to,
                 });
             }
+            Some(SwitcherCommand::Place {
+                workspace,
+                target,
+                to,
+                float,
+            }) => {
+                self.switcher_worker_action(WorkerAction::SwitcherPlace(UiSwitcherDrop {
+                    workspace,
+                    target,
+                    to,
+                    float,
+                }));
+            }
             Some(SwitcherCommand::Quit(bundle)) => switcher_tap::quit_application(&bundle),
             Some(SwitcherCommand::Hide(bundle)) => switcher_tap::hide_application(&bundle),
             None => {}
@@ -341,12 +370,30 @@ impl MainThreadAgent {
     fn publish_switcher_state(&self) {
         let switcher = &self.command_tab.switcher;
         let state = if switcher.is_open() {
+            let windows = &switcher.choices().windows;
+            let apps = switcher
+                .apps()
+                .into_iter()
+                .map(|app| UiSwitcherApp {
+                    bundle: app.bundle,
+                    windows: app
+                        .windows
+                        .into_iter()
+                        .map(|index| UiSwitcherSelection {
+                            workspace: windows[index].workspace,
+                            target: Some(windows[index].target),
+                        })
+                        .collect(),
+                })
+                .collect();
             UiSwitcherState {
                 open: true,
                 selected: switcher
                     .selected()
                     .map(|(workspace, target)| UiSwitcherSelection { workspace, target }),
                 current_only: switcher.current_only(),
+                in_desks: switcher.zone() == Zone::Desks,
+                apps,
                 snapshot: self.bridge.switcher().unwrap_or_default(),
             }
         } else {
@@ -366,6 +413,7 @@ mod tests {
             workspace: WorkspaceId::new(workspace).unwrap(),
             target: SwitchWindowTarget::Slot(crate::SlotId(slot)),
             bundle: None,
+            window: u32::try_from(slot).unwrap(),
         }
     }
 
@@ -390,10 +438,16 @@ mod tests {
         let snapshot = UiSwitcherSnapshot {
             active: Some(window(2, 20)),
             recent: vec![window(1, 10), window(2, 20)],
+            unvisited: vec![window(3, 30)],
             displays: vec![display(2, &[1, 2]), display(3, &[2, 3])],
         };
         let read = choices(Some(&snapshot));
-        assert_eq!(read.windows.len(), 2);
+        assert_eq!(
+            read.windows.len(),
+            3,
+            "never-focused windows come after the history"
+        );
+        assert_eq!(read.windows[2].window, 30);
         assert_eq!(read.active, Some(1));
         assert_eq!(read.current, WorkspaceId::new(2).ok());
         let listed: Vec<_> = read.workspaces.iter().filter_map(|w| w.number()).collect();

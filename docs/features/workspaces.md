@@ -256,14 +256,24 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 │   next launch turns them on when the record is left (src/input_supervisor/symbolic_guard.rs)
 ├── Session (src/switcher.rs): Closed -> Armed on ⌘Tab -> ⌘ up within 120 ms: switch-target to
 │   the most recent other window, nothing shown; held 120 ms or a 2nd Tab -> Open, tap on ->
-│   Tab/⇧Tab, backtick, ←→/HL, ↑↓/KJ, 1-9, M (bring), Q/⇧H (quit/hide app), Esc -> ⌘ up commits;
-│   a ⌘ release heard before the press, a lost release (the tick reads ⌘), a tap timeout and a
-│   hold all end it. Covered by src/switcher/tests.rs
+│   Tab/⇧Tab (apps), backtick (the app's windows), ←→/HL (desks), ↓/J (into the tray, then the
+│   desk's windows), ↑/K (back to apps), 1-9, D (this desk only), M (bring), F (float/tile in
+│   place, on-screen workspaces only), Q/⇧H (quit/hide app), Esc -> ⌘ up commits; a ⌘ release
+│   heard before the press, a lost release (the tick reads ⌘), a tap timeout and a hold all end
+│   it. The row keeps its order while a session runs and the selection follows the window
+│   number across moves and floats. Covered by src/switcher/tests.rs
+├── Drag and drop (Action::SwitcherDrop -> SwitcherCommand::Place -> WorkerAction::SwitcherPlace):
+│   a tile, chip or app icon dropped on a desk moves (and tiles) the window, on a Float Shelf or
+│   header Float drop floats it there; floats and tiles before the move when its own desk shows,
+│   after it otherwise, refused when neither shows; the switcher stays open
+│   (src/app/switcher.rs switcher_place)
 └── Desk Switcher UI (agent/src/switcher/): prewarmed KeyPolicy::None non-activating Rune NSPanel
-    driven by UiNews::switcher; miniature desk cards via hud::grow::scale_tile_in, Fullscreen
-    stack decks, floating/Scratchpad chips, Display N rows on multi-display, critically damped
-    springing focus ring (cross-fades under Reduce Motion), pointer hover & click-to-commit,
-    zero window titles, and clean Workspace HUD handoff
+    driven by UiNews::switcher; two pills: an MRU app row (pill.rs: icon-tinted pedestal on a
+    critically damped spring, window pips, name label) and a desk tray (cards.rs, layout.rs:
+    miniature desks via hud::grow::scale_tile_in, landscape and portrait screens, Display N
+    labels, Fullscreen stack decks, Float Shelves, springing focus ring, same-app glow); drag
+    ghost and drop targets (drag.rs); pointer hover & click-to-commit, zero window titles, and
+    clean Workspace HUD handoff. Playground scenes in stage.rs, layout tests in tests.rs
 
 Focus follows                                              // ws.focus-follow
 ├── Focusing a window that lives on a hidden workspace (Dock, Cmd+Tab, notification)
@@ -501,7 +511,7 @@ on the same letter.
   `a_failed_switch_target_rolls_back`, `switch_target_rejects_a_window_the_workspace_does_not_have`,
   `the_switcher_snapshot_is_title_free`. Unit, `src/window/mru.rs` (ordering, slot rebinding,
   quick-tap target, per-workspace filter, resolution and cap); `src/control.rs`:
-  `parses_switch_target`. Gap: no UI reads the snapshot yet (Desk Switcher, PR 6 of the plan).
+  `parses_switch_target`. The Desk Switcher (`agent/src/switcher/`) reads it; `agent/src/switcher/tests.rs` covers its layout, drop targets and drop labels.
 - Unit (FakeBackend), `src/app/tests/workspace_order.rs`: `settings.workspace_order` orders
   `listed_workspaces` (unlisted workspaces follow in the default order; an entry neither enables a
   letter nor lists an empty workspace), the HUD row and three-finger swipes, and a config reload
