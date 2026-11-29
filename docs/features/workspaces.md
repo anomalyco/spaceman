@@ -209,7 +209,7 @@ Focus follows mouse ([labs] focus_follows_mouse, off)      // ws.focus-follows-m
     not) and back to that exact point hovers again (#522; src/app/tests/focus_follows_mouse.rs)
 
 Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
-├── Main thread (src/app/app_loop/window_overlay.rs, src/window_overlay.rs): the base modifier and
+├── Main thread (src/app/app_loop/window_overlay.rs, src/window/overlay.rs): the base modifier and
 │   Shift (Option+Shift) held alone for 150 ms (320 ms within 2 s of a key or hotkey), no button
 │   down, tiling on -> the worker reads every visible window 60 ms into the hold (no AX on the main
 │   thread) and one window is dimmed and gets a card when the hold completes
@@ -474,7 +474,7 @@ on the same letter.
   and a lagging report of the parked window does not follow back),
   `switch_target_focuses_a_float_by_its_window`, `switch_target_on_a_shown_workspace_only_moves_focus`,
   `a_failed_switch_target_rolls_back`, `switch_target_rejects_a_window_the_workspace_does_not_have`,
-  `the_switcher_snapshot_is_title_free`. Unit, `src/window_mru.rs` (ordering, slot rebinding,
+  `the_switcher_snapshot_is_title_free`. Unit, `src/window/mru.rs` (ordering, slot rebinding,
   quick-tap target, per-workspace filter, resolution and cap); `src/control.rs`:
   `parses_switch_target`. Gap: no UI reads the snapshot yet (Desk Switcher, PR 6 of the plan).
 - Unit (FakeBackend), `src/app/tests/workspace_order.rs`: `settings.workspace_order` orders

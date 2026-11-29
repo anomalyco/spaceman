@@ -134,7 +134,7 @@ See [Recovery](../recovery.md) for the safe manual procedure; never delete `park
   mid-session launches opening on the active workspace, mid-session relaunches (quit first or
   start first) returning to their workspace, floating placements staying floating
   (`a_recalled_floating_placement_keeps_the_window_floating`, issue 122), and settle-before-record. Pure tests in
-  `src/window_memory.rs` and `src/journal.rs` cover matching, eviction, diffing, debouncing,
+  `src/window/memory.rs` and `src/journal.rs` cover matching, eviction, diffing, debouncing,
   rotation, and the doctor summary. None involves a real reboot.
 - Unit, `src/updater/`: manifest decisions (the release service's shared vectors), download URLs
   confined to `anoma.ly/release/spaceman/files/`, size/SHA-256 checks, bundle identity, signature

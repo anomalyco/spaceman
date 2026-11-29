@@ -214,6 +214,7 @@ impl MainThreadAgent {
     fn reinstall_changed_shortcuts(&mut self, next: Shortcuts) {
         let workspaces = &self.hotkey_workspaces;
         let sender = &self.actions_sender;
+        let wake = &self.hotkey_wake;
         let delivery = &mut self.hotkey_delivery;
         let outcome = apply_with_rollback(
             &mut self.shortcuts,
@@ -221,7 +222,7 @@ impl MainThreadAgent {
             next,
             |shortcuts| HotkeyPlan::current(workspaces, shortcuts),
             |plan| {
-                let hotkeys = Hotkeys::install(sender.clone(), plan)?;
+                let hotkeys = Hotkeys::install(sender.clone(), Arc::clone(wake), plan)?;
                 log_event!("hotkeys: reloaded {} shortcuts", hotkeys.len());
                 for skipped in hotkeys.skipped() {
                     log_event!("hotkeys: {skipped}");

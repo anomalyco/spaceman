@@ -54,9 +54,13 @@ impl MainThreadAgent {
             return;
         }
         if self.hotkeys.is_none() {
-            match HotkeyPlan::current(&self.hotkey_workspaces, &self.shortcuts)
-                .and_then(|plan| Hotkeys::install(self.actions_sender.clone(), plan))
-            {
+            match HotkeyPlan::current(&self.hotkey_workspaces, &self.shortcuts).and_then(|plan| {
+                Hotkeys::install(
+                    self.actions_sender.clone(),
+                    Arc::clone(&self.hotkey_wake),
+                    plan,
+                )
+            }) {
                 Ok(registered) => {
                     log_event!("hotkeys: registered {} shortcuts", registered.len());
                     for skipped in registered.skipped() {

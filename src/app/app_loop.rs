@@ -35,6 +35,7 @@ pub enum TickOutcome {
 pub(super) struct AppLoopInit {
     pub(super) actions: Receiver<Action>,
     pub(super) actions_sender: Sender<Action>,
+    pub(super) hotkey_wake: HotkeyWake,
     pub(super) commands: Sender<WorkerCommand>,
     pub(super) results: Receiver<WorkerResult>,
     pub(super) cancelled: Arc<AtomicBool>,
@@ -64,6 +65,7 @@ pub(super) struct AppLoopInit {
 pub struct MainThreadAgent {
     actions: Receiver<Action>,
     actions_sender: Sender<Action>,
+    hotkey_wake: HotkeyWake,
     worker: WorkerDispatch,
     results: Receiver<WorkerResult>,
     cancelled: Arc<AtomicBool>,
@@ -167,9 +169,13 @@ impl MainThreadAgent {
         let (hotkeys, hotkey_error) = if start_auto_paused {
             (None, None)
         } else if trusted {
-            match HotkeyPlan::current(&init.hotkey_workspaces, &init.shortcuts)
-                .and_then(|plan| Hotkeys::install(init.actions_sender.clone(), plan))
-            {
+            match HotkeyPlan::current(&init.hotkey_workspaces, &init.shortcuts).and_then(|plan| {
+                Hotkeys::install(
+                    init.actions_sender.clone(),
+                    Arc::clone(&init.hotkey_wake),
+                    plan,
+                )
+            }) {
                 Ok(hotkeys) => {
                     log_event!("hotkeys: registered {} shortcuts", hotkeys.len());
                     for skipped in hotkeys.skipped() {
@@ -205,6 +211,7 @@ impl MainThreadAgent {
         let mut agent = Self {
             actions: init.actions,
             actions_sender: init.actions_sender,
+            hotkey_wake: init.hotkey_wake,
             worker,
             results: init.results,
             cancelled: init.cancelled,
@@ -319,12 +326,26 @@ impl MainThreadAgent {
         }
     }
 
-    pub fn tick(&mut self) -> TickOutcome {
-        self.check_restart_deadline(Instant::now());
+    /// Fast path woken directly by the main run loop's `CFRunLoopSource` when a global hotkey
+    /// fires: drains completed worker results (so a just-finished command frees the worker),
+    /// handles queued actions, and dispatches pending input to the worker immediately instead of
+    /// waiting for the 25 ms `NSTimer` tick.
+    pub fn drain_fast_actions(&mut self) -> TickOutcome {
+        if let Some(outcome) = self.drain_results() {
+            return outcome;
+        }
+        self.drain_actions();
+        if self.automatic {
+            self.dispatch_pending_input();
+        }
+        TickOutcome::Continue
+    }
+
+    fn drain_results(&mut self) -> Option<TickOutcome> {
         loop {
             let mut result = match self.results.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {
                     self.hotkeys = None;
                     self.release_hotkey_hold_on_stop();
@@ -344,7 +365,7 @@ impl MainThreadAgent {
                     } else {
                         status_item::set_status("Worker stopped unexpectedly");
                     }
-                    break;
+                    return None;
                 }
             };
             // A restore leaves nothing parked behind it; paused `debug` must
@@ -443,7 +464,7 @@ impl MainThreadAgent {
                             log_event!("update {version} installed; relaunching");
                             self.worker.stop();
                             termination::allow_next();
-                            return TickOutcome::Quit;
+                            return Some(TickOutcome::Quit);
                         }
                         Err(error) => self.update_failed(&error),
                     }
@@ -455,13 +476,13 @@ impl MainThreadAgent {
                 {
                     self.install_update_on_quit();
                     self.worker.stop();
-                    return TickOutcome::TerminateAppKit;
+                    return Some(TickOutcome::TerminateAppKit);
                 }
                 WorkerResult::Restored { failed: 0, .. } if self.exit_intent.is_some() => {
                     self.install_update_on_quit();
                     self.worker.stop();
                     termination::allow_next();
-                    return TickOutcome::Quit;
+                    return Some(TickOutcome::Quit);
                 }
                 WorkerResult::Restored { failed: 0, .. } => {
                     self.worker.finish_restore();
@@ -483,6 +504,13 @@ impl MainThreadAgent {
             {
                 self.cancel_unavailable_exit();
             }
+        }
+    }
+
+    pub fn tick(&mut self) -> TickOutcome {
+        self.check_restart_deadline(Instant::now());
+        if let Some(outcome) = self.drain_results() {
+            return outcome;
         }
 
         self.drain_controls();

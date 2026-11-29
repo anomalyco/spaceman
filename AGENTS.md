@@ -33,8 +33,9 @@ This file is the current engineering contract. README and `docs/` describe curre
 ## Architecture Map
 
 - `agent/`, `src/app.rs`, `src/app/app_loop.rs`, `src/app/app_loop/`, `src/app/worker.rs`,
-  `src/app/bridge.rs`: single-process Rune host (`spaceman-agent`), owner-only capped logging, 25 ms
-  `NSTimer` foreground pump, action queue, status, restore-before-exit coordination, in-process
+  `src/app/bridge.rs`: single-process Rune host (`spaceman-agent`), owner-only capped logging,
+  `CFRunLoopSource` fast-path wake for global hotkeys plus 25 ms `NSTimer` periodic pump, action
+  queue, status, restore-before-exit coordination, in-process
   Settings window (`General`, `Layout`, `Rules`, `Workspaces`, `Shortcuts`, `Activity`, `Labs`), first-run onboarding
   tour (`agent/src/onboarding.rs`, `agent/src/onboarding/`), non-activating Workspace HUD overlay (`agent/src/hud.rs`),
   Playground (`⇧⌘D` / `--playground`), and the worker boundary.
@@ -55,7 +56,7 @@ This file is the current engineering contract. README and `docs/` describe curre
   suggested arrangement — a pure, title-free classifier over the open windows (bundle ID, Launch
   Services category, size, resizability, display width), and the worker's one-shot move of those
   windows, its inventory, and its undo. It never writes a `route` rule.
-- `src/window_memory.rs`, `src/app/memory.rs`: advisory per-bundle placement memory and relaunch
+- `src/window.rs`, `src/window/{memory,mru,overlay}.rs`, `src/app/memory.rs`: advisory per-bundle placement memory and relaunch
   recall (storing local `title` and `AXDocument` in mode-`0600` `window-memory.json`).
   `src/journal.rs`, `src/journal/doctor.rs`, `src/app/journal.rs`: bounded arrangement/anomaly
   journal and the `spaceman doctor` summary.

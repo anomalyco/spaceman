@@ -16,7 +16,7 @@ use crate::{
     config::Config,
     control::{self, Command as ControlCommand, Request as ControlRequest},
     deep_link::OpenTarget,
-    hotkeys::{DeliveryWatch, HotkeyPlan, Hotkeys},
+    hotkeys::{DeliveryWatch, HotkeyPlan, HotkeyWake, Hotkeys},
     live, login_item, macos, permission_guide, status_item,
     swipe::{Fingers, Swipe},
     termination, url_handler,
@@ -90,6 +90,8 @@ pub struct HostCallbacks {
     pub open_target: Box<dyn FnMut(OpenTarget) -> Result<(), String>>,
     pub open_setup: Box<dyn FnMut() -> Result<(), String>>,
     pub save_hud: Box<dyn FnMut(bool) -> Result<(), String>>,
+    /// Signals the main run loop's fast-path `CFRunLoopSource` when a global hotkey fires.
+    pub wake_main_loop: Arc<dyn Fn() + Send + Sync>,
 }
 
 use app_loop::AppLoopInit;
@@ -647,10 +649,12 @@ impl PreparedAgent {
         let trusted = macos::accessibility_trusted();
         status_item::set_accessibility(trusted);
         let events = macos::WindowEventMonitor::new();
+        let hotkey_wake = Arc::clone(&callbacks.wake_main_loop);
         let mut agent = MainThreadAgent::new(
             AppLoopInit {
                 actions: self.actions,
                 actions_sender: self.actions_sender,
+                hotkey_wake: Arc::clone(&hotkey_wake),
                 commands: self.commands,
                 results: self.results,
                 cancelled: self.cancelled,
@@ -673,6 +677,7 @@ impl PreparedAgent {
                     open_target: Box::new(|_| Ok(())),
                     open_setup: Box::new(|| Ok(())),
                     save_hud: Box::new(|_| Ok(())),
+                    wake_main_loop: hotkey_wake,
                 },
             },
             launch_status,

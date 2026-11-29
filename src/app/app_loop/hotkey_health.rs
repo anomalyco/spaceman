@@ -70,7 +70,11 @@ impl MainThreadAgent {
         // Carbon cannot register the replacement chords until the old ones are released.
         self.hotkeys = None;
         self.hotkey_delivery.clear();
-        match Hotkeys::install(self.actions_sender.clone(), plan) {
+        match Hotkeys::install(
+            self.actions_sender.clone(),
+            Arc::clone(&self.hotkey_wake),
+            plan,
+        ) {
             Ok(hotkeys) => {
                 log_event!("hotkeys: registered {} shortcuts", hotkeys.len());
                 for skipped in hotkeys.skipped() {

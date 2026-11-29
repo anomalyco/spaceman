@@ -45,7 +45,8 @@ Every shortcut above can be rebound, unbound, or replaced in the config file's `
 see [Configuration › Shortcuts](configuration.md#shortcuts). The table lists the built-in defaults.
 Settings › Shortcuts shows each shortcut's current chord: click its keys and press a new chord to
 rebind it (`esc` cancels, `⌫` clears it), pick a Base modifier (`⌥`, `⌃⌥`, or `⌃⌥⌘`) to move
-every built-in shortcut at once, or toggle **Keep app visible on Option-click** (on by default,
+every built-in shortcut at once (the Modifier header shows whether the chosen modifier pauses or
+stays active during macOS Secure Input), or toggle **Keep app visible on Option-click** (on by default,
 `[shortcuts] option_click_keep_visible`) so clicking another app's window while holding `⌥` focuses
 it without hiding the current app (or hiding other apps on `⌥⌘`-click) while leaving in-app
 Option-clicks, menu bar items, open menus, the Dock, Control Center, and desktop clicks untouched.

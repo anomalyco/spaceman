@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     ptr,
-    sync::mpsc::Sender,
+    sync::{Arc, mpsc::Sender},
 };
 
 pub(crate) use delivery::DeliveryWatch;
@@ -56,7 +56,7 @@ unsafe extern "C" {
         handler_ref: *mut *mut c_void,
     ) -> i32;
     fn RemoveEventHandler(handler_ref: *mut c_void) -> i32;
-    fn GetApplicationEventTarget() -> *mut c_void;
+    fn GetEventDispatcherTarget() -> *mut c_void;
     fn RegisterEventHotKey(
         key_code: u32,
         modifiers: u32,
@@ -88,9 +88,22 @@ pub struct Hotkeys {
     skipped: Vec<String>,
 }
 
+/// Signals the main run loop to drain queued hotkey actions immediately instead of waiting for
+/// the periodic `NSTimer` tick.
+pub(crate) type HotkeyWake = Arc<dyn Fn() + Send + Sync>;
+
 /// Read by the Carbon handler.
 struct HandlerContext {
     sender: Sender<Action>,
+    wake: HotkeyWake,
+}
+
+impl HandlerContext {
+    fn dispatch(&self, hotkey_id: u32) {
+        if self.sender.send(Action::Hotkey(hotkey_id)).is_ok() {
+            (self.wake)();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -502,8 +515,12 @@ impl<'a> PlanBuilder<'a> {
 }
 
 impl Hotkeys {
-    pub fn install(sender: Sender<Action>, plan: HotkeyPlan) -> Result<Self, String> {
-        let context = Box::new(HandlerContext { sender });
+    pub fn install(
+        sender: Sender<Action>,
+        wake: HotkeyWake,
+        plan: HotkeyPlan,
+    ) -> Result<Self, String> {
+        let context = Box::new(HandlerContext { sender, wake });
         let context_pointer = (&raw const *context).cast_mut();
         let event_type = EventTypeSpec {
             event_class: EVENT_CLASS_KEYBOARD,
@@ -514,7 +531,7 @@ impl Hotkeys {
         // (or is leaked if removal fails), and `handler` is a valid out-pointer.
         let status = unsafe {
             InstallEventHandler(
-                GetApplicationEventTarget(),
+                GetEventDispatcherTarget(),
                 hotkey_handler,
                 1,
                 &raw const event_type,
@@ -601,7 +618,7 @@ impl Hotkeys {
 
     fn register(&mut self, key_code: u32, modifiers: u32, id: u32) -> Result<(), String> {
         let mut registration = ptr::null_mut();
-        // SAFETY: Carbon's application event target is valid on the main thread and `registration`
+        // SAFETY: Carbon's event dispatcher target is valid on the main thread and `registration`
         // is a valid out-pointer.
         let status = unsafe {
             RegisterEventHotKey(
@@ -611,7 +628,7 @@ impl Hotkeys {
                     signature: SIGNATURE,
                     id,
                 },
-                GetApplicationEventTarget(),
+                GetEventDispatcherTarget(),
                 0,
                 &raw mut registration,
             )
@@ -666,7 +683,7 @@ unsafe extern "C" fn hotkey_handler(
         )
     };
     if status == 0 && hotkey_id.signature == SIGNATURE {
-        drop(context.sender.send(Action::Hotkey(hotkey_id.id)));
+        context.dispatch(hotkey_id.id);
     }
     0
 }
@@ -1290,5 +1307,32 @@ mod tests {
             .find(|registration| registration.description == "switch workspace 1")
             .unwrap();
         assert_eq!(switch_1.modifiers, CONTROL_KEY | OPTION_KEY);
+    }
+
+    #[test]
+    fn handler_dispatch_queues_hotkey_and_signals_wake_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let context = HandlerContext {
+            sender,
+            wake: Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+
+        context.dispatch(7);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(receiver.try_recv(), Ok(Action::Hotkey(7))));
+
+        drop(receiver);
+        context.dispatch(8);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "disconnected channel does not spuriously wake the run loop"
+        );
     }
 }
