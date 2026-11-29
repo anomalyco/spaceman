@@ -533,15 +533,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let Some(order) = self.backend.onscreen_window_order() else {
             return;
         };
-        let rank: HashMap<u32, usize> = order
-            .iter()
-            .enumerate()
-            .map(|(rank, id)| (*id, rank))
-            .collect();
         // Off-screen windows uncover nothing; they sort first.
-        items.sort_by_key(|item| {
-            std::cmp::Reverse(rank.get(&window_id(item)).copied().unwrap_or(usize::MAX))
-        });
+        sort_back_to_front(items, &order, window_id);
     }
 
     /// Undo a partially applied switch: bring the outgoing windows back and

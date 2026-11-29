@@ -108,6 +108,49 @@ fn overlap(a: Rect, b: Rect) -> (i64, i64) {
     (width, height)
 }
 
+/// Whether `covers` together hide every pixel of `frame`. An empty frame is hidden.
+#[must_use]
+pub fn covered(frame: Rect, covers: &[Rect]) -> bool {
+    let right = |rect: Rect| i64::from(rect.x) + i64::from(rect.width);
+    let bottom = |rect: Rect| i64::from(rect.y) + i64::from(rect.height);
+    let reaching: Vec<Rect> = covers
+        .iter()
+        .copied()
+        .filter(|cover| {
+            let (width, height) = overlap(frame, *cover);
+            width > 0 && height > 0
+        })
+        .collect();
+    // The grid the covers' edges rule over the frame: hidden whole when every cell is.
+    let cuts = |start: i64, end: i64, edges: &dyn Fn(Rect) -> [i64; 2]| {
+        let mut at: Vec<i64> = reaching
+            .iter()
+            .flat_map(|cover| edges(*cover))
+            .map(|edge| edge.clamp(start, end))
+            .chain([start, end])
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        at
+    };
+    let columns = cuts(i64::from(frame.x), right(frame), &|cover| {
+        [i64::from(cover.x), right(cover)]
+    });
+    let rows = cuts(i64::from(frame.y), bottom(frame), &|cover| {
+        [i64::from(cover.y), bottom(cover)]
+    });
+    columns.windows(2).all(|column| {
+        rows.windows(2).all(|row| {
+            reaching.iter().any(|cover| {
+                i64::from(cover.x) <= column[0]
+                    && right(*cover) >= column[1]
+                    && i64::from(cover.y) <= row[0]
+                    && bottom(*cover) >= row[1]
+            })
+        })
+    })
+}
+
 /// Whether more of `frame` than the one-pixel parking strip shows on any display.
 /// Center containment is not enough: a window wider than its tile overflows the
 /// display edge with its center outside while most of it stays visible.
@@ -233,6 +276,39 @@ pub fn parked_frame_clear_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_is_covered_only_when_every_pixel_is_hidden() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let frame = rect(100, 100, 400, 300);
+        assert!(!covered(frame, &[]));
+        assert!(covered(frame, &[rect(0, 0, 1000, 1000)]));
+        assert!(covered(frame, &[frame]));
+        // Two halves meeting edge to edge hide it whole; leave a one-point gap and it shows.
+        assert!(covered(
+            frame,
+            &[rect(100, 100, 200, 300), rect(300, 100, 200, 300)]
+        ));
+        assert!(!covered(
+            frame,
+            &[rect(100, 100, 200, 300), rect(301, 100, 199, 300)]
+        ));
+        // Overlapping covers, and ones that only touch or miss it.
+        assert!(covered(
+            frame,
+            &[rect(50, 50, 300, 400), rect(250, 90, 300, 320)]
+        ));
+        assert!(!covered(
+            frame,
+            &[rect(500, 100, 300, 300), rect(0, 0, 450, 399)]
+        ));
+        assert!(covered(rect(0, 0, 0, 300), &[]));
+    }
 
     #[test]
     fn a_window_overflowing_the_display_edge_still_shows() {

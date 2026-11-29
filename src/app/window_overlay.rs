@@ -55,8 +55,9 @@ pub struct UiWindowOverlayDisplay {
     pub fullscreen: bool,
     /// Every workspace a window can be sent to, in listing order.
     pub workspaces: Vec<UiWindowOverlayWorkspace>,
-    /// Its visible windows: tiles in layout order (only the front one in Fullscreen Layout),
-    /// then floats.
+    /// Its visible windows, back to front as the window server stacks them, without any that
+    /// windows in front hide whole. Only the front tile of Fullscreen Layout shows. With no
+    /// stacking to go by: tiles in layout order, then floats.
     pub windows: Vec<UiWindowOverlayWindow>,
 }
 
@@ -120,6 +121,40 @@ fn display_numbers(outputs: &macos::DisplayOutputs) -> HashMap<&str, usize> {
         .collect()
 }
 
+/// What one snapshot of the window server says, shared by every display's overlay.
+#[derive(Clone, Copy)]
+struct Evidence<'a> {
+    /// On-screen windows' frames, by window ID.
+    frames: &'a HashMap<u32, crate::Rect>,
+    /// On-screen window IDs, front-most first. Empty when the window server gave none.
+    stacking: &'a [u32],
+    focused: Option<&'a crate::PhysicalWindowId>,
+}
+
+/// `windows` (tiles, then floats) back to front as `stacking` (front-most first) has them,
+/// less every window that the stacked windows in front of it hide whole. A window `stacking`
+/// leaves out goes to the back, keeping its place among the others it leaves out, and hides
+/// nothing: only the window server's order proves one window is behind another.
+fn stack(mut windows: Vec<UiWindowOverlayWindow>, stacking: &[u32]) -> Vec<UiWindowOverlayWindow> {
+    sort_back_to_front(&mut windows, stacking, |window| window.window.window_id);
+    let rank = |window: &UiWindowOverlayWindow| stacking.contains(&window.window.window_id);
+    let hidden: Vec<bool> = (0..windows.len())
+        .map(|index| {
+            let fronts: Vec<crate::Rect> = windows[index + 1..]
+                .iter()
+                .filter(|front| rank(front))
+                .map(|front| front.frame)
+                .collect();
+            crate::geometry::covered(windows[index].frame, &fronts)
+        })
+        .collect();
+    windows
+        .into_iter()
+        .zip(hidden)
+        .filter_map(|(window, hidden)| (!hidden).then_some(window))
+        .collect()
+}
+
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(super) fn window_overlay_command(
         &mut self,
@@ -171,14 +206,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // The full CG list retains bounds for hidden apps and ordered-out panels whose
         // AXWindow still exists. Only fresh on-screen evidence can produce a card.
         let frames = self.backend.onscreen_window_frames().unwrap_or_default();
+        // Read after the frames: a window missing here has left the screen since.
+        let stacking = self.backend.onscreen_window_order().unwrap_or_default();
         let focused = self.backend.focused_window();
         let displays = visible
             .iter()
             .filter(|resolved| self.scope.manages_selector(&resolved.selector))
             .take(HUD_MAX_DISPLAYS)
             .map(|resolved| {
-                let focused = focused.as_ref();
-                self.window_overlay_display(resolved, &visible, &tiles, &frames, focused, outputs)
+                let evidence = Evidence {
+                    frames: &frames,
+                    stacking: &stacking,
+                    focused: focused.as_ref(),
+                };
+                self.window_overlay_display(resolved, &visible, &tiles, &evidence, outputs)
             })
             .collect();
         UiWindowOverlay { displays }
@@ -189,10 +230,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         resolved: &ResolvedWorkspace,
         visible: &[ResolvedWorkspace],
         tiles: &[NavigationTile],
-        frames: &HashMap<u32, crate::Rect>,
-        focused: Option<&crate::PhysicalWindowId>,
+        evidence: &Evidence<'_>,
         outputs: &macos::DisplayOutputs,
     ) -> UiWindowOverlayDisplay {
+        let Evidence {
+            frames, focused, ..
+        } = *evidence;
         let workspace = resolved.workspace;
         let fullscreen = self.workspaces.deck(workspace).is_monocle();
         let visible_frame = |window: &crate::PhysicalWindowId| {
@@ -268,7 +311,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         floats.sort_by(|a, b| a.window.cmp(&b.window));
         windows.extend(floats);
-        windows.truncate(MAX_WINDOWS);
+        let mut windows = stack(windows, evidence.stacking);
+        windows.drain(..windows.len().saturating_sub(MAX_WINDOWS));
         let numbers = display_numbers(outputs);
         let workspaces = self
             .config

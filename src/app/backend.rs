@@ -10,6 +10,20 @@ struct ParkedWindowsRef<'a>(
     #[serde(with = "crate::serde_map")] &'a HashMap<crate::PhysicalWindowId, crate::Rect>,
 );
 
+/// Sorts `items` back to front by `order`, the on-screen window IDs front-most first
+/// ([`WorkspaceBackend::onscreen_window_order`]). Items `order` leaves out go to the very back;
+/// the sort is stable, so items of one rank keep their order.
+pub(super) fn sort_back_to_front<T>(items: &mut [T], order: &[u32], window_id: impl Fn(&T) -> u32) {
+    let rank: HashMap<u32, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(rank, id)| (*id, rank))
+        .collect();
+    items.sort_by_key(|item| {
+        std::cmp::Reverse(rank.get(&window_id(item)).copied().unwrap_or(usize::MAX))
+    });
+}
+
 pub(super) trait WorkspaceBackend {
     /// The worker's clock. Parking's settle, retry and exemption windows read
     /// time only through it, so tests can step it instead of sleeping.

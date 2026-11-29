@@ -1,7 +1,7 @@
 //! The dim: a dark wash over the one window the overlay acts on, out to that window's own
 //! corners, so its card stands clear of whatever the window shows. Nothing is outlined, and no
-//! other window is touched. Where a float covers the window the wash stops, round that float's
-//! corners, as the window itself does. It never takes the pointer: a click on it reaches the
+//! other window is touched. Where a window in front covers it, tile or float, the wash stops,
+//! round that window's corners, as the window itself does. It never takes the pointer: a click on it reaches the
 //! window below.
 //!
 //! Every window also gets a `sense`: its frame, drawn as nothing, where the pointer is heard.

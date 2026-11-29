@@ -222,7 +222,7 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 │   only that display shows a card. As the overlay shows, the pointer's place is read once, so
 │   the first frame is already on that window. No other window gets a card or any mark
 ├── Dim (agent/src/window_overlay/dim.rs): an obsidian wash at 34% over that window, to its
-│   12 pt corners, cut round every float in front of it; no outline, no accent colour; never
+│   12 pt corners, cut round every window (tile or float) in front of it; no outline, no accent colour; never
 │   takes the pointer. Moving to another window fades one out and the other in, in place
 ├── Card (agent/src/window_overlay/card.rs, chips.rs), two rows: app icon and name (never a
 │   title) with a hint beside it only while the pointer is on a control (what a click would do,
@@ -232,14 +232,17 @@ Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
 │   right); icon buttons Float, Pin, Fullscreen (tiles), bright while on; arrows to swap with a
 │   neighbouring tile. A window narrower than the second row wraps it onto more lines
 ├── Placement (agent/src/window_overlay/place.rs): centred on the largest part of the window that
-│   no float in front covers, whole inside the display
+│   no window in front covers, whole inside the display
 ├── Buttons act on the card's window, focused or not, through the focused-window commands' own code
 │   (src/app/window_overlay.rs); no activation, focus change or pointer warp; the card refreshes
 │   while held
 └── Fullscreen Layout offers only the front tile. A window can be the one only with fresh
     on-screen WindowServer bounds intersecting its display beyond the parking strip; hidden,
     minimized, dismissed panels (even with a live AXWindow), missing and zero-size windows never
-    are. Covered by src/app/tests/window_overlay.rs
+    are. Windows stack back to front by the WindowServer's on-screen order (tiles then floats when
+    it gives none), and one the windows in front of it hide whole is never the one, so a float
+    behind a tile never takes the pointer or touches that tile's dim or card. Covered by
+    src/app/tests/window_overlay.rs
 
 ⌘Tab switcher ([labs] command_tab, off)                    // ws.command-tab
 ├── Taking ⌘Tab (src/app/app_loop/command_tab.rs): Lab on, tiling on, Accessibility, no hold, not

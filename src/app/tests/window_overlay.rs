@@ -356,3 +356,101 @@ fn a_pinned_float_straddling_two_displays_gets_one_card_where_its_center_sits() 
         .collect();
     assert_eq!(cards, vec!["secondary-id"]);
 }
+
+fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
+    crate::Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// The main display's cards, back to front, by window ID.
+fn stacked(overlay: &UiWindowOverlay) -> Vec<u32> {
+    overlay.displays[0]
+        .windows
+        .iter()
+        .map(|card| card.window.window_id)
+        .collect()
+}
+
+/// `window(10)` tiled across the main display, `window(20)` floating where `float` puts it.
+fn tile_and_float(float: crate::Rect, stacking: Option<Vec<u32>>) -> UiWindowOverlay {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+    let screen = outputs().main().frame;
+    runtime.backend.server_frames.insert(window(10), screen);
+    runtime.backend.server_frames.insert(window(20), float);
+    runtime.backend.stacking = stacking;
+    run(&mut runtime, WindowOverlayCommand::Snapshot)
+}
+
+#[test]
+fn a_float_wholly_behind_a_tile_has_no_card() {
+    // System Settings floating behind a tile that fills the display: nothing of it shows, so
+    // it can't take the pointer, cut a hole in the tile's dim or push the tile's card aside.
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![10, 20]));
+    assert_eq!(stacked(&overlay), vec![10]);
+    // In front of the tile, the same float is listed after it.
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![20, 10]));
+    assert_eq!(stacked(&overlay), vec![10, 20]);
+}
+
+#[test]
+fn a_float_peeking_out_from_behind_a_tile_is_listed_behind_it() {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+    runtime
+        .backend
+        .server_frames
+        .insert(window(10), rect(0, 20, 700, 780));
+    runtime
+        .backend
+        .server_frames
+        .insert(window(20), rect(500, 100, 400, 300));
+    runtime.backend.stacking = Some(vec![10, 20]);
+    let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+    assert_eq!(stacked(&overlay), vec![20, 10]);
+}
+
+#[test]
+fn overlapping_floats_follow_the_window_servers_stacking_not_their_ids() {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(10)));
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+    let (first, second) = (rect(100, 100, 400, 300), rect(300, 200, 400, 300));
+    runtime.backend.server_frames.insert(window(10), first);
+    runtime.backend.server_frames.insert(window(20), second);
+    for (stacking, expected) in [(vec![10, 20], vec![20, 10]), (vec![20, 10], vec![10, 20])] {
+        runtime.backend.stacking = Some(stacking);
+        let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+        assert_eq!(stacked(&overlay), expected);
+    }
+    // A float in front that hides the other whole leaves it no card.
+    runtime
+        .backend
+        .server_frames
+        .insert(window(20), rect(150, 150, 100, 100));
+    runtime.backend.stacking = Some(vec![10, 20]);
+    let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+    assert_eq!(stacked(&overlay), vec![10]);
+}
+
+#[test]
+fn without_stacking_evidence_every_window_keeps_its_card_tiles_then_floats() {
+    // No order from the window server, or one that names neither window: nothing proves the
+    // float is behind the tile, so neither is dropped, and the order is the same every time.
+    for stacking in [None, Some(vec![]), Some(vec![999])] {
+        for _ in 0..2 {
+            let overlay = tile_and_float(rect(600, 100, 300, 300), stacking.clone());
+            assert_eq!(stacked(&overlay), vec![10, 20], "{stacking:?}");
+        }
+    }
+    // A window the order leaves out sits at the back but hides nothing; one it lists still
+    // hides what is behind it.
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![20]));
+    assert_eq!(stacked(&overlay), vec![10, 20]);
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![10]));
+    assert_eq!(stacked(&overlay), vec![10]);
+}

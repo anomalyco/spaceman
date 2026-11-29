@@ -139,7 +139,7 @@ impl Hover {
     }
 
     /// The window the pointer is on: the one whose card it is over, else the frontmost of
-    /// `windows` (tiles, then floats) whose frame holds it.
+    /// `windows` (back to front, as the worker stacks them) whose frame holds it.
     #[must_use]
     pub fn window<'a>(
         &'a self,
@@ -278,12 +278,7 @@ pub fn layers(scene: &Scene<'_>) -> Vec<El> {
         return layers;
     };
     let window = &display.windows[index];
-    // A float is in front of every tile and of the floats listed before it.
-    let fronts: Vec<Rect> = display.windows[index + 1..]
-        .iter()
-        .filter(|other| other.floating)
-        .map(|other| other.frame)
-        .collect();
+    let fronts = fronts(&display.windows, index);
     let name = window
         .bundle_id
         .as_deref()
@@ -308,6 +303,15 @@ pub fn layers(scene: &Scene<'_>) -> Vec<El> {
     layers.push(dim::dim(window, display.screen, &fronts));
     layers.push(card::card(window, parts));
     layers
+}
+
+/// The frames of the windows in front of `windows[index]`: every one listed after it, tile or
+/// float, since the worker lists them back to front as the window server stacks them.
+fn fronts(windows: &[UiWindowOverlayWindow], index: usize) -> Vec<Rect> {
+    windows[index + 1..]
+        .iter()
+        .map(|other| other.frame)
+        .collect()
 }
 
 /// What every panel shares, so only one of them shows a card.
@@ -678,6 +682,67 @@ mod tests {
             assert_eq!(hover, Hover::default());
             assert_eq!(active(&hover, &windows, false), Some(0));
         }
+    }
+
+    fn at(
+        window_id: u32,
+        floating: bool,
+        (x, y, width, height): (i32, i32, i32, i32),
+    ) -> UiWindowOverlayWindow {
+        UiWindowOverlayWindow {
+            frame: Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            ..window(window_id, floating)
+        }
+    }
+
+    #[test]
+    fn a_float_behind_a_tile_is_in_front_of_nothing_and_loses_the_overlap() {
+        // The worker lists a float a tile overlaps before that tile: the float peeks out on
+        // the right of the tile.
+        let float = at(2, true, (500, 100, 400, 300));
+        let tile = at(1, false, (0, 0, 700, 800));
+        let windows = [float, tile];
+        // The tile is in front of the float, and nothing is in front of the tile, so its dim
+        // has no float-shaped hole and its card is never pushed aside.
+        assert_eq!(fronts(&windows, 0), vec![windows[1].frame]);
+        assert!(fronts(&windows, 1).is_empty());
+        // On the overlap: the tile, which covers it there.
+        let mut hover = Hover::default();
+        hover.frame(&id(1), true);
+        hover.frame(&id(2), true);
+        assert_eq!(active(&hover, &windows, false), Some(1));
+        assert_eq!(
+            active(&Hover::seeded(&windows, Some((600, 200))), &windows, false),
+            Some(1)
+        );
+        // On the edge that peeks out: the float.
+        hover.frame(&id(1), false);
+        assert_eq!(active(&hover, &windows, false), Some(0));
+        assert_eq!(
+            active(&Hover::seeded(&windows, Some((800, 200))), &windows, false),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_window_is_cut_round_every_window_in_front_tile_or_float() {
+        // Back to front: a float, a tile over part of it, and a float over both.
+        let windows = [
+            at(3, true, (100, 100, 400, 300)),
+            at(1, false, (300, 0, 700, 800)),
+            at(4, true, (350, 150, 200, 200)),
+        ];
+        assert_eq!(
+            fronts(&windows, 0),
+            vec![windows[1].frame, windows[2].frame]
+        );
+        assert_eq!(fronts(&windows, 1), vec![windows[2].frame]);
+        assert!(fronts(&windows, 2).is_empty());
     }
 
     #[test]
