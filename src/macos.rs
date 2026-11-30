@@ -8,7 +8,7 @@ mod keys;
 mod option_click;
 mod presenter;
 pub mod secure_input;
-mod spaces;
+pub(crate) mod spaces;
 mod swipes;
 pub mod switcher_tap;
 pub mod symbolic_hotkeys;
@@ -57,7 +57,7 @@ pub use presenter::{
 };
 pub use spaces::{last_active_space_change, last_space_gesture, take_active_space_changed};
 pub use swipes::SwipeMonitor;
-pub use tabs::{TabDetachResult, detach_tab};
+pub use tabs::{TabDetachResult, detach_tab, window_has_multiple_tabs};
 
 use apply::{cache_managed_window, evict_managed_app, prune_managed_app};
 use ax::{
@@ -769,10 +769,10 @@ fn observe_window(
     let dialog = is_dialog(accessory, modal, bar, hint);
     let resizable = !dialog
         && is_settable(window, "AXSize").map_err(|error| format!("AXSize settable: {error:?}"))?;
-    let title = match attributes.get::<CFString>(WindowAttribute::Title) {
-        Ok(title) => Some(std::sync::Arc::from(title.to_string())),
-        Err(_) => None,
-    };
+    let title = attributes
+        .get::<CFString>(WindowAttribute::Title)
+        .ok()
+        .map(|title| std::sync::Arc::from(title.to_string()));
     let document = attributes
         .get::<CFString>(WindowAttribute::Document)
         .ok()

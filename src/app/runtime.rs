@@ -7,6 +7,7 @@ pub(super) use debug::RuntimeDebug;
 pub(super) struct CycleStatus {
     pub(super) missing_frontmost_window: Option<AppInstanceId>,
     pub(super) close_recheck: Option<Instant>,
+    pub(super) space_hold_until: Option<Instant>,
     pub(super) active: Vec<WorkspaceId>,
     pub(super) layouts: Vec<status_item::WorkspaceLayout>,
     pub(super) menu: Vec<status_item::DisplayWorkspaces>,
@@ -91,6 +92,7 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) last_tab_detach_handoff: Option<super::detach_tab::TabDetachHandoff>,
     /// The setup tour's arrangement: where it sends unowned windows, and how to undo it.
     pub(super) arranging: super::arrange::ArrangeState,
+    pub(super) space_transition: space_transition::SpaceTransitionState,
 }
 
 impl WorkspaceRuntime<MacWorkspaceBackend> {
@@ -416,6 +418,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             tab_detach: None,
             last_tab_detach_handoff: None,
             arranging: super::arrange::ArrangeState::default(),
+            space_transition: space_transition::SpaceTransitionState::default(),
         }
     }
 
@@ -748,6 +751,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         CycleStatus {
             missing_frontmost_window: None,
             close_recheck: None,
+            space_hold_until: None,
             layouts: self.status_layouts(visible, outputs),
             menu: self.workspace_menu(visible, outputs),
             active,

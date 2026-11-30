@@ -130,7 +130,9 @@ overrides the default for what it decides: `action = "tile"` tiles one of these 
   to reach it). Otherwise it opens on the workspace where it was first observed. A rule does not
   repeatedly route existing slots, including a native-tab physical replacement in any app: an
   incoming tab that takes over its tile's slot stays on that tile's workspace, even under a
-  `windows = "all"` rule. A window that appears exactly at one of its app's tiles mid tab switch
+  `windows = "all"` rule, whereas a freshly created standalone window that happens to open at a
+  closed capped tile's frame still follows the route (#615). A window with tab evidence that
+  appears exactly at one of its app's tiles mid tab switch
   (the old tab still listed there, or focus not on it yet) waits up to a second for that switch
   to settle before such a rule routes it as a new window. If the tile's own window is still
   there and still focused when that second is up, the app moved that tab out of its group (its

@@ -112,6 +112,7 @@ pub struct MainThreadAgent {
     pending_inputs: InputQueue,
     /// A command waited out a Space slide's layout hold; retile before it runs (#770).
     retile_before_input: bool,
+    space_hold_until: Option<Instant>,
     gesture_tracker: GestureTracker,
     last_refresh: Instant,
     observation_recheck: Option<Instant>,
@@ -236,6 +237,7 @@ impl MainThreadAgent {
             latest_debug: None,
             pending_inputs: InputQueue::default(),
             retile_before_input: false,
+            space_hold_until: None,
             gesture_tracker: GestureTracker::default(),
             last_refresh: initial_refresh,
             observation_recheck: None,
@@ -380,6 +382,7 @@ impl MainThreadAgent {
                         .flatten()
                         .min();
                     if let Ok(status) = &result {
+                        self.space_hold_until = status.space_hold_until;
                         let opening = opening_recheck(
                             Instant::now(),
                             self.opening_until,
@@ -552,6 +555,7 @@ impl MainThreadAgent {
         self.sync_command_tab();
         self.pending_inputs.clear();
         self.retile_before_input = false;
+        self.space_hold_until = None;
         self.gesture_tracker.clear();
         self.ui_dirty = true;
         self.worker.request_restore(kind);

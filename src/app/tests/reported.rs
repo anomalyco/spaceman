@@ -1,5 +1,6 @@
 //! Regression tests for reported issues, one file per report.
 
+mod activation_space_change;
 mod app_moves_tile_once;
 mod back_and_forth_fast_shortcuts;
 mod back_and_forth_pinned_focus;
@@ -57,6 +58,7 @@ mod right_button_blocks_warp;
 mod rollback_stalled_restore;
 mod route_after_manual_float;
 mod route_after_rule_float;
+mod route_all_capped_reopen;
 mod route_all_native_tab;
 mod route_float_gap;
 mod route_menu_strip;

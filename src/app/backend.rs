@@ -135,6 +135,15 @@ pub(super) trait WorkspaceBackend {
     fn active_space_changed_at(&mut self) -> Option<Instant> {
         None
     }
+    /// When macOS last unhid an application (`NSWorkspaceDidUnhideApplicationNotification`).
+    fn application_unhidden_at(&mut self) -> Option<Instant> {
+        None
+    }
+    /// Whether `window_server_frames` lists every ordinary WindowServer window,
+    /// ordered-out native tabs included (`CGWindowListOption::OptionAll`).
+    fn tracks_all_window_ids(&self) -> bool {
+        false
+    }
     /// Whether every display is asleep (closed lid, display sleep, background wake).
     fn displays_asleep(&mut self) -> bool {
         false
@@ -146,6 +155,10 @@ pub(super) trait WorkspaceBackend {
     }
     fn raise_window(&mut self, window: &crate::PhysicalWindowId) -> bool;
     fn focus_window(&mut self, window: &crate::PhysicalWindowId) -> bool;
+    /// Whether the key `window` currently holds more than one native tab.
+    fn window_has_multiple_tabs(&mut self, _window: &crate::PhysicalWindowId) -> bool {
+        false
+    }
     /// Presses the app's "Move Tab to New Window" for its focused `window`.
     fn detach_tab(&mut self, window: &crate::PhysicalWindowId) -> macos::TabDetachResult;
     fn pointer_location(&mut self) -> Option<(i32, i32)> {
@@ -351,6 +364,14 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         macos::last_active_space_change()
     }
 
+    fn application_unhidden_at(&mut self) -> Option<Instant> {
+        macos::spaces::last_application_unhide()
+    }
+
+    fn tracks_all_window_ids(&self) -> bool {
+        true
+    }
+
     fn displays_asleep(&mut self) -> bool {
         macos::displays_asleep()
     }
@@ -365,6 +386,10 @@ impl WorkspaceBackend for MacWorkspaceBackend {
 
     fn focus_window(&mut self, window: &crate::PhysicalWindowId) -> bool {
         macos::focus_window(window)
+    }
+
+    fn window_has_multiple_tabs(&mut self, window: &crate::PhysicalWindowId) -> bool {
+        macos::window_has_multiple_tabs(window)
     }
 
     fn detach_tab(&mut self, window: &crate::PhysicalWindowId) -> macos::TabDetachResult {

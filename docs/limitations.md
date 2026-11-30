@@ -28,12 +28,15 @@ Spaceman is an experimental public preview, not a broadly qualified release.
   fingers lift, so layout also waits once three or four fingers slide sideways on the trackpad and
   for about 1.5 s after they lift (#513, #572), even if a resting thumb lifts or a palm brushes the
   trackpad mid-swipe (#677); Spaceman's own workspace swipe delays layout the same way, while
-  resting fingers do not. A Space change made from the keyboard (Control+arrow) is held only from
+  resting fingers do not. Activating an app whose window is on another Space holds layout for
+  about 0.7 s before macOS reports the Space change too, while same-Space activations remain
+  immediate (#745). A Space change made from the keyboard (Control+arrow) is held only from
   when macOS reports it. A move, focus, resize, layout, float or pin shortcut, or the matching
   `spaceman ctl` command (`move`, `focus`, `move-direction`, `resize`, `balance`, `layout`, ...),
-  sent during that 0.7 s, or within about 1.5 s after three or four fingers slide sideways on the
-  trackpad (whether or not macOS reports a change), waits for it to end and then acts on the
-  arriving desktop's windows (#770, #777). One sent between Control+arrow and the macOS report is
+  sent during that 0.7 s, during an activation-started Space hold, or within about 1.5 s after
+  three or four fingers slide sideways on the trackpad (whether or not macOS reports a change),
+  waits for it to end and then acts on the arriving desktop's windows (#745, #770, #777). One sent
+  between Control+arrow and the macOS report is
   not held and still acts on the desktop being left.
   Accessibility cannot reach a parked window on a Space that isn't showing, so pausing or quitting
   there waits, with its recovery entry kept, until that Space is shown.

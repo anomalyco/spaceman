@@ -41,6 +41,20 @@ const MENU_COMMANDS: &str =
 /// Apple, app, File and Edit menus are never read.
 const TRAILING_MENUS: usize = 4;
 
+/// Whether the key window of `window`'s application currently holds more than
+/// one native tab (`moveTabToNewWindow:` exists and is enabled). Read-only:
+/// never presses the item.
+#[must_use]
+pub fn window_has_multiple_tabs(window: &PhysicalWindowId) -> bool {
+    autoreleasepool(|_| {
+        let application = application_element(window.app.pid);
+        let Ok(Some(item)) = move_tab_item(&application) else {
+            return false;
+        };
+        attribute::<CFBoolean>(&item, "AXEnabled").is_ok_and(|enabled| enabled.value())
+    })
+}
+
 /// Presses the "Move Tab to New Window" item of `window`'s application,
 /// which acts on its key window: the focused `window`.
 pub fn detach_tab(window: &PhysicalWindowId) -> TabDetachResult {

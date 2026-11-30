@@ -165,6 +165,12 @@ struct FakeBackend {
     other_button_down: bool,
     /// When macOS last changed the active Space.
     space_changed_at: Option<Instant>,
+    /// When macOS last unhid an application.
+    unhidden_at: Option<Instant>,
+    /// Whether `window_server_frames` simulates full `.optionAll` window-ID tracking (#615).
+    tracks_all_window_ids: bool,
+    /// Windows whose key window currently holds 2+ native tabs (`moveTabToNewWindow:` enabled).
+    multi_tab_windows: HashSet<crate::PhysicalWindowId>,
     /// Every display is asleep (closed lid, background wake).
     displays_asleep: bool,
     /// When three or four fingers last touched the trackpad.
@@ -493,6 +499,14 @@ impl WorkspaceBackend for FakeBackend {
         self.space_changed_at
     }
 
+    fn application_unhidden_at(&mut self) -> Option<Instant> {
+        self.unhidden_at
+    }
+
+    fn tracks_all_window_ids(&self) -> bool {
+        self.tracks_all_window_ids
+    }
+
     fn displays_asleep(&mut self) -> bool {
         self.displays_asleep
     }
@@ -514,6 +528,10 @@ impl WorkspaceBackend for FakeBackend {
         self.focused = Some(window.clone());
         self.frontmost = Some(window.app.clone());
         true
+    }
+
+    fn window_has_multiple_tabs(&mut self, window: &crate::PhysicalWindowId) -> bool {
+        self.multi_tab_windows.contains(window)
     }
 
     fn detach_tab(&mut self, window: &crate::PhysicalWindowId) -> macos::TabDetachResult {

@@ -257,13 +257,16 @@ fn observe_workspace(
         // SAFETY: Same as above.
         let visibility = unsafe {
             [
-                NSWorkspaceDidHideApplicationNotification,
-                NSWorkspaceDidUnhideApplicationNotification,
+                (NSWorkspaceDidHideApplicationNotification, false),
+                (NSWorkspaceDidUnhideApplicationNotification, true),
             ]
         };
-        for name in visibility {
+        for (name, unhidden) in visibility {
             let invalidation = Arc::clone(invalidation);
             let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                if unhidden {
+                    super::spaces::note_application_unhidden();
+                }
                 invalidation.app_visibility_changed();
             });
             observers.push(observe(name, block));

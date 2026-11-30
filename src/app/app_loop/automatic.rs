@@ -145,6 +145,7 @@ impl MainThreadAgent {
                 input,
                 macos::last_active_space_change(),
                 macos::last_space_gesture(),
+                self.space_hold_until,
                 Instant::now(),
             )
         });

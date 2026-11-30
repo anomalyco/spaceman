@@ -27,9 +27,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(super) fn hold_tab_handoff(
         &mut self,
         window: &crate::ObservedWindow,
+        focused: Option<&crate::PhysicalWindowId>,
         windows: &[crate::ObservedWindow],
         visible: &[ResolvedWorkspace],
     ) -> Option<Instant> {
+        if !self.has_positive_tab_evidence(&window.id, focused) {
+            return None;
+        }
         let resolved = visible
             .iter()
             .find(|resolved| resolved.screen.contains_center(window.frame))?;

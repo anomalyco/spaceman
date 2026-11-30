@@ -109,6 +109,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.gesture = None;
         }
         self.focus.note_pointer(self.backend.pointer_location());
+        self.probe_activation_space_transition(&outputs);
         if let Some(until) = self.space_transition_until() {
             return Ok(self.defer_for_space_transition(until, &outputs));
         }
@@ -346,13 +347,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.prune_float_frames();
         // Creation can wake the worker before CG orders the window on screen.
         // Only a recent create/activation on the main thread enables retries.
-        let missing_frontmost_window = frontmost.filter(|app| {
+        let missing_frontmost_window = frontmost.clone().filter(|app| {
             let windows = &affinity_policy.windows;
             match focused.as_ref().filter(|window| &window.app == app) {
                 Some(window) => !windows.contains_key(window),
                 None => !windows.keys().any(|window| &window.app == app),
             }
         });
+        self.record_settled_window_server(
+            frontmost,
+            focused,
+            server_snapshot.as_ref(),
+            onscreen_snapshot.as_ref(),
+            &observation,
+        );
         self.journal.observation = Some(observation);
         self.persist_workspace_state_if_changed()?;
         let mut status = self.status_for_visible(failed, &visible, &outputs);
@@ -487,10 +495,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             |app| self.backend.is_process_running(app),
             |app| server_frames.is_none() || apps_with_window_server_evidence.contains(app),
         );
+        let non_tab_windows: HashSet<_> = affinity_policy
+            .windows
+            .iter()
+            .filter(|(_, affinity)| {
+                matches!(
+                    affinity,
+                    FrozenWindowAffinity::ExplicitRoute(_) | FrozenWindowAffinity::DetachedTab(_)
+                )
+            })
+            .map(|(window, _)| window.clone())
+            .collect();
         let fullscreen_before = self.fullscreen_tiles_before(workspace);
-        let reconciliation = self
-            .workspaces
-            .engine_mut(workspace)
+        let engine = self.workspaces.engine_mut(workspace);
+        engine.set_non_tab_windows(non_tab_windows);
+        let reconciliation = engine
             .accept(ticket, &scoped_observation, &settings)
             .map_err(|error| format!("stale workspace cycle: {error:?}"))?;
         self.log_binding_decisions(workspace, &reconciliation.decisions, affinity_policy);

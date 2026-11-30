@@ -30,6 +30,10 @@ impl Omission {
         }
     }
 
+    pub(in crate::app) const fn is_off_desktop(&self) -> bool {
+        self.off_desktop
+    }
+
     pub(super) fn is_settling(&self, now: Instant) -> bool {
         now.duration_since(self.since) < OMISSION_SETTLE
     }

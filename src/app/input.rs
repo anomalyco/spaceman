@@ -134,6 +134,7 @@ pub(super) fn held_by_space_change(
     input: &QueuedInput,
     changed: Option<Instant>,
     gesture: Option<Instant>,
+    activation_until: Option<Instant>,
     now: Instant,
 ) -> Option<Instant> {
     let QueuedInput::Action(action) = input else {
@@ -159,7 +160,7 @@ pub(super) fn held_by_space_change(
     );
     let changed = changed.map(|at| at + super::SPACE_TRANSITION_SETTLE);
     let gesture = gesture.map(|at| at + super::SPACE_GESTURE_SETTLE);
-    let until = changed.max(gesture)?;
+    let until = changed.max(gesture).max(activation_until)?;
     (focused_command && now < until).then_some(until)
 }
 
@@ -553,14 +554,14 @@ mod tests {
         ] {
             let input = QueuedInput::Action(action);
             assert_eq!(
-                held_by_space_change(&input, Some(changed), None, early),
+                held_by_space_change(&input, Some(changed), None, None, early),
                 Some(settled)
             );
             assert_eq!(
-                held_by_space_change(&input, Some(changed), None, settled),
+                held_by_space_change(&input, Some(changed), None, None, settled),
                 None
             );
-            assert_eq!(held_by_space_change(&input, None, None, early), None);
+            assert_eq!(held_by_space_change(&input, None, None, None, early), None);
         }
         for action in [
             WorkerAction::SwitchWorkspace(workspace),
@@ -569,7 +570,7 @@ mod tests {
         ] {
             let input = QueuedInput::Action(action);
             assert_eq!(
-                held_by_space_change(&input, Some(changed), None, early),
+                held_by_space_change(&input, Some(changed), None, None, early),
                 None
             );
         }
@@ -586,22 +587,51 @@ mod tests {
         let workspace = WorkspaceId::new(3).unwrap();
         let input = QueuedInput::Action(WorkerAction::MoveFocused(workspace));
         assert_eq!(
-            held_by_space_change(&input, None, Some(touched), early),
+            held_by_space_change(&input, None, Some(touched), None, early),
             Some(held)
         );
         assert_eq!(
-            held_by_space_change(&input, None, Some(touched), held),
+            held_by_space_change(&input, None, Some(touched), None, held),
             None
         );
         // The report then extends the wait past the touch hold.
         let reported = touched + std::time::Duration::from_millis(1000);
         assert_eq!(
-            held_by_space_change(&input, Some(reported), Some(touched), held),
+            held_by_space_change(&input, Some(reported), Some(touched), None, held),
             Some(reported + crate::app::SPACE_TRANSITION_SETTLE)
         );
         let switch = QueuedInput::Action(WorkerAction::SwitchWorkspace(workspace));
         assert_eq!(
-            held_by_space_change(&switch, None, Some(touched), early),
+            held_by_space_change(&switch, None, Some(touched), None, early),
+            None
+        );
+    }
+
+    /// Focused commands also wait out an activation-started Space-slide hold
+    /// before macOS reports the Space change (#745, #770).
+    #[test]
+    fn focused_commands_wait_out_an_activation_space_hold_before_its_report() {
+        let activated = Instant::now();
+        let held = activated + crate::app::SPACE_TRANSITION_SETTLE;
+        let early = activated + std::time::Duration::from_millis(150);
+        let workspace = WorkspaceId::new(3).unwrap();
+        let input = QueuedInput::Action(WorkerAction::MoveFocused(workspace));
+        assert_eq!(
+            held_by_space_change(&input, None, None, Some(held), early),
+            Some(held)
+        );
+        assert_eq!(
+            held_by_space_change(&input, None, None, Some(held), held),
+            None
+        );
+        let reported = activated + std::time::Duration::from_millis(320);
+        assert_eq!(
+            held_by_space_change(&input, Some(reported), None, Some(held), held),
+            Some(reported + crate::app::SPACE_TRANSITION_SETTLE)
+        );
+        let switch = QueuedInput::Action(WorkerAction::SwitchWorkspace(workspace));
+        assert_eq!(
+            held_by_space_change(&switch, None, None, Some(held), early),
             None
         );
     }

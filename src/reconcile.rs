@@ -22,6 +22,10 @@ pub struct ReconciliationEvidence {
         skip_serializing_if = "HashMap::is_empty"
     )]
     pub previous_frames: HashMap<SlotId, Rect>,
+    /// Windows routed as brand-new standalone windows in the current cycle
+    /// (`#615`), excluded from native-tab slot replacement.
+    #[serde(skip)]
+    pub non_tab_windows: HashSet<PhysicalWindowId>,
 }
 
 impl ReconciliationEvidence {
@@ -328,7 +332,11 @@ fn reconcile_unresolved(
         .map(|window| window.id.clone())
         .collect();
 
-    if unresolved.len() == 1 && candidates.len() == 1 && context.focused == candidates.first() {
+    if unresolved.len() == 1
+        && candidates.len() == 1
+        && context.focused == candidates.first()
+        && !context.evidence.non_tab_windows.contains(&candidates[0])
+    {
         let index = unresolved[0];
         let slot = &model.workspace.slots[index];
         if candidate_matches_target(slot.id, &candidates[0], context) {
@@ -507,7 +515,7 @@ fn replacement_candidate(
     new: &[PhysicalWindowId],
     context: &AppReconcileContext<'_>,
 ) -> bool {
-    if stale.len() != 1 || new.len() != 1 {
+    if stale.len() != 1 || new.len() != 1 || context.evidence.non_tab_windows.contains(&new[0]) {
         return false;
     }
     let Some(slot) = model

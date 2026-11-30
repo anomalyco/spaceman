@@ -355,7 +355,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         FrozenWindowAffinity::CurrentDisplay
                     } else if app_owns_tiled
                         && routes_all
-                        && let Some(deadline) = self.hold_tab_handoff(window, windows, visible)
+                        && let Some(deadline) =
+                            self.hold_tab_handoff(window, focused.as_ref(), windows, visible)
                     {
                         // Mid native-tab handoff: neither routed nor reconciled yet (#706).
                         held_apps.insert(app.id.clone());
@@ -424,13 +425,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// A rule that routes every new window leaves it there instead of sending it to the
     /// rule's workspace (#509).
     fn replaces_native_tab(
-        &self,
+        &mut self,
         bundle_id: &str,
         window: &crate::ObservedWindow,
         focused: Option<&crate::PhysicalWindowId>,
         windows: &[crate::ObservedWindow],
         visible: &[ResolvedWorkspace],
     ) -> bool {
+        if !self.has_positive_tab_evidence(&window.id, focused) {
+            return false;
+        }
         if focused != Some(&window.id) && !self.tab_handoff_settled(&window.id) {
             return false;
         }

@@ -83,6 +83,7 @@ impl Engine {
         self.pending = None;
 
         let mut result = reconcile(&self.model, observation, &self.evidence, settings);
+        self.evidence.non_tab_windows.clear();
         let shown = self.fit.as_ref().and_then(|fit| fit.tree.as_ref());
         if self.layout.sync_shown(
             self.layout.root_axis(),
@@ -180,6 +181,13 @@ impl Engine {
             candidate,
             windows,
         )
+    }
+
+    pub(crate) fn set_non_tab_windows(
+        &mut self,
+        windows: std::collections::HashSet<PhysicalWindowId>,
+    ) {
+        self.evidence.non_tab_windows = windows;
     }
 
     pub(crate) fn record_placement_target(&mut self, slot: crate::SlotId, frame: crate::Rect) {

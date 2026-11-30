@@ -61,7 +61,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.parked.note_set_aside_app(app, now);
     }
 
-    fn app_recently_set_aside(&mut self, app: &AppInstanceId) -> bool {
+    pub(super) fn app_recently_set_aside(&mut self, app: &AppInstanceId) -> bool {
         let now = self.backend.now();
         self.parked.app_recently_set_aside(app, now)
     }

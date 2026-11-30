@@ -143,9 +143,9 @@ Move window without switching                              // ws.move-window
 ├── Within ~0.7 s after macOS reports a desktop change -> waits for the layout hold, retiles, then
 │   moves the focused window of the arriving desktop (#770); the same wait covers focus, resize,
 │   layout, float and pin commands
-├── After three or four fingers slide sideways on the trackpad (until ~1.5 s after they lift),
-│   even before macOS reports the change -> waits the same way, then moves the arriving desktop's
-│   focused window (#777)
+├── After three or four fingers slide sideways on the trackpad (until ~1.5 s after they lift) or
+│   when activating an app starts a cross-Space slide (#745), even before macOS reports the change
+│   -> waits the same way, then moves the arriving desktop's focused window (#777)
 ├── Target on screen on another display -> tiled there (a floating window is carried over, same
 │   size and relative place); focus follows it and Option+Tab goes back
 ├── Target hidden on another display -> parked off the edge of the display it is on; its recovery
@@ -676,7 +676,9 @@ on the same letter.
   transition), the app moves them back itself when it is activated; only the focused window counts
   as summoned (#795, `an_app_focused_in_native_fullscreen_re_parks_its_other_windows`). With
   neither, a frontmost app's window back on screen is still re-homed
-  (`a_frontmost_apps_window_back_on_screen_without_a_slide_is_still_re_homed`). Not covered: an
+  (`a_frontmost_apps_window_back_on_screen_without_a_slide_is_still_re_homed`).
+  `src/app/tests/reported/activation_space_change.rs` covers cross-desktop app activations before
+  macOS reports the Space change and fast same-desktop activations (#745). Not covered: an
   app entering native fullscreen before macOS reports the window as fullscreen.
 - Unit, `agent/src/panes/workspaces.rs`: the display picker with two displays (Main | Secondary
   kept, section captions name the real displays, a saved Secondary or Main UUID says no default

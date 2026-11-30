@@ -22,7 +22,7 @@ Automatic tiling                                        // tile.auto
 │   └── App keeps its ordered-out window alive -> slot settles for two seconds
 └── Native tab replaces its window -> same slot, order, weight, nesting
     ├── Any app (Finder, Safari, Terminal...) -> when the evidence is unambiguous (one window out, one in, focus moved to it, at the tile's frame or, for an app that caps its window size, where the old tab was)
-    │   ├── Under a route rule with windows = "all" -> the incoming tab still keeps the slot on its tile's workspace, not the rule's
+    │   ├── Under a route rule with windows = "all" -> an incoming tab (already in WindowServer's full list before the switch, or in a multi-tab window) still keeps the slot on its tile's workspace, while a brand-new standalone window reopened at a closed capped tile's frame follows the route (#615)
     │   │   └── Caught mid-switch (old tab still listed, or focus not there yet) at the tile's frame -> held up to a second for the evidence instead of routed, then routed as a new window (#706), unless the tile's window is still there and focused: the app's own Move Tab to New Window, so the held window keeps the tile and the moved-out tab is routed (#756)
     │   ├── A snapshot mid-switch with no focused window -> the app's last focused tab still counts as the outgoing one, so the incoming tab keeps the slot (#718)
     │   ├── Right after a pointer resize is released -> the incoming tab keeps the resized tile's side and width (#624)
@@ -45,9 +45,10 @@ Focus                                                   // tile.focus
 │   ├── Option+Shift+` / ctl focus prev -> the same ring, backward
 │   ├── From a pin whose home is hidden -> the ring of the workspace its display shows, entered
 │   │   at its first window (prev: its last); the pin's home stays hidden (#592)
-│   └── Within ~0.7 s after macOS reports a desktop change, or ~1.5 s after three or four fingers
-│       slide sideways on the trackpad and lift (before macOS reports it) -> waits for the layout
-│       hold, retiles, then cycles the arriving desktop's windows (#770, #777)
+│   └── Within ~0.7 s after macOS reports a desktop change, during an activation-started desktop
+│       hold (#745), or ~1.5 s after three or four fingers slide sideways on the trackpad and lift
+│       (before macOS reports it) -> waits for the layout hold, retiles, then cycles the arriving
+│       desktop's windows (#770, #777)
 ├── For 250 ms after a focus command, a report of a window it left (or of no window at all) still
 │   counts as its target: quick presses, numbered moves, Option+Tab, Dwindle's next split and focus
 │   follow all start from the window just focused
@@ -237,6 +238,10 @@ so a full queue fails that command with `Input queue full; command was not queue
   float's frame is adopted after the wait (#747);
   `a_window_on_the_arriving_desktop_at_a_floats_frame_does_not_take_the_float`: right after a
   desktop switch, a same-app window at a departed float's frame stays a tile (#769).
+- `src/app/tests/reported/route_all_capped_reopen.rs`: closing a standalone size-capped tile and
+  reopening a fresh standalone window at the same frame follows its `windows = "all"` route and
+  reflows the old workspace immediately, while pre-existing inactive tabs and `⌘T` multi-tab
+  windows keep the tile (#615).
 - `src/app/tests/reported/paused_tab_switch.rs`: a tab selected while Pause showed its hidden
   group takes the group's tile on Resume, whether or not Resume parked the old tab first, and
   workspace 2 then opens with all its windows; two new windows at the group's corner claim
