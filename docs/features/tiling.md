@@ -207,7 +207,8 @@ so a full queue fails that command with `Input queue full; command was not queue
   `an_app_keeps_its_tiles_while_one_of_its_windows_is_still_settling`,
   `a_parked_window_keeps_its_tile_through_the_settle`.
 - Unit (FakeBackend), `src/app/tests/minimums.rs`: a window that refuses its tile width gets a wider
-  tile (middle, last, several at once, and observation-cycle cases); a three-window row that cannot fit stacks two neighbors, and a wider display restores the requested row; Fullscreen Layout ignores minimums. `src/app/tests/stacked_resize.rs`: a resize (issue 197), swap, or drag-nest (with or without a preview) while a pair is stacked never saves the temporary stack; a drag-nest through a fit that only reweights keeps the requested weights; a perpendicular move through a stack saves A above `B | C` (even with an adjacent display above), while an outward move that would recreate the same saved split crosses to an empty or occupied adjacent display (#373); and repeated previews held on a stacked tile keep evaluating against the gesture-start layout. `src/layout_tree.rs`:
+  tile (middle, last, several at once, and observation-cycle cases); a minimum clamped to the whole
+  display is capped to the layout canvas, and a display change forgets learned minimums; a three-window row that cannot fit stacks two neighbors, and a wider display restores the requested row; Fullscreen Layout ignores minimums. `src/app/tests/stacked_resize.rs`: a resize (issue 197), swap, or drag-nest (with or without a preview) while a pair is stacked never saves the temporary stack; a drag-nest through a fit that only reweights keeps the requested weights; a perpendicular move through a stack saves A above `B | C` (even with an adjacent display above), while an outward move that would recreate the same saved split crosses to an empty or occupied adjacent display (#373); and repeated previews held on a stacked tile keep evaluating against the gesture-start layout. `src/layout_tree.rs`:
   `fitting_minimums_reaches_into_nested_splits_and_leaves_impossible_splits_alone`.
 - Window classification (`src/macos/classify.rs`), `src/macos/tests.rs`:
   `primary_windows_without_a_working_fullscreen_button_still_tile` (FaceTime, Phone, News, Podcasts,
@@ -267,8 +268,9 @@ so a full queue fails that command with `Input queue full; command was not queue
 - Tests check requested frames; apps with minimum sizes may refuse them. Spaceman grows such a
   window's tile to the size it kept, taking the space from its siblings in proportion to what each
   can spare, and logs a `minimum size:` line in `agent.log`. Minimums are learned per window, only
-  from refusals visible right after the write, and kept until the window closes or Spaceman
-  restarts. Apps that clamp
+  from refusals visible right after the write, capped to the layout canvas so a display's own width
+  never becomes a size no tile can meet, and kept until the window closes, the displays
+  change, or Spaceman restarts. Apps that clamp
   later (Electron aspect ratios) are still recorded as constrained instead of fought every cycle.
   A window the app moves as well as resizes right after a write is not clamping: its tile is
   written again, and only a window that keeps doing so is left where it settles (#723).

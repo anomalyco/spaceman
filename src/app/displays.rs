@@ -112,6 +112,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // the change says nothing about what the app accepts, so it must
             // not freeze the tile as refused.
             self.applied.iter_mut().for_each(HashMap::clear);
+            // A learned minimum was measured against the display that is gone.
+            // Its canvas may have been wider, so keeping the minimum could pin a
+            // window above every tile it can now have; the next layout learns the
+            // sizes the app refuses on the displays that remain.
+            self.minimum_sizes.clear();
             if let Some(before) = self.displays.known.clone() {
                 self.carry_floats_with_workspaces(&before, outputs);
             }

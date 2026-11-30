@@ -185,6 +185,46 @@ fn a_sibling_minimum_revealed_by_refitting_is_fitted_too() {
 }
 
 #[test]
+fn a_minimum_clamped_to_the_display_is_capped_to_the_layout_canvas() {
+    let lone = window(10);
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(lone.clone(), frame(0));
+    // The app refuses anything narrower than the whole 1000-point display, as an
+    // app clamped by macOS reports, and no tile inside it can be that wide.
+    backend.minimum_widths.insert(lone.clone(), 1000);
+    let config = Config::parse("version = 1\n[settings.gaps]\ninner = 10\nouter = 20\n").unwrap();
+    let mut runtime = runtime_with_config(backend, config);
+    bind(&mut runtime, WorkspaceId::ONE, &lone);
+
+    runtime.layout_workspace(
+        WorkspaceId::ONE,
+        outputs().main().frame,
+        &AtomicBool::new(false),
+    );
+
+    // 1000 less 20 of padding each side is 960 usable, and the canvas grows by
+    // the inner gap's halves: 970. The display width itself is not a size the
+    // layout can give a window, so it must not become a learned minimum.
+    assert_eq!(runtime.minimum_sizes[&lone], (970, 0));
+}
+
+#[test]
+fn a_display_change_forgets_learned_minimums() {
+    let lone = window(10);
+    let mut runtime = tiled(&[(lone.clone(), 0)]);
+    runtime.minimum_sizes.insert(lone.clone(), (900, 700));
+
+    // The same displays keep what the last layout learned.
+    runtime.note_outputs(&outputs());
+    assert_eq!(runtime.minimum_sizes[&lone], (900, 700));
+
+    // A new arrangement may give every window less room, so a minimum measured
+    // against the old canvas must not pin a tile above what it can now have.
+    runtime.note_outputs(&three_outputs());
+    assert!(runtime.minimum_sizes.is_empty());
+}
+
+#[test]
 fn fullscreen_layout_ignores_minimum_widths() {
     let (left, right) = (window(10), window(11));
     let mut runtime = tiled(&[(left.clone(), 0), (right.clone(), 600)]);

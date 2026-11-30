@@ -71,8 +71,8 @@ and writes one only when you press its `Turn off`, which System Settings › Des
 
 Spaceman reads window titles and `AXDocument` paths for config-rule matching (including
 `title_contains`) and for matching multi-window applications across restarts. They may be stored
-locally in mode-`0600` `window-memory.json` solely for placement recall, and are explicitly
-excluded from serialized observations, `workspace-state.json`, `parked-windows.json`, the
+locally in mode-`0600` `window-memory.json` solely for placement recall, only while an application
+has more than one remembered window, and are explicitly excluded from serialized observations, `workspace-state.json`, `parked-windows.json`, the
 arrangement journal, `agent.log`, `spaceman ctl debug`, `spaceman doctor`, fixtures, and
 `spaceman hud` output.
 
@@ -89,8 +89,10 @@ Local files live under `~/Library/Application Support/Spaceman/`:
   windows, and layout trees;
 - `parked-windows.json`: physical process/window identifiers and original frames needed for recovery;
 - `window-memory.json`: mode `0600`; per-application bundle identifiers with each remembered
-  window's workspace, floating state, last frame, and optional local `AXDocument` path and window
-  title, used solely to match and restore multi-window placements after relaunches and reboots;
+  window's workspace, floating state, and last frame, plus the optional local `AXDocument` path and
+  window title of each window of an application that remembers more than one, used solely to match
+  and restore multi-window placements after relaunches and reboots (a lone window's entry carries
+  neither);
 - `agent.log`: timestamped diagnostic events (switches, parking, restoration, ownership changes) with
   process/window identifiers and frames, never window titles. Focus-follow switches also record
   how long ago a key, click, or modifier change happened and whether Command was held, never which
@@ -110,8 +112,8 @@ Local files live under `~/Library/Application Support/Spaceman/`:
 
 `workspace-state.json` and `parked-windows.json` contain application process/window identity,
 bundle identifiers, and geometry, never window titles or `AXDocument` paths. `window-memory.json`
-is written atomically at mode `0600` and may store local window titles and `AXDocument` paths for
-recall. The code uses atomic replacement for the JSON state files and restricts the Application
+is written atomically at mode `0600` and stores local window titles and `AXDocument` paths only for
+applications with more than one remembered window, to tell their windows apart on recall. The code uses atomic replacement for the JSON state files and restricts the Application
 Support directory to mode `0700`; do not sync or publish recovery state without reviewing it.
 
 ## Native Interfaces

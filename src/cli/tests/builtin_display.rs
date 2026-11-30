@@ -1,5 +1,10 @@
-use super::*;
-use spaceman::{DisplaySelector, config::save_workspace_monitor_at};
+use serde_json::Value;
+use spaceman::{
+    DisplaySelector, WorkspaceId,
+    config::{Config, save_workspace_monitor_at},
+};
+
+use super::TempConfig;
 
 #[test]
 fn parses_pause_on_builtin_display_with_false_default_and_preserves_on_workspace_save() {

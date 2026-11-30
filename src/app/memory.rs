@@ -525,11 +525,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let mut recorded = Vec::new();
         for (bundle_id, mut windows) in current {
             windows.sort_by_key(|(window_id, _)| *window_id);
-            let windows: Vec<_> = windows
+            let mut windows: Vec<_> = windows
                 .into_iter()
                 .map(|(_, placement)| placement)
                 .take(crate::window_memory::MAX_WINDOWS_PER_APP)
                 .collect();
+            // A lone window is unambiguous: its placement is all recall needs, so
+            // its title and `AXDocument` never reach the file. Only a multi-window
+            // app stores them, to match each remembered window to the right new one
+            // (docs/security-and-privacy.md).
+            if windows.len() <= 1 {
+                for window in &mut windows {
+                    window.clear_identity();
+                }
+            }
             if self
                 .memory
                 .memory
