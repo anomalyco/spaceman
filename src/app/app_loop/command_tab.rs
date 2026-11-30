@@ -309,6 +309,9 @@ impl MainThreadAgent {
         let outcome = match event {
             SwitcherTapEvent::Key(key) => self.command_tab.switcher.key(Instant::now(), key),
             SwitcherTapEvent::Disabled => {
+                if !self.command_tab.switcher.is_open() {
+                    return;
+                }
                 log_event!("command tab: macOS turned the switcher's key tap off; closing it");
                 self.command_tab.switcher.cancel()
             }

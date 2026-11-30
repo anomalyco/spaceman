@@ -51,12 +51,47 @@ pub struct SwitcherTap {
     context: Box<Context>,
 }
 
+/// Tracks whether the switcher's key tap is supposed to be on so redundant toggles and
+/// self-inflicted `TapDisabledByUserInput` callbacks (macOS 26.1 delivers one on every
+/// `CGEventTapEnable(tap, false)`, even when the tap is already off) never feed back into a loop.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TapGate {
+    enabled: bool,
+}
+
+impl TapGate {
+    /// Requests `enabled`. Returns `true` only when the native tap state needs to change.
+    fn set_enabled(&mut self, enabled: bool) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
+        self.enabled = enabled;
+        true
+    }
+
+    /// Handles `TapDisabledByTimeout` or `TapDisabledByUserInput`. Returns `true` only when an
+    /// active tap was genuinely turned off by macOS (`native_enabled == false`).
+    fn on_tap_disabled(&mut self, native_enabled: bool) -> bool {
+        if !self.enabled || native_enabled {
+            return false;
+        }
+        self.enabled = false;
+        true
+    }
+
+    fn is_enabled(self) -> bool {
+        self.enabled
+    }
+}
+
 struct Context {
     report: Box<dyn Fn(SwitcherTapEvent)>,
+    /// Handle for querying `CGEvent::tap_is_enabled` inside `tap_callback`; cleared in `Drop`.
+    tap: RefCell<Option<CFRetained<CFMachPort>>>,
     /// The letter keys on the layout of the last open, and that layout. Main thread only.
     letters: Cell<LetterKeys>,
     layout: RefCell<Option<LayoutFingerprint>>,
-    enabled: Cell<bool>,
+    gate: Cell<TapGate>,
 }
 
 impl Context {
@@ -85,9 +120,10 @@ impl SwitcherTap {
     pub fn create(report: impl Fn(SwitcherTapEvent) + 'static) -> Result<Self, String> {
         let context = Box::new(Context {
             report: Box::new(report),
+            tap: RefCell::new(None),
             letters: Cell::new(LetterKeys::default()),
             layout: RefCell::new(None),
-            enabled: Cell::new(false),
+            gate: Cell::new(TapGate::default()),
         });
         // SAFETY: `tap_callback` matches `CGEventTapCallBack`, and `context` stays heap-pinned
         // in the tap until `Drop` invalidates it.
@@ -102,6 +138,7 @@ impl SwitcherTap {
             )
         }
         .ok_or("the ⌘Tab switcher's keys need Accessibility")?;
+        context.tap.replace(Some(tap.clone()));
         CGEvent::tap_enable(&tap, false);
         let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0)
             .ok_or("could not listen for the ⌘Tab switcher's keys")?;
@@ -115,18 +152,25 @@ impl SwitcherTap {
         })
     }
 
-    /// Turns the tap on or off; turning it on reads the layout's letter keys first.
+    /// Turns the tap on or off when the state actually changes; turning it on reads the layout's
+    /// letter keys first.
     pub fn set_enabled(&self, enabled: bool) {
-        if enabled && !self.context.enabled.get() {
+        let mut gate = self.context.gate.get();
+        if !gate.set_enabled(enabled) {
+            return;
+        }
+        if enabled {
             self.context.refresh_letters();
         }
-        self.context.enabled.set(enabled);
+        self.context.gate.set(gate);
         CGEvent::tap_enable(&self.tap, enabled);
     }
 }
 
 impl Drop for SwitcherTap {
     fn drop(&mut self) {
+        self.context.gate.set(TapGate::default());
+        self.context.tap.replace(None);
         CGEvent::tap_enable(&self.tap, false);
         if let Some(main) = CFRunLoop::main() {
             // SAFETY: `kCFRunLoopCommonModes` is a static Core Foundation mode constant.
@@ -253,11 +297,21 @@ unsafe extern "C-unwind" fn tap_callback(
         event_type,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        // Left off: the agent cancels the session, which keeps it off.
-        (context.report)(SwitcherTapEvent::Disabled);
+        let native_enabled = context
+            .tap
+            .borrow()
+            .as_deref()
+            .is_some_and(CGEvent::tap_is_enabled);
+        let mut gate = context.gate.get();
+        if gate.on_tap_disabled(native_enabled) {
+            context.gate.set(gate);
+            // Left off: the agent cancels the session, and `gate` already reflects off so
+            // `set_enabled(false)` will not call `CGEventTapEnable(..., false)` again.
+            (context.report)(SwitcherTapEvent::Disabled);
+        }
         return event.as_ptr();
     }
-    if event_type != CGEventType::KeyDown {
+    if event_type != CGEventType::KeyDown || !context.gate.get().is_enabled() {
         return event.as_ptr();
     }
     // SAFETY: the tap passes a live event for the duration of the callback.
@@ -421,5 +475,42 @@ mod tests {
             switcher_key(&unread, 48, false),
             Some((SwitcherKey::Tab { backward: false }, true))
         );
+    }
+
+    #[test]
+    fn tap_gate_ignores_self_disables_and_redundant_toggles() {
+        let mut gate = TapGate::default();
+        assert!(!gate.is_enabled());
+        // Initial create calls CGEventTapEnable(tap, false), which emits TapDisabledByUserInput on
+        // macOS 26.1. That must be ignored and a redundant set_enabled(false) must be a no-op.
+        assert!(!gate.on_tap_disabled(false));
+        assert!(!gate.set_enabled(false));
+
+        // Opening enables once; a repeat set_enabled(true) is a no-op.
+        assert!(gate.set_enabled(true));
+        assert!(gate.is_enabled());
+        assert!(!gate.set_enabled(true));
+
+        // Closing disables once, and the resulting TapDisabledByUserInput is ignored.
+        assert!(gate.set_enabled(false));
+        assert!(!gate.is_enabled());
+        assert!(!gate.on_tap_disabled(false));
+        assert!(!gate.set_enabled(false));
+
+        // Rapid close -> reopen before a stale TapDisabledByUserInput drains: native tap is live.
+        assert!(gate.set_enabled(true));
+        assert!(!gate.on_tap_disabled(true));
+        assert!(gate.is_enabled());
+
+        // Genuine macOS tap-disable while open reports once, marks off, and keeps the agent's
+        // cancel -> set_enabled(false) from calling CGEventTapEnable(false) again.
+        assert!(gate.on_tap_disabled(false));
+        assert!(!gate.is_enabled());
+        assert!(!gate.on_tap_disabled(false));
+        assert!(!gate.set_enabled(false));
+
+        // A later open re-enables cleanly.
+        assert!(gate.set_enabled(true));
+        assert!(gate.is_enabled());
     }
 }
