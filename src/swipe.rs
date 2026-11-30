@@ -200,6 +200,9 @@ pub struct TouchReport<'a> {
     pub began: usize,
     /// Whether the event reports any contact ending or being cancelled.
     pub lifted: bool,
+    /// An identity for each touching contact, in the same order, or empty
+    /// when they are unknown. A contact keeps its identity until it lifts.
+    pub identities: &'a [usize],
 }
 
 /// A report the gesture should act on.
@@ -218,12 +221,16 @@ pub struct AcceptedTouches {
 /// travelled far enough to switch. A reported end lifts a contact at once; an
 /// empty or short report is skipped until it persists for
 /// `PARTIAL_HOLD_SECONDS`, so a lift whose end was lost still frees the next
-/// swipe. Fingers that all just landed while others were thought down also mean
-/// the old lift was missed.
+/// swipe. A whole set of fingers that all just landed, or that are all new
+/// contacts, while others were thought down also means the old lift was missed
+/// (#820). A report of fewer contacts than that, such as one stray finger
+/// landing beside the others, is a partial report and never ends the gesture.
 #[derive(Debug, Default)]
 pub struct TouchFilter {
     /// Contacts in the last accepted report.
     count: usize,
+    /// Identities of the contacts in the last accepted report, if known.
+    identities: Vec<usize>,
     /// When reports started showing fewer contacts with none ending.
     short_since: Option<f64>,
     last_report: Option<f64>,
@@ -242,11 +249,21 @@ impl TouchFilter {
             .is_some_and(|last| at - last > STALE_SECONDS)
         {
             self.count = 0;
+            self.identities.clear();
             self.short_since = None;
         }
         self.last_report = Some(at);
         let count = report.touching.len();
-        let restart = self.count > 0 && count > 0 && report.began == count;
+        // Three fingers make a swipe, so that many fresh contacts are a whole
+        // new set even if the old gesture had four.
+        let whole_set = count > 0 && count >= self.count.min(3);
+        let all_new = !report.identities.is_empty()
+            && !self.identities.is_empty()
+            && report
+                .identities
+                .iter()
+                .all(|identity| !self.identities.contains(identity));
+        let restart = self.count > 0 && whole_set && (report.began == count || all_new);
         if !(restart || report.lifted || count >= self.count) {
             let since = *self.short_since.get_or_insert(at);
             if at - since < PARTIAL_HOLD_SECONDS {
@@ -254,6 +271,8 @@ impl TouchFilter {
             }
         }
         self.count = count;
+        self.identities.clear();
+        self.identities.extend_from_slice(report.identities);
         self.short_since = None;
         Some(AcceptedTouches {
             restart,
@@ -406,6 +425,7 @@ mod tests {
                 touching,
                 began,
                 lifted,
+                identities: &[],
             },
         )?;
         if accepted.restart {
@@ -526,6 +546,7 @@ mod tests {
                 touching,
                 began: 0,
                 lifted: false,
+                identities: &[],
             }
         }
         let three = fingers(0.5, 0.5, 3);
@@ -550,6 +571,7 @@ mod tests {
                         touching: &[],
                         began: 0,
                         lifted: true,
+                        identities: &[],
                     },
                 )
                 .is_some_and(|accepted| accepted.touches.is_empty())
@@ -574,6 +596,98 @@ mod tests {
         assert_eq!(
             filtered_sweep(&mut filter, &mut tracker, 0.32, 0.4, 0.6, false),
             [(Swipe::Right, Fingers::Three)]
+        );
+    }
+
+    /// Feeds one report with known contact identities.
+    fn feed_identified(
+        filter: &mut TouchFilter,
+        tracker: &mut SwipeTracker,
+        at: f64,
+        touching: &[(f64, f64)],
+        identities: &[usize],
+        began: usize,
+        lifted: bool,
+    ) -> Option<(Swipe, Fingers)> {
+        let accepted = filter.report(
+            at,
+            TouchReport {
+                touching,
+                began,
+                lifted,
+                identities,
+            },
+        )?;
+        if accepted.restart {
+            assert_eq!(tracker.frame(at, &[]), None);
+        }
+        tracker.frame(at, &accepted.touches)
+    }
+
+    /// #820: a partial report of only a newly landed fourth finger is not a
+    /// fresh set of fingers, so it must not rearm a swipe that already fired.
+    #[test]
+    fn a_stray_finger_landing_does_not_rearm_a_fired_swipe() {
+        let mut filter = TouchFilter::default();
+        let mut tracker = SwipeTracker::default();
+        let (f, t) = (&mut filter, &mut tracker);
+        let three = [1, 2, 3];
+        assert_eq!(
+            feed_identified(f, t, 0.0, &fingers(0.2, 0.3, 3), &three, 3, false),
+            None
+        );
+        assert_eq!(
+            feed_identified(f, t, 0.02, &fingers(0.4, 0.3, 3), &three, 0, false),
+            Some((Swipe::Right, Fingers::Three))
+        );
+        assert_eq!(feed_identified(f, t, 0.04, &[(0.5, 0.3)], &[4], 1, false), None);
+        assert_eq!(
+            feed_identified(f, t, 0.06, &fingers(0.45, 0.3, 3), &three, 0, true),
+            None
+        );
+        assert_eq!(
+            feed_identified(f, t, 0.08, &fingers(0.65, 0.3, 3), &three, 0, false),
+            None
+        );
+    }
+
+    /// The same, without contact identities: phases alone must not rearm it.
+    #[test]
+    fn a_stray_finger_landing_does_not_rearm_without_identities() {
+        let mut filter = TouchFilter::default();
+        let mut tracker = SwipeTracker::default();
+        let (f, t) = (&mut filter, &mut tracker);
+        assert_eq!(feed(f, t, 0.0, &fingers(0.2, 0.3, 3), 3, false), None);
+        assert!(feed(f, t, 0.02, &fingers(0.4, 0.3, 3), 0, false).is_some());
+        assert_eq!(feed(f, t, 0.04, &[(0.5, 0.3)], 1, false), None);
+        assert_eq!(feed(f, t, 0.06, &fingers(0.45, 0.3, 3), 0, true), None);
+        assert_eq!(feed(f, t, 0.08, &fingers(0.65, 0.3, 3), 0, false), None);
+    }
+
+    /// #820: a quick second swipe whose lift and landing phases were both
+    /// lost still switches, because its contacts are all new.
+    #[test]
+    fn new_contacts_after_a_lost_lift_and_landing_start_a_new_swipe() {
+        let mut filter = TouchFilter::default();
+        let mut tracker = SwipeTracker::default();
+        let (f, t) = (&mut filter, &mut tracker);
+        let (first, second) = ([1, 2, 3], [4, 5, 6]);
+        assert_eq!(
+            feed_identified(f, t, 0.0, &fingers(0.2, 0.3, 3), &first, 3, false),
+            None
+        );
+        assert_eq!(
+            feed_identified(f, t, 0.02, &fingers(0.4, 0.3, 3), &first, 0, false),
+            Some((Swipe::Right, Fingers::Three))
+        );
+        assert_eq!(feed_identified(f, t, 0.04, &[], &[], 0, false), None);
+        assert_eq!(
+            feed_identified(f, t, 0.08, &fingers(0.6, 0.3, 3), &second, 0, false),
+            None
+        );
+        assert_eq!(
+            feed_identified(f, t, 0.11, &fingers(0.4, 0.3, 3), &second, 0, false),
+            Some((Swipe::Left, Fingers::Three))
         );
     }
 }

@@ -13,7 +13,7 @@ use objc2_core_graphics::{
     CGEvent, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
 };
-use objc2_foundation::{NSString, NSUserDefaults};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSUserDefaults};
 
 use crate::swipe::{Fingers, SpaceSlide, Swipe, SwipeTracker, TouchFilter, TouchReport};
 
@@ -303,6 +303,8 @@ unsafe extern "C-unwind" fn tap_callback(
             return;
         };
         let mut touching = Vec::new();
+        let mut identities = Vec::new();
+        let mut identified = true;
         let mut began = 0;
         let mut lifted = false;
         for touch in ns_event.allTouches().iter() {
@@ -315,7 +317,16 @@ unsafe extern "C-unwind" fn tap_callback(
                 }
                 let point = touch.normalizedPosition();
                 touching.push((point.x, point.y));
+                // AppKit compares touch identities with `isEqual:`, so equal
+                // identities share a hash (#820).
+                match touch.identity().downcast_ref::<NSObject>() {
+                    Some(identity) => identities.push(identity.hash()),
+                    None => identified = false,
+                }
             }
+        }
+        if !identified {
+            identities.clear();
         }
         let live_button_down = pointer_button_down();
         if touching.is_empty() && !live_button_down {
@@ -328,6 +339,7 @@ unsafe extern "C-unwind" fn tap_callback(
             touching: &touching,
             began,
             lifted,
+            identities: &identities,
         };
         let swipe = gate.report(ns_event.timestamp(), report, button_down);
         let note_space_gesture = gate.take_space_gesture_note();
@@ -537,6 +549,7 @@ mod tests {
             touching: touches,
             began,
             lifted: false,
+            identities: &[],
         }
     }
 
