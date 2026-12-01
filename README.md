@@ -16,7 +16,9 @@ Spaceman currently:
 
 - starts automatic tiling when Accessibility permission and its global hotkeys are available;
 - provides ten default numbered workspaces plus opt-in named workspaces A-Z, with 1-5 on the main
-  display and 6-10 on the secondary display by default;
+  display and 6-10 on the secondary display by default, or independent workspaces 1-10 on each
+  connected display (`[settings] per_display_workspaces = true` / **Settings › Workspaces › Separate
+  workspaces per display**);
 - assigns workspaces to `main`, `secondary`, a display UUID, or an exact display name (falling back
   to the main display when a preferred display disconnects) and can launch a chosen app by bundle
   identifier when switching to a workspace whose app is closed;
@@ -33,8 +35,9 @@ Spaceman currently:
   honors Reduce Motion. `workspace_order` sets the order the HUD, menu bar menu, and three-finger
   swipes list workspaces in, such as the keyboard row `Q W E R T Y`;
 - can register its signed app bundle with macOS to launch automatically at login;
-- supports directional focus and movement across displays, drag-to-reorder/nest, mouse and keyboard
-  resizing, balancing, and a workspace-wide Fullscreen Layout;
+- supports directional focus and movement across displays (including focusing empty monitors with
+  `Option+H/J/K/L` so subsequent switches and new windows open there), drag-to-reorder/nest, mouse
+  and keyboard resizing, balancing, and a workspace-wide Fullscreen Layout;
 - sends a browser, Finder, or terminal tab to another workspace as its own window
   (`spaceman ctl move-tab 2`) through the app's own `Move Tab to New Window`;
 - keeps movable non-resizable and rule-floated windows with their logical workspace without tiling

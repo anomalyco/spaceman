@@ -31,7 +31,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         cancelled: &AtomicBool,
         origin: CommandOrigin,
     ) -> Result<CycleStatus, String> {
-        let launch_bundle = self.config.workspace_launch(workspace).map(str::to_owned);
+        let prior = self.active_always_on_choice();
+        let workspace = self.resolve_switch_workspace(workspace, &outputs);
+        let launch_bundle = self
+            .config
+            .workspace_launch(workspace.canonical())
+            .map(str::to_owned);
         let focus_before = self.current_focus();
         let was_focused_on_workspace = focus_before
             .as_ref()
@@ -66,7 +71,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err(error);
             }
         };
-        self.note_workspace_choice(workspace, &outputs);
+        self.note_workspace_choice(workspace, &outputs, prior);
         if let Some(bundle_id) = launch_bundle {
             self.activate_or_launch_for_workspace(
                 workspace,
@@ -234,7 +239,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         bundle_id: &str,
         server_frames: &mut CachedServerFrames,
     ) -> bool {
-        for other in WorkspaceId::all() {
+        for other in WorkspaceId::all_slots() {
             if other == workspace || !self.workspaces.is_enabled(other) {
                 continue;
             }

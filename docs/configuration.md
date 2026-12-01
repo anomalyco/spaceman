@@ -53,6 +53,7 @@ trackpad_swipe_threshold = 15         # optional (default: 15); 3 through 40% of
 trackpad_swipe_suppress_scroll = true # optional (default: true); drop app scroll/momentum on workspace swipes
 menu_bar_icon = "full"                # optional (default: "full"); or "compact", "off"; read only with [labs] menu_bar_icon_style
 pause_on_builtin_display = false      # optional (default: false); auto-pause on built-in display, resume on external
+per_display_workspaces = false        # optional (default: false); independent workspaces 1-10 on each display
 single_window_max_width = 0           # optional (default: 0, off); or 320 through 16384 points
 single_window_max_height = 0          # optional (default: 0, off); or 320 through 16384 points; read only with [labs] single_window_height
 workspace_order = []                  # optional (default: []); workspaces listed first, in this order
@@ -403,7 +404,7 @@ Commands:
 | `move next\|prev [--follow]` | Labs (`workspace_steps`): move the focused window to the next or previous enabled workspace of its display, empty ones included, as `move WORKSPACE [--follow]` does; stops at either end |
 | `back-and-forth` | Return to the previous workspace |
 | `move-workspace [next\|prev\|DISPLAY]` | Move the focused workspace to another display |
-| `focus left\|down\|up\|right` | Focus the nearest tile in that direction (see `recent_focus` under [Labs](#labs)) |
+| `focus left\|down\|up\|right` | Focus the nearest tile (or empty neighboring display) in that direction (see `recent_focus` under [Labs](#labs)) |
 | `focus next` | Focus the next window in the workspace: tiles in stable order, then floating windows |
 | `focus prev` | Focus the previous window in that same order |
 | `move-direction left\|down\|up\|right` | Move the focused tile in that direction |
@@ -727,7 +728,23 @@ each of 128 applications, evicting the least recently changed application.
 
 ## Display Assignments and Launch on Switch
 
-Defaults assign workspaces 1-5 to `main` and 6-10 to `secondary`. `monitor` accepts:
+Defaults share workspaces 1-10 across displays, assigning 1-5 to `main` and 6-10 to `secondary`.
+Set `settings.per_display_workspaces = true` (or turn on **Separate workspaces per display** in
+Settings › Workspaces) to give each connected display its own independent workspaces 1-10 instead:
+`Option+1` through `Option+0` switch the focused display's workspaces 1-10, `Option+Shift+1`
+through `Option+Shift+0` move the focused window to 1-10 on that display, `Option+Shift+Tab` moves
+the focused workspace's windows to the matching workspace 1-10 on the next display, `route` rules
+targeting 1-10 route to the focused (or explicitly configured) display's matching workspace, and
+disconnecting an external display rehomes its active and parked windows onto the main display's
+workspaces 1-10 so no window is stranded.
+
+```sh
+spaceman config set per_display_workspaces true
+spaceman config get per_display_workspaces
+spaceman config reset per_display_workspaces
+```
+
+When `per_display_workspaces` is `false` (or for named workspaces `A-Z`), `monitor` accepts:
 
 - `main`, the display macOS marks as main;
 - `secondary`, the first attached non-main display;
@@ -811,7 +828,7 @@ normal recovery data.
 Edits saved in Spaceman Settings or in an external editor take effect automatically: rule changes,
 workspace display assignments and `launch` apps, `settings.hud`, `settings.hud_style`,
 `settings.hud_position`, `settings.mouse_follows_focus`, `settings.trackpad_swipe`,
-`settings.trackpad_swipe_threshold`, `settings.trackpad_swipe_suppress_scroll`, `settings.workspace_order`, `settings.gaps`, `settings.single_window_max_width`, and
+`settings.trackpad_swipe_threshold`, `settings.trackpad_swipe_suppress_scroll`, `settings.per_display_workspaces`, `settings.workspace_order`, `settings.gaps`, `settings.single_window_max_width`, and
 `settings.single_window_max_height` reload without restarting (Settings › Layout retiles at once; an
 external edit applies on the next retile; a workspace given another display brings its floats
 back on that display, same size and place, when it next shows, whether it was hidden or shown when

@@ -421,6 +421,15 @@ Reopened at a parking spot                                 // ws.stale-parked
 
 Displays                                                    // ws.displays
 ├── Default: 1-5 main, 6-10 secondary; [[workspaces]] monitor = main | secondary | UUID | name
+├── Separate workspaces per display ([settings] per_display_workspaces = true; Settings ›
+│   Workspaces › Separate workspaces per display): each connected display gets its own independent
+│   workspaces 1-10 (named workspaces A-Z remain shared across displays); Option+1..0 switches the
+│   focused display's 1-10 (honoring [[workspaces]] launch per display), Option+Shift+1..0 moves the
+│   focused window within that display's 1-10, Option+Shift+Tab moves the focused workspace's
+│   windows directly onto the next display's matching 1-10, route rules targeting 1-10 resolve to
+│   the focused/configured display's workspace, and unplugging a secondary display or swapping the
+│   main display (such as clamshell mode) rehomes its visible and parked windows onto main's 1-10
+│   (#824, src/app/tests/per_display_workspaces.rs, src/workspace/tests.rs)
 ├── Settings › Workspaces offers every connected display as its own picker segment and card:
 │   Main and Secondary with two displays, and past two Main then each display by its own name,
 │   numbered when two share one (Studio Display 1 / Studio Display 2; Display 2/3/4 in the

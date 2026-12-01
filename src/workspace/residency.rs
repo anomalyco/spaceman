@@ -472,6 +472,46 @@ impl Workspaces {
         true
     }
 
+    /// Moves every float (preserving its cause and pins) and summoned scratchpad entry on
+    /// `source` onto `target`, returning the windows that moved.
+    pub(crate) fn rehome_residency(
+        &mut self,
+        source: WorkspaceId,
+        target: WorkspaceId,
+    ) -> Vec<PhysicalWindowId> {
+        if source == target {
+            return Vec::new();
+        }
+        let floats: Vec<_> = self
+            .residency
+            .records
+            .iter()
+            .filter_map(|(window, residency)| match *residency {
+                Residency::Floating {
+                    workspace, cause, ..
+                } if workspace == source => Some((window.clone(), cause)),
+                _ => None,
+            })
+            .collect();
+        let mut moved = Vec::with_capacity(floats.len());
+        for (window, cause) in floats {
+            self.float(window.clone(), target, cause);
+            moved.push(window);
+        }
+        for (window, residency) in &mut self.residency.records {
+            if let Residency::Scratchpad {
+                shown_on: shown_on @ Some(_),
+                ..
+            } = residency
+                && *shown_on == Some(source)
+            {
+                *shown_on = Some(target);
+                moved.push(window.clone());
+            }
+        }
+        moved
+    }
+
     /// Empties the scratchpad, returning the windows it held.
     pub(crate) fn clear_scratchpad(&mut self) -> Vec<PhysicalWindowId> {
         let windows: Vec<_> = self

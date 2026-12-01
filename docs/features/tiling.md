@@ -34,7 +34,12 @@ Automatic tiling                                        // tile.auto
     └── In a floating tab group -> the incoming tab, the one new window of the app where the outgoing tab was, takes its float (workspace, manual or automatic, pin), so the group stays floating where it was and parks with its workspace; caught mid-switch with the old tab still listed at that frame, it waits up to a second before it is adopted as a new window (#747); right after a desktop switch, a window of the same app at the float's frame on the arriving desktop neither takes the float nor waits for it (#769)
 
 Focus                                                   // tile.focus
-├── Option+H/J/K/L / ctl focus <dir> -> nearest tile in that direction, crossing displays
+├── Option+H/J/K/L / ctl focus <dir> -> nearest tile or empty connected display in that direction
+│   ├── Onto an empty neighboring display -> moves focus intent to its visible workspace, shows its
+│   │   Workspace HUD, warps the pointer when mouse_follows_focus is "display" or "window", stops at
+│   │   the outer display edge without ping-ponging back, clears if the user clicks back on another
+│   │   display, and directs subsequent Option+1..0 switches and newly opened unrouted windows
+│   │   (⌘N / Spotlight) onto that empty monitor (#824, src/app/tests/empty_monitor_focus.rs)
 │   ├── [labs] recent_focus -> of several tiles bordering the focused one on that side, the most
 │   │   recently focused (in-memory, per tile slot; floats don't count), else the nearest;
 │   │   only the part of the edge a window really covers counts, so a size-capped window

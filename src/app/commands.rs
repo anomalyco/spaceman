@@ -219,7 +219,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// A display whose workspace has no tiles offers no window to move toward,
     /// so its single-tile frame stands in for one. The stand-in's window id
     /// is never a real window; only its workspace is used.
-    fn empty_display_targets(
+    pub(in crate::app) fn empty_display_targets(
         &self,
         outputs: &macos::DisplayOutputs,
         tiles: &[NavigationTile],

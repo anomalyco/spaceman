@@ -35,6 +35,9 @@ update_channel = "stable"
 # connected, and resume automatically when an external display reconnects (default: false).
 # Desktop Macs with no built-in display are never auto-paused.
 pause_on_builtin_display = false
+# Give each connected display its own independent workspaces 1-10 (default: false, which
+# shares 1-10 across displays with 1-5 on main and 6-10 on secondary).
+per_display_workspaces = false
 # Center a window that is alone on its display (or in Fullscreen Layout) at this width;
 # 0 (the default) lets it fill the display. 320 through 16384 points.
 single_window_max_width = 0

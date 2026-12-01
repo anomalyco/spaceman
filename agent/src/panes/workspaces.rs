@@ -156,14 +156,68 @@ impl Ui {
 pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let choices = displays::choices(&ui.displays);
     let shortcuts = ui.doc.shortcuts();
-    let sections = sections(
-        &ui.doc,
-        &choices,
-        ui.doc.workspaces_with_referenced(WorkspaceId::numbered()),
+    let per_display = ui.doc.per_display_workspaces();
+    let mode_copy = if per_display {
+        "Each connected display has its own workspaces 1–10"
+    } else {
+        "Share workspaces 1–10 across displays (1–5 on Main, 6–10 on Secondary)"
+    };
+    let mode_toggle = controls::toggle_row(
+        p,
+        "per-display-workspaces",
+        "Separate workspaces per display",
+        Some((mode_copy.to_owned(), p.muted())),
+        per_display,
+        move |ui: &mut Ui| {
+            ui.edit(|doc| doc.set_per_display_workspaces(!per_display));
+        },
     );
-    let cards: Vec<El> = sections
-        .iter()
-        .map(|section| {
+    let mut cards = vec![controls::section(
+        p,
+        "workspace-mode",
+        "Multi-display",
+        vec![mode_toggle],
+    )];
+    if per_display {
+        cards.push(per_display_section(p, &choices));
+        let launch_rows: Vec<El> = WorkspaceId::numbered()
+            .map(|workspace| per_display_workspace_row(ui, p, &shortcuts, workspace, layer))
+            .collect();
+        cards.push(controls::section_with(
+            p,
+            "per-display-workspaces-list",
+            "Workspaces 1–10",
+            controls::caption(p, "Launch when closed"),
+            launch_rows,
+        ));
+        let named: Vec<WorkspaceId> = ui
+            .doc
+            .workspaces_with_referenced(std::iter::empty())
+            .into_iter()
+            .filter(|workspace| workspace.letter().is_some())
+            .collect();
+        if !named.is_empty() {
+            let rows: Vec<El> = named
+                .into_iter()
+                .map(|workspace| {
+                    let target = effective_monitor(&ui.doc, workspace);
+                    monitor_row(ui, p, &choices, &shortcuts, workspace, &target, layer)
+                })
+                .collect();
+            cards.push(controls::section_with(
+                p,
+                "named-workspaces",
+                "Named workspaces",
+                controls::caption(p, "Shared across displays"),
+                rows,
+            ));
+        }
+    } else {
+        for section in sections(
+            &ui.doc,
+            &choices,
+            ui.doc.workspaces_with_referenced(WorkspaceId::numbered()),
+        ) {
             let rows: Vec<El> = if section.workspaces.is_empty() {
                 vec![empty_display_row(p)]
             } else {
@@ -176,16 +230,75 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                     })
                     .collect()
             };
-            controls::section_with(
+            cards.push(controls::section_with(
                 p,
                 &section.key,
                 &section.title,
                 controls::caption(p, &section.caption),
                 rows,
-            )
-        })
-        .collect();
+            ));
+        }
+    }
     scroll_body("workspaces-body", controls::page("sections", cards))
+}
+
+fn per_display_section(p: Paint, choices: &[Choice]) -> El {
+    let shown: Vec<&Choice> = {
+        let connected: Vec<&Choice> = choices.iter().filter(|choice| choice.connected).collect();
+        if connected.is_empty() {
+            choices.iter().collect()
+        } else {
+            connected
+        }
+    };
+    let rows = shown
+        .into_iter()
+        .enumerate()
+        .map(|(index, choice)| per_display_row(p, index, choice))
+        .collect();
+    controls::section(p, "connected-displays", "Connected displays", rows)
+}
+
+fn per_display_row(p: Paint, index: usize, choice: &Choice) -> El {
+    let subtitle = choice
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty() && *name != choice.title)
+        .map(str::to_owned)
+        .or_else(|| {
+            (choice.selector != MAIN && choice.selector != SECONDARY)
+                .then(|| choice.caption.clone())
+        });
+    let range = text("Workspaces 1–10")
+        .key("range")
+        .font(p.label())
+        .color(p.muted());
+    controls::setting_row(
+        p,
+        &format!("per-display-{index}"),
+        &choice.title,
+        subtitle.map(|copy| (copy, p.muted())),
+        range,
+    )
+}
+
+fn per_display_workspace_row(
+    ui: &Ui,
+    p: Paint,
+    shortcuts: &Shortcuts,
+    workspace: WorkspaceId,
+    layer: &mut Vec<El>,
+) -> El {
+    let launch = ui.doc.launch(workspace);
+    let launch_el = launch_control(ui, p, workspace, launch.as_deref(), false, layer);
+    let title = row_title(shortcuts, workspace);
+    controls::setting_row(
+        p,
+        &format!("workspace-{workspace}"),
+        &title,
+        None,
+        launch_el,
+    )
 }
 
 fn empty_display_row(p: Paint) -> El {

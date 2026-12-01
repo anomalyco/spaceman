@@ -67,6 +67,7 @@ enum SettingKey {
     TrackpadSwipeSuppressScroll,
     MenuBarIcon,
     PauseOnBuiltinDisplay,
+    PerDisplayWorkspaces,
     Outer,
     Spacing(SpacingKey),
 }
@@ -85,14 +86,16 @@ impl SettingKey {
             "trackpad_swipe_suppress_scroll" => Ok(Self::TrackpadSwipeSuppressScroll),
             "menu_bar_icon" => Ok(Self::MenuBarIcon),
             "pause_on_builtin_display" => Ok(Self::PauseOnBuiltinDisplay),
+            "per_display_workspaces" => Ok(Self::PerDisplayWorkspaces),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
                     "unknown setting {raw:?}; valid keys: hud, hud_style, hud_position, layout, \
                      update_channel, mouse_follows_focus, trackpad_swipe, \
                      trackpad_swipe_threshold, trackpad_swipe_suppress_scroll, menu_bar_icon, \
-                     pause_on_builtin_display, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
-                     gaps.left, gaps.right, single_window_max_width, single_window_max_height"
+                     pause_on_builtin_display, per_display_workspaces, gaps.inner, gaps.outer, \
+                     gaps.top, gaps.bottom, gaps.left, gaps.right, single_window_max_width, \
+                     single_window_max_height"
                 )
             }),
         }
@@ -111,6 +114,7 @@ impl SettingKey {
             Self::TrackpadSwipeSuppressScroll => "trackpad_swipe_suppress_scroll",
             Self::MenuBarIcon => "menu_bar_icon",
             Self::PauseOnBuiltinDisplay => "pause_on_builtin_display",
+            Self::PerDisplayWorkspaces => "per_display_workspaces",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -175,6 +179,10 @@ impl SettingKey {
                 let on = settings.effective_pause_on_builtin_display();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
+            Self::PerDisplayWorkspaces => {
+                let on = settings.effective_per_display_workspaces();
+                (on.to_string(), serde_json::Value::Bool(on))
+            }
             Self::Outer => {
                 let value = settings.effective_outer();
                 (value.to_string(), serde_json::Value::from(value))
@@ -200,6 +208,7 @@ impl SettingKey {
             Self::TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll.is_some(),
             Self::MenuBarIcon => settings.menu_bar_icon.is_some(),
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display.is_some(),
+            Self::PerDisplayWorkspaces => settings.per_display_workspaces.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -219,6 +228,7 @@ impl SettingKey {
             Self::TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll = None,
             Self::MenuBarIcon => settings.menu_bar_icon = None,
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display = None,
+            Self::PerDisplayWorkspaces => settings.per_display_workspaces = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -405,6 +415,7 @@ enum SettingValue {
     TrackpadSwipeSuppressScroll(bool),
     MenuBarIcon(MenuBarIcon),
     PauseOnBuiltinDisplay(bool),
+    PerDisplayWorkspaces(bool),
     Outer(i64),
     Spacing(SpacingKey, i64),
     Lab(LabFeature, bool),
@@ -468,6 +479,13 @@ impl SettingValue {
             SettingKey::PauseOnBuiltinDisplay => {
                 parse_switch(Key::Setting(key), raw_value).map(Self::PauseOnBuiltinDisplay)
             }
+            SettingKey::PerDisplayWorkspaces => match raw_value {
+                "true" => Ok(Self::PerDisplayWorkspaces(true)),
+                "false" => Ok(Self::PerDisplayWorkspaces(false)),
+                _ => Err(format!(
+                    "invalid value for per_display_workspaces: expected 'true' or 'false', got {raw_value:?}"
+                )),
+            },
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
                 spacing::check_outer(parsed)?;
@@ -571,6 +589,13 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 doc.settings.pause_on_builtin_display = Some(parsed);
                 (
                     format!("set pause_on_builtin_display = {parsed}"),
+                    serde_json::Value::Bool(parsed),
+                )
+            }
+            SettingValue::PerDisplayWorkspaces(parsed) => {
+                doc.settings.per_display_workspaces = Some(parsed);
+                (
+                    format!("set per_display_workspaces = {parsed}"),
                     serde_json::Value::Bool(parsed),
                 )
             }

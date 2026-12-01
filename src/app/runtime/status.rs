@@ -53,8 +53,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         current: Option<WorkspaceId>,
         outputs: &macos::DisplayOutputs,
     ) -> Vec<WorkspaceId> {
-        self.config
-            .ordered_workspaces()
+        self.ordered_workspaces_for_display(display_id, outputs)
+            .into_iter()
             .filter(|workspace| {
                 let selector = self.workspaces.assignment(*workspace);
                 self.workspaces.is_enabled(*workspace)

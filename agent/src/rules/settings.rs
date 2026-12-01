@@ -188,6 +188,21 @@ impl Doc {
         self.set_setting("pause_on_builtin_display", enabled.then(|| value(true)));
     }
 
+    /// Whether each connected display gets its own independent workspaces `1–10`, from
+    /// `settings.per_display_workspaces` (defaults to `false`).
+    pub fn per_display_workspaces(&self) -> bool {
+        self.doc
+            .get("settings")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("per_display_workspaces"))
+            .and_then(Item::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_per_display_workspaces(&mut self, enabled: bool) {
+        self.set_setting("per_display_workspaces", enabled.then(|| value(true)));
+    }
+
     /// Sets `key` in `[settings]`, or removes it (and an emptied table) for `None`, the default.
     pub(super) fn set_setting(&mut self, key: &str, item: Option<Item>) {
         self.set_table_key("settings", key, item);

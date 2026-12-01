@@ -242,8 +242,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let mut events = Vec::new();
         for (window, index) in assignments {
             let entry = &recall.remaining[index];
+            let workspace = Self::workspace_for_known_frame(
+                self.config.per_display_workspaces(),
+                &self.workspaces,
+                self.displays.known_outputs(),
+                entry.workspace,
+                entry.frame,
+            );
             let placement = RecalledPlacement {
-                workspace: entry.workspace,
+                workspace,
                 frame: entry.frame,
                 floating: entry.floating,
                 tile: entry.tile.clone(),
@@ -543,7 +550,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             crate::PhysicalWindowId,
             crate::window_memory::RememberedTile,
         > = HashMap::new();
-        for workspace in WorkspaceId::all() {
+        for workspace in WorkspaceId::all_slots() {
             let engine = self.workspaces.engine(workspace);
             let slots = &engine.model().workspace.slots;
             if slots.len() < 2 {
@@ -568,7 +575,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let identities = &self.memory.identities;
         let bundles = &self.memory.bundles;
         let parked = &self.parked;
-        let mut add = |window: &crate::PhysicalWindowId, workspace, floating: bool| {
+        let mut add = |window: &crate::PhysicalWindowId, workspace: WorkspaceId, floating: bool| {
             live_windows.insert(window.clone());
             let Some(bundle_id) = bundles.get(&window.app).filter(|bundle_id| {
                 is_rememberable_bundle_id(bundle_id) && !recalling.contains(*bundle_id)
@@ -589,7 +596,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             current.entry(bundle_id.clone()).or_default().push((
                 window.window_id,
                 RememberedWindow {
-                    workspace,
+                    workspace: workspace.canonical(),
                     frame,
                     floating,
                     tile,
@@ -601,7 +608,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 },
             ));
         };
-        for workspace in WorkspaceId::all() {
+        for workspace in WorkspaceId::all_slots() {
             for window in self.workspaces.engine(workspace).bound_windows() {
                 add(&window, workspace, false);
             }

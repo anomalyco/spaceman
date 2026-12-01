@@ -147,7 +147,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .map(|(window, _)| window.clone())
             .collect();
         floating.sort();
-        WorkspaceId::all()
+        WorkspaceId::all_slots()
             .flat_map(|workspace| self.workspaces.engine(workspace).bound_windows())
             .chain(floating)
             .filter(|window| self.bundle_id(&window.app) == Some(bundle_id))

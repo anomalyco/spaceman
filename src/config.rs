@@ -1,17 +1,24 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 mod choices;
 mod disposition;
 mod labs;
+mod paths;
 mod write;
 pub use choices::{
     HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows, UpdateChannel,
 };
 pub use disposition::{DispositionPatch, Management};
 pub use labs::{LabFeature, LabsConfig};
+use paths::parse_path;
+pub(crate) use paths::seed_first_run_config;
+#[cfg(test)]
+pub(crate) use paths::{FIRST_RUN_STATE_MARKERS, seed_first_run_config_at};
+pub use paths::{
+    application_support_path, config_path, load_path, managed_display_env, modified, now,
+};
 pub use write::{
     ConfigLock, lock_config, resolve_write_target, save_workspace_monitor_at, write_config_atomic,
 };
@@ -36,6 +43,7 @@ struct AppSettings {
     trackpad_swipe_suppress_scroll: bool,
     menu_bar_icon: MenuBarIcon,
     pause_on_builtin_display: bool,
+    per_display_workspaces: bool,
     spacing: Spacing,
 }
 
@@ -53,6 +61,7 @@ impl Default for AppSettings {
             trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
+            per_display_workspaces: false,
             spacing: Spacing::default(),
         }
     }
@@ -143,6 +152,8 @@ struct RawSettings {
     #[serde(default)]
     pause_on_builtin_display: bool,
     #[serde(default)]
+    per_display_workspaces: bool,
+    #[serde(default)]
     single_window_max_width: i64,
     #[serde(default)]
     single_window_max_height: i64,
@@ -166,6 +177,7 @@ impl Default for RawSettings {
             trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
+            per_display_workspaces: false,
             single_window_max_width: 0,
             single_window_max_height: 0,
             workspace_order: Vec::new(),
@@ -374,6 +386,7 @@ impl Config {
                 trackpad_swipe_suppress_scroll: raw.settings.trackpad_swipe_suppress_scroll,
                 menu_bar_icon: raw.settings.menu_bar_icon,
                 pause_on_builtin_display: raw.settings.pause_on_builtin_display,
+                per_display_workspaces: raw.settings.per_display_workspaces,
                 spacing: raw.settings.spacing()?,
             },
             labs: raw.labs,
@@ -465,6 +478,23 @@ impl Config {
     #[must_use]
     pub const fn pause_on_builtin_display(&self) -> bool {
         self.settings.pause_on_builtin_display
+    }
+
+    /// Whether each connected display gets its own independent workspaces `1–10`
+    /// (`settings.per_display_workspaces`, default: `false`).
+    #[must_use]
+    pub const fn per_display_workspaces(&self) -> bool {
+        self.settings.per_display_workspaces
+    }
+
+    /// Explicit `[[workspaces]]` monitor assignment configured for `workspace`, if any.
+    #[must_use]
+    pub fn configured_monitor(&self, workspace: WorkspaceId) -> Option<&DisplaySelector> {
+        let workspace = workspace.canonical();
+        self.workspace_monitors
+            .iter()
+            .find(|(id, _)| *id == workspace)
+            .map(|(_, selector)| selector)
     }
 
     /// How many fingers the workspace swipe takes: three, or four with
@@ -581,6 +611,7 @@ impl Config {
         workspaces: &mut Workspaces,
         keeps_front: impl Fn(WorkspaceId, &DisplaySelector, &DisplaySelector) -> bool,
     ) {
+        workspaces.set_per_display(self.settings.per_display_workspaces);
         let named: HashSet<_> = self.named_workspaces().collect();
         workspaces.retain_named(|workspace| named.contains(&workspace));
         for workspace in named {
@@ -588,6 +619,10 @@ impl Config {
         }
         for workspace in WorkspaceId::all() {
             if !workspaces.is_enabled(workspace) {
+                continue;
+            }
+            if self.settings.per_display_workspaces && workspace.number().is_some() {
+                // In per-display mode, pool 0 owns Main's 1..=10; extra pools own other displays'.
                 continue;
             }
             let target = self
@@ -606,6 +641,7 @@ impl Config {
     /// `workspace` while it has no open windows (`[[workspaces]] launch = "..."`).
     #[must_use]
     pub fn workspace_launch(&self, workspace: WorkspaceId) -> Option<&str> {
+        let workspace = workspace.canonical();
         self.workspace_launches
             .iter()
             .find(|(existing, _)| *existing == workspace)
@@ -683,123 +719,6 @@ impl WindowMatcher {
     const fn matches_titles(&self) -> bool {
         self.title.is_some() || self.title_contains.is_some()
     }
-}
-
-/// Wall-clock duration since the Unix epoch.
-#[must_use]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "config::now is the central wall-clock adapter"
-)]
-pub fn now() -> std::time::Duration {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-}
-
-/// Optional `SPACEMAN_MANAGED_DISPLAY` override read at startup.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "startup environment variables are read in config.rs"
-)]
-pub fn managed_display_env() -> Result<Option<String>, String> {
-    match std::env::var("SPACEMAN_MANAGED_DISPLAY") {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("SPACEMAN_MANAGED_DISPLAY must be valid UTF-8".into())
-        }
-    }
-}
-
-/// When the config file last changed, or `None` while it doesn't exist.
-#[must_use]
-pub fn modified() -> Option<std::time::SystemTime> {
-    std::fs::metadata(config_path()?).ok()?.modified().ok()
-}
-
-pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("SPACEMAN_CONFIG")
-        .map(PathBuf::from)
-        .or_else(|| application_support_path("config.toml"))
-}
-
-pub fn application_support_path(file: &str) -> Option<PathBuf> {
-    std::env::var_os("SPACEMAN_APPLICATION_SUPPORT")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|home| home.join("Library/Application Support/Spaceman"))
-        })
-        .map(|directory| directory.join(file))
-}
-
-const FIRST_RUN_STATE_MARKERS: [&str; 7] = [
-    "onboarding-complete",
-    "onboarding-step",
-    "workspace-state.json",
-    "parked-windows.json",
-    "window-memory.json",
-    crate::journal::JOURNAL_FILE,
-    crate::journal::ROTATED_JOURNAL_FILE,
-];
-
-const FIRST_RUN_CTRL_ALT_CONFIG: &str =
-    "# Spaceman configuration.\nversion = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n";
-
-fn is_missing(path: &Path) -> bool {
-    matches!(
-        std::fs::symlink_metadata(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
-}
-
-/// Seeds `config.toml` with `modifier = "ctrl+alt"` on a brand-new install when the active
-/// keyboard layout relies on Option to type ASCII punctuation. Custom `SPACEMAN_CONFIG` paths,
-/// existing `config.toml` files, and existing installs are left untouched.
-pub(crate) fn seed_first_run_config() -> Result<bool, String> {
-    if std::env::var_os("SPACEMAN_CONFIG").is_some() {
-        return Ok(false);
-    }
-    let Some(config_path) = application_support_path("config.toml") else {
-        return Ok(false);
-    };
-    let Some(support_dir) = config_path.parent() else {
-        return Ok(false);
-    };
-    seed_first_run_config_at(support_dir, &config_path, || {
-        crate::keyboard_layout::LayoutSnapshot::current()
-            .is_ok_and(|layout| layout.option_types_ascii_punctuation())
-    })
-}
-
-pub(crate) fn seed_first_run_config_at(
-    support_dir: &Path,
-    config_path: &Path,
-    option_types_punctuation: impl FnOnce() -> bool,
-) -> Result<bool, String> {
-    if !is_missing(config_path)
-        || FIRST_RUN_STATE_MARKERS
-            .iter()
-            .any(|marker| !is_missing(&support_dir.join(marker)))
-        || !option_types_punctuation()
-    {
-        return Ok(false);
-    }
-    crate::state_file::write_atomic_owner_only(config_path, FIRST_RUN_CTRL_ALT_CONFIG.as_bytes())
-        .map_err(|error| error.to_string())?;
-    Ok(true)
-}
-
-pub fn load_path(path: &Path) -> Result<Config, String> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    parse_path(path, &source)
-}
-
-fn parse_path(path: &Path, source: &str) -> Result<Config, String> {
-    Config::parse(source).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 #[cfg(test)]

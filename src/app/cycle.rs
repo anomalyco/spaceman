@@ -117,6 +117,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.note_outputs(&outputs);
         self.follow_displays(&outputs);
+        self.settle_empty_choice(&outputs);
         // Parking is durable before workspace ownership. A crash between those
         // writes must not strand an unowned window behind an otherwise valid state.
         // Hidden scratchpad windows are unowned on purpose until summoned.
@@ -269,8 +270,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .snapshot_unless_cancelled(0, &outputs, cancelled)
             .map_err(|error| format!("Observation error: {error}"))?
             .ok_or("workspace operation cancelled")?;
-        let mut affinity_policy =
-            self.freeze_window_affinities(&observation, &visible, server_frames, &parked_before)?;
+        let mut affinity_policy = self.freeze_window_affinities(
+            &observation,
+            &visible,
+            &outputs,
+            server_frames,
+            &parked_before,
+        )?;
         self.route_before_reconcile(
             &mut affinity_policy,
             &observation,
@@ -453,6 +459,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         FrozenWindowAffinity::AmbiguousReplacement
                         | FrozenWindowAffinity::Floating
                         | FrozenWindowAffinity::Ignored => false,
+                        FrozenWindowAffinity::FocusedEmptyDisplay(target) => target == workspace,
                         FrozenWindowAffinity::Inferred(target)
                             if affinity_policy.visible_workspaces.contains(&target) =>
                         {
@@ -579,14 +586,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let Decision::WindowInserted { window, .. } = decision else {
                     continue;
                 };
-                let source = match affinity_policy.windows.get(window) {
+                let affinity = affinity_policy.windows.get(window).copied();
+                let source = match affinity {
                     Some(FrozenWindowAffinity::ExplicitRoute(_)) => PlacementSource::Rule,
                     Some(FrozenWindowAffinity::Inferred(_)) => PlacementSource::Recall,
-                    Some(FrozenWindowAffinity::CurrentDisplay) | None => PlacementSource::Active,
+                    Some(
+                        FrozenWindowAffinity::CurrentDisplay
+                        | FrozenWindowAffinity::FocusedEmptyDisplay(_),
+                    )
+                    | None => PlacementSource::Active,
                     Some(_) => continue,
                 };
                 if let Some(owner) = self.workspaces.workspace_of(window) {
                     self.note_placement(window, source, owner);
+                }
+                if matches!(affinity, Some(FrozenWindowAffinity::FocusedEmptyDisplay(_))) {
+                    self.focus.set_empty_choice(None);
+                    self.record_focused_workspace(workspace);
+                    if self.backend.focused_window().as_ref() != Some(window) {
+                        let reported = self.backend.focused_window();
+                        let _: bool = self.request_focus(window, [reported]);
+                    }
                 }
             }
             let inserted: Vec<_> = reconciliation

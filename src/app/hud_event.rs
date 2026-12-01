@@ -133,7 +133,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         .into_iter()
                         .map(|workspace| self.hud_workspace(workspace, hud_preview_rect(portrait)))
                         .collect(),
-                    order: self.config.ordered_workspaces().collect(),
+                    order: self.ordered_workspaces_for_display(&display.id, outputs),
                     portrait,
                 }
             })

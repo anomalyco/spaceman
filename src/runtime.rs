@@ -267,6 +267,19 @@ impl Engine {
         self.take_slot_with(window, LayoutMode::Columns, crate::Rect::default())
     }
 
+    pub(crate) fn take_all_slots(&mut self, mode: LayoutMode, output: crate::Rect) -> Vec<Slot> {
+        if self.model.workspace.slots.is_empty() {
+            return Vec::new();
+        }
+        let slots = std::mem::take(&mut self.model.workspace.slots);
+        self.model.continuity.clear();
+        self.evidence.previous_placements.clear();
+        self.evidence.previous_frames.clear();
+        self.sync_layout(None, mode, output);
+        self.invalidate_layout();
+        slots
+    }
+
     pub(crate) fn take_slot_with(
         &mut self,
         window: &PhysicalWindowId,

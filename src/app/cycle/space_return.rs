@@ -47,6 +47,10 @@ impl DepartedSpaces {
         self.by_target.clear();
     }
 
+    pub(in crate::app) fn forget_workspace(&mut self, workspace: WorkspaceId) {
+        self.by_target.retain(|(ws, _), _| *ws != workspace);
+    }
+
     pub(in crate::app) fn forget_window(&mut self, window: &crate::PhysicalWindowId) {
         self.by_target.retain(|_, snapshots| {
             snapshots.retain(|snapshot| !snapshot.windows.contains(window));

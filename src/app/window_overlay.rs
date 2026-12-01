@@ -315,8 +315,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         windows.drain(..windows.len().saturating_sub(MAX_WINDOWS));
         let numbers = display_numbers(outputs);
         let workspaces = self
-            .config
-            .ordered_workspaces()
+            .all_ordered_workspaces(outputs)
+            .into_iter()
             .filter(|listed| {
                 self.workspaces.is_enabled(*listed)
                     && self

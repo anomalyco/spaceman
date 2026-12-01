@@ -74,6 +74,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Record the current displays. When they differ from the last ones, every
     /// parked window is due a re-park against them.
     pub(super) fn note_outputs(&mut self, outputs: &macos::DisplayOutputs) {
+        let first_seen = self.displays.known.is_none();
         let changed = self
             .displays
             .known
@@ -125,6 +126,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         self.displays.known = Some(outputs.clone());
+        if first_seen || changed || self.config.per_display_workspaces() {
+            self.sync_display_pools(outputs);
+        }
     }
 
     /// A display change can move a visible workspace to another display (its
@@ -200,7 +204,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .into_iter()
             .map(|resolved| resolved.workspace)
             .collect();
-        for (workspace, &from) in WorkspaceId::all().zip(homes_before) {
+        for (workspace, &from) in WorkspaceId::all_slots().zip(homes_before) {
             let to = output_for(&self.workspaces, workspace, outputs);
             if to == from {
                 continue;

@@ -265,6 +265,17 @@ pub(crate) const SCENES: &[Scene] = &[
         });
         ui.open_launch_menu(spaceman::WorkspaceId::FOUR);
     }),
+    ("workspaces-per-display", |ui| {
+        reset_fixture(ui, Pane::Workspaces);
+        ui.edit(|doc| {
+            doc.set_per_display_workspaces(true);
+            doc.set_launch(spaceman::WorkspaceId::ONE, Some("com.brave.Browser"));
+            doc.set_launch(
+                spaceman::WorkspaceId::TWO,
+                Some("com.tinyspeck.slackmacgap"),
+            );
+        });
+    }),
     // A third monitor: workspace 9 assigned to it, its segment in every row's picker.
     ("workspaces-three-displays", |ui| {
         reset_fixture(ui, Pane::Workspaces);

@@ -577,3 +577,49 @@ fn launch_menu_lists_routed_apps_first_and_round_trips_config() {
     ui.set_workspace_launch(two, None);
     assert_eq!(ui.doc.launch(two), None);
 }
+
+#[test]
+fn per_display_workspaces_toggle_round_trips_and_composes_with_launch_on_switch() {
+    let mut ui = crate::playground::blank_fixture();
+    crate::playground::reset_fixture(&mut ui, Pane::Workspaces);
+    assert!(!ui.doc.per_display_workspaces());
+
+    ui.edit(|doc| doc.set_per_display_workspaces(true));
+    ui.set_workspace_launch(WorkspaceId::ONE, Some("com.brave.Browser"));
+    assert!(ui.doc.per_display_workspaces());
+    let saved = ui.doc.source();
+    assert!(saved.contains("per_display_workspaces = true"), "{saved}");
+    let parsed = spaceman::config::Config::parse(&saved).unwrap();
+    assert!(parsed.per_display_workspaces());
+    assert_eq!(
+        parsed.workspace_launch(WorkspaceId::for_pool(1, 1).unwrap()),
+        Some("com.brave.Browser"),
+        "secondary display pool resolves canonical workspace launch"
+    );
+
+    // Renders cleanly in Rune with zero duplicate keys or panics.
+    let rt = rune::Runtime::new(
+        ui,
+        crate::view::view,
+        crate::controls::WINDOW.size,
+        rune::Env::new(true, 2.0),
+    );
+    let mut run = rune::motion_gate::Run::new(rt, 120.0);
+    run.step();
+    assert!(
+        run.rec
+            .tracks
+            .iter()
+            .any(|track| track.path.contains("per-display-workspaces-list"))
+    );
+
+    run.rt.update_if(|ui, _| {
+        ui.edit(|doc| doc.set_per_display_workspaces(false));
+        true
+    });
+    run.step();
+    run.rt.update_if(|ui, _| {
+        assert!(!ui.doc.source().contains("per_display_workspaces"));
+        false
+    });
+}

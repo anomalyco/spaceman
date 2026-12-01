@@ -1,6 +1,7 @@
 use super::*;
 
 mod debug;
+mod per_display;
 mod status;
 pub(super) use debug::RuntimeDebug;
 
@@ -36,17 +37,18 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) backend: B,
     pub(super) scope: ManagementScope,
     pub(super) workspaces: Workspaces,
-    pub(super) known_apps: [HashMap<AppInstanceId, String>; WorkspaceId::COUNT],
+    pub(super) known_apps: [HashMap<AppInstanceId, String>; WorkspaceId::TOTAL_SLOTS],
     pub(super) constrained:
-        [HashMap<crate::PhysicalWindowId, (crate::Rect, crate::Rect)>; WorkspaceId::COUNT],
+        [HashMap<crate::PhysicalWindowId, (crate::Rect, crate::Rect)>; WorkspaceId::TOTAL_SLOTS],
     /// Target frames reported as `Applied` on the latest layout pass, awaiting
     /// observation readback. Electron apps accept `AXSize` writes synchronously
     /// and clamp to their aspect-ratio or size limits asynchronously afterward.
-    pub(super) applied: [HashMap<crate::PhysicalWindowId, cycle::AppliedFrame>; WorkspaceId::COUNT],
+    pub(super) applied:
+        [HashMap<crate::PhysicalWindowId, cycle::AppliedFrame>; WorkspaceId::TOTAL_SLOTS],
     /// Consecutive bounced or rejected applications per window for the same
     /// target frame; past `APPLY_ATTEMPT_LIMIT` the target is frozen.
     pub(super) apply_attempts:
-        [HashMap<crate::PhysicalWindowId, (crate::Rect, u8)>; WorkspaceId::COUNT],
+        [HashMap<crate::PhysicalWindowId, (crate::Rect, u8)>; WorkspaceId::TOTAL_SLOTS],
     /// Parked windows' recovery frames and parking phases, and the windows
     /// exempt from parking because they keep un-parking themselves.
     pub(super) parked: ParkTable,
@@ -114,15 +116,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// New named workspaces get their hotkeys at the next restart.
     pub(super) fn replace_config(&mut self, config: Config) {
         if config.spacing() != self.config.spacing() {
-            self.exact_spacing_workspaces.extend(WorkspaceId::all());
+            self.exact_spacing_workspaces
+                .extend(WorkspaceId::all_slots());
         }
         // An edit that only renames the selector a display is known by (its
         // UUID instead of secondary) keeps that display's workspace in front
         // (#423). Only a workspace a display shows qualifies: a hidden one
         // that is still its own selector's last workspace stays hidden (#542).
         let known = self.displays.known_outputs().cloned();
+        if !config.per_display_workspaces() && self.workspaces.is_per_display() {
+            self.disable_per_display_pools(known.as_ref());
+        }
         let homes_before: Vec<_> = known.as_ref().map_or_else(Vec::new, |outputs| {
-            WorkspaceId::all()
+            WorkspaceId::all_slots()
                 .map(|workspace| output_for(&self.workspaces, workspace, outputs))
                 .collect()
         });
@@ -143,6 +149,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.config = config;
         self.unmovable_stale.forget_ignored();
         if let Some(outputs) = &known {
+            self.sync_display_pools(outputs);
             self.carry_floats_to_new_homes(&homes_before, outputs);
         }
     }
@@ -155,6 +162,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if let WorkerCommand::Action(_, outputs) | WorkerCommand::Gesture(_, _, outputs) = &command
         {
             self.follow_displays(outputs);
+            self.sync_display_pools(outputs);
             self.settle_empty_choice(outputs);
         }
         // Once the button is up, a gesture whose mouse-up never arrived (an
@@ -287,6 +295,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.swipe(swipe, fingers, point, outputs, cancelled)
             }
             WorkerAction::MoveFocused(workspace) => {
+                let workspace = self.resolve_move_workspace(workspace, &outputs, cancelled);
                 self.move_focused(workspace, outputs, cancelled)
             }
             WorkerAction::StepWorkspace(step) => self.step_workspace(step, outputs, cancelled),
@@ -294,12 +303,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.move_focused_step(step, follow, outputs, cancelled)
             }
             WorkerAction::MoveFocusedFollow(workspace) => {
+                let workspace = self.resolve_move_workspace(workspace, &outputs, cancelled);
                 self.move_focused_follow(workspace, outputs, cancelled)
             }
             WorkerAction::MoveApp(bundle_id, workspace) => {
+                let workspace = self.resolve_switch_workspace(workspace, &outputs);
                 self.move_app(&bundle_id, workspace, outputs, cancelled)
             }
             WorkerAction::MoveTab { target, follow } => {
+                let target = self.resolve_move_workspace(target, &outputs, cancelled);
                 self.move_tab(target, follow, outputs, cancelled)
             }
             WorkerAction::CycleFocus => self.cycle_focus(outputs, cancelled),
@@ -367,7 +379,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             workspaces.restore(state);
         }
         let fullscreen_restore = if restored_workspace_state {
-            WorkspaceId::all()
+            WorkspaceId::all_slots()
                 .filter(|workspace| {
                     workspaces.deck(*workspace).is_monocle()
                         && scope.manages_selector(workspaces.assignment(*workspace))
@@ -405,7 +417,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             gesture: None,
             fullscreen_left_at: HashMap::new(),
             fullscreen_set_aside: HashMap::new(),
-            exact_spacing_workspaces: WorkspaceId::all().filter(|_| has_spacing).collect(),
+            exact_spacing_workspaces: WorkspaceId::all_slots().filter(|_| has_spacing).collect(),
             persisted_workspace_state,
             memory: MemoryState::default(),
             journal: JournalState::default(),
@@ -526,35 +538,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .filter(|slot| slot.bound_window().is_some())
                 .count()
                 > 1
-    }
-
-    pub(super) fn spatial_target(
-        &mut self,
-        focused: &crate::PhysicalWindowId,
-        direction: Direction,
-        outputs: &macos::DisplayOutputs,
-    ) -> Option<(WorkspaceId, crate::PhysicalWindowId)> {
-        let tiles = self.navigation_tiles(outputs);
-        // `[labs] recent_focus`: of the tiles whose accepted frames border the
-        // focused one (#648), the most recently focused wins (#374).
-        let eligible = if self.config.labs().recent_focus {
-            let frames = self.backend.window_server_frames().unwrap_or_default();
-            crate::navigation::bordering_accepted(&tiles, focused, direction, |window| {
-                frames.get(&window.window_id).copied()
-            })
-        } else {
-            Vec::new()
-        };
-        let engine = self
-            .workspaces
-            .workspace_of(focused)
-            .map(|workspace| self.workspaces.engine(workspace));
-        crate::navigation::target_by_recency(&tiles, focused, direction, |window| {
-            engine
-                .filter(|_| eligible.contains(window))
-                .and_then(|engine| engine.focus_recency(window))
-        })
-        .map(|target| (target.workspace, target.window.clone()))
     }
 
     pub(super) fn navigation_tiles(&self, outputs: &macos::DisplayOutputs) -> Vec<NavigationTile> {
