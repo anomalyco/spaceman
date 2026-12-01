@@ -6,6 +6,8 @@
 
 use super::super::*;
 
+mod departing_split;
+
 const BUILTIN: crate::Rect = crate::Rect {
     x: 0,
     y: 39,

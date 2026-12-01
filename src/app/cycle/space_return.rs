@@ -14,6 +14,12 @@
 //! saved layout is restored in place; if any window closed, moved to another
 //! Space, floated, joined another workspace, or a new window appeared, the
 //! snapshot is discarded and ordinary tiling runs.
+//!
+//! A cycle that runs mid-swipe, before the swipe's hold starts, can see the
+//! returning windows beside the departing desktop's still-visible tiles. It
+//! tiles them together, so by the settled pass the departing layout is gone.
+//! That cycle saves the departing tiles' untouched layout provisionally, and
+//! the settled pass commits it when its own capture cannot (#845).
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
@@ -24,6 +30,9 @@ const MAX_DEPARTED_SPACES_PER_KEY: usize = 16;
 #[derive(Default)]
 pub(in crate::app) struct DepartedSpaces {
     by_target: HashMap<(WorkspaceId, String), Vec<DepartedSpaceSnapshot>>,
+    /// The departing tiles' layout saved by a mid-swipe cycle right before it
+    /// tiled them beside the returning windows (#845).
+    provisional: HashMap<(WorkspaceId, String), DepartedSpaceSnapshot>,
 }
 
 pub(in crate::app) struct PendingSpaceDeparture {
@@ -45,10 +54,12 @@ struct DepartedSpaceSnapshot {
 impl DepartedSpaces {
     pub(in crate::app) fn clear(&mut self) {
         self.by_target.clear();
+        self.provisional.clear();
     }
 
     pub(in crate::app) fn forget_workspace(&mut self, workspace: WorkspaceId) {
         self.by_target.retain(|(ws, _), _| *ws != workspace);
+        self.provisional.retain(|(ws, _), _| *ws != workspace);
     }
 
     pub(in crate::app) fn forget_window(&mut self, window: &crate::PhysicalWindowId) {
@@ -56,6 +67,8 @@ impl DepartedSpaces {
             snapshots.retain(|snapshot| !snapshot.windows.contains(window));
             !snapshots.is_empty()
         });
+        self.provisional
+            .retain(|_, snapshot| !snapshot.windows.contains(window));
     }
 
     pub(in crate::app) fn note_displays_changed(&mut self, outputs: &macos::DisplayOutputs) {
@@ -72,6 +85,8 @@ impl DepartedSpaces {
             }
             connected
         });
+        // A provisional layout belongs to one swipe; a display change ends it.
+        self.provisional.clear();
     }
 
     fn remove_intersecting(
@@ -133,33 +148,123 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if scoped_observation.mouse_down || !self.space_slide_just_settled() {
             return None;
         }
+        let key = (resolved.workspace, resolved.display_id.clone());
+        let provisional = self
+            .space_transition
+            .departed_layouts
+            .provisional
+            .remove(&key);
         let (server_frames, onscreen_frames) = (server_frames?, onscreen_frames?);
+        let observed_here = complete_windows(scoped_observation);
+        if let Some(departure) = self.capture_settled_departure(
+            resolved,
+            scoped_observation,
+            settings,
+            &observed_here,
+            server_frames,
+            onscreen_frames,
+        ) {
+            return Some(departure);
+        }
+        // A mid-swipe cycle tiled the returning windows beside these tiles
+        // before the hold started, so the engine no longer holds the departing
+        // layout alone; commit the one saved right before that cycle (#845).
+        let snapshot = provisional?;
+        let bound: HashSet<_> = self
+            .workspaces
+            .engine(resolved.workspace)
+            .bound_windows()
+            .into_iter()
+            .collect();
+        if !snapshot.windows.is_subset(&bound)
+            || !snapshot.windows.iter().all(|window| {
+                self.departed_off_screen(
+                    window,
+                    scoped_observation,
+                    &observed_here,
+                    server_frames,
+                    onscreen_frames,
+                )
+            })
+        {
+            return None;
+        }
+        log_event!(
+            "space slide: workspace {} on {} saved departing layout from before a mid-swipe cycle",
+            resolved.workspace,
+            resolved.display_id
+        );
+        Some(PendingSpaceDeparture {
+            workspace: resolved.workspace,
+            display_id: resolved.display_id.clone(),
+            snapshot,
+        })
+    }
+
+    /// Whether `window`, a tile of the desktop just left, is now off screen on
+    /// it: alive, unobserved, known to the window server but not on screen,
+    /// and neither parked, set aside, nor in native fullscreen.
+    fn departed_off_screen(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        scoped_observation: &crate::NativeObservation,
+        observed_here: &HashSet<crate::PhysicalWindowId>,
+        server_frames: &HashMap<u32, crate::Rect>,
+        onscreen_frames: &HashMap<u32, crate::Rect>,
+    ) -> bool {
+        let app_unavailable = scoped_observation.applications.iter().any(|app| {
+            matches!(app, crate::AppObservation::Unavailable { app, .. } if *app == window.app)
+        });
+        !(app_unavailable
+            || observed_here.contains(window)
+            || !server_frames.contains_key(&window.window_id)
+            || onscreen_frames.contains_key(&window.window_id)
+            || self.parked.contains_key(window)
+            || self.backend.confirms_set_aside(window)
+            || self.backend.confirms_native_fullscreen(window)
+            || !self.backend.is_process_running(&window.app))
+    }
+
+    fn capture_settled_departure(
+        &mut self,
+        resolved: &ResolvedWorkspace,
+        scoped_observation: &crate::NativeObservation,
+        settings: &Settings,
+        observed_here: &HashSet<crate::PhysicalWindowId>,
+        server_frames: &HashMap<u32, crate::Rect>,
+        onscreen_frames: &HashMap<u32, crate::Rect>,
+    ) -> Option<PendingSpaceDeparture> {
         let workspace = resolved.workspace;
         let engine = self.workspaces.engine(workspace).space_snapshot()?;
-        let observed_here = complete_windows(scoped_observation);
-        let unavailable_apps: HashSet<_> = scoped_observation
-            .applications
-            .iter()
-            .filter_map(|app| match app {
-                crate::AppObservation::Unavailable { app, .. } => Some(app),
-                _ => None,
-            })
-            .collect();
-        let mut windows = HashSet::with_capacity(engine.slots.len());
         for (_, window) in &engine.slots {
-            if unavailable_apps.contains(&window.app)
-                || observed_here.contains(window)
-                || !server_frames.contains_key(&window.window_id)
-                || onscreen_frames.contains_key(&window.window_id)
-                || self.parked.contains_key(window)
-                || self.backend.confirms_set_aside(window)
-                || self.backend.confirms_native_fullscreen(window)
-                || !self.backend.is_process_running(&window.app)
-            {
+            if !self.departed_off_screen(
+                window,
+                scoped_observation,
+                observed_here,
+                server_frames,
+                onscreen_frames,
+            ) {
                 return None;
             }
-            windows.insert(window.clone());
         }
+        Some(PendingSpaceDeparture {
+            workspace,
+            display_id: resolved.display_id.clone(),
+            snapshot: self.departure_snapshot(workspace, engine, settings),
+        })
+    }
+
+    fn departure_snapshot(
+        &self,
+        workspace: WorkspaceId,
+        engine: EngineSpaceSnapshot,
+        settings: &Settings,
+    ) -> DepartedSpaceSnapshot {
+        let windows: HashSet<_> = engine
+            .slots
+            .iter()
+            .map(|(_, window)| window.clone())
+            .collect();
         let minimum_sizes = windows
             .iter()
             .filter_map(|window| {
@@ -179,19 +284,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .map(|pair| (window.clone(), pair))
             })
             .collect();
-        Some(PendingSpaceDeparture {
-            workspace,
-            display_id: resolved.display_id.clone(),
-            snapshot: DepartedSpaceSnapshot {
-                windows,
-                engine,
-                deck: self.workspaces.deck(workspace),
-                last_focused: self.workspaces.last_focused_tile(workspace),
-                spacing: settings.spacing,
-                minimum_sizes,
-                constrained,
-            },
-        })
+        DepartedSpaceSnapshot {
+            windows,
+            engine,
+            deck: self.workspaces.deck(workspace),
+            last_focused: self.workspaces.last_focused_tile(workspace),
+            spacing: settings.spacing,
+            minimum_sizes,
+            constrained,
+        }
     }
 
     fn prune_departed_spaces(&mut self, server_frames: Option<&HashMap<u32, crate::Rect>>) {
@@ -289,6 +390,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             .is_some_and(|onscreen| onscreen.contains_key(&existing.window_id)))
             });
         if departing_on_screen {
+            self.save_provisional_departure(resolved, &matching, settings);
             self.space_transition
                 .departed_layouts
                 .by_target
@@ -353,6 +455,36 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             resolved.display_id
         );
         Ok(Some((reconciliation, spacing_changed)))
+    }
+
+    /// Save the departing tiles' layout before this mid-swipe cycle tiles the
+    /// returning windows beside them, if the engine still holds only those
+    /// tiles; a later mid-swipe cycle sees them already mixed and keeps the
+    /// first save (#845).
+    fn save_provisional_departure(
+        &mut self,
+        resolved: &ResolvedWorkspace,
+        returning: &[DepartedSpaceSnapshot],
+        settings: &Settings,
+    ) {
+        let workspace = resolved.workspace;
+        let Some(engine) = self.workspaces.engine(workspace).space_snapshot() else {
+            return;
+        };
+        let departing_only = engine.slots.iter().all(|(_, window)| {
+            !self.parked.contains_key(window)
+                && !returning
+                    .iter()
+                    .any(|snapshot| snapshot.windows.contains(window))
+        });
+        if !departing_only {
+            return;
+        }
+        let snapshot = self.departure_snapshot(workspace, engine, settings);
+        self.space_transition
+            .departed_layouts
+            .provisional
+            .insert((workspace, resolved.display_id.clone()), snapshot);
     }
 
     pub(super) fn commit_departing_space(&mut self, departing: Option<PendingSpaceDeparture>) {
