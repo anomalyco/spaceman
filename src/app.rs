@@ -26,18 +26,17 @@ use crate::{
 /// launches). Never include window titles or other user content.
 ///
 /// Unlike `eprintln!`, a failed write (such as a full disk) is ignored rather
-/// than panicking the calling thread, and each line is written in one call.
+/// than panicking the calling thread, each line is written in one call, and a
+/// redirected log stays capped while the agent runs (`crate::agent_log`).
 macro_rules! log_event {
     ($($arg:tt)*) => {{
         let now = $crate::config::now();
-        let line = format!(
+        $crate::agent_log::write_line(&format!(
             "[{}.{:03}] {}\n",
             now.as_secs(),
             now.subsec_millis(),
             format_args!($($arg)*)
-        );
-        // Writing to stderr itself has no fallback sink when the pipe or disk is full.
-        drop(std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes()));
+        ));
     }};
 }
 

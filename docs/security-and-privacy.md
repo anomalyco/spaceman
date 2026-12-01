@@ -97,7 +97,8 @@ Local files live under `~/Library/Application Support/Spaceman/`:
   process/window identifiers and frames, never window titles. Focus-follow switches also record
   how long ago a key, click, or modifier change happened and whether Command was held, never which
   keys were pressed; mode `0600`, moved to `agent.log.prev`
-  (replacing any previous generation) past 5 MB at the next launch. Terminal launches keep
+  (replacing any previous generation) once it passes 5 MB, at launch or while the agent runs, so
+  the two files together stay near 10 MB. Terminal launches keep
   diagnostics on stderr instead;
 - `journal.jsonl` and `journal.jsonl.1`: the arrangement journal summarized by `spaceman doctor`.
   It records process IDs, window-server IDs, bundle identifiers, frames, workspace ownership, parked
