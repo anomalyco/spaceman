@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::{
     config::{Config, FIRST_RUN_STATE_MARKERS, load_path, now, seed_first_run_config_at},
+    journal::{JOURNAL_FILE, ROTATED_JOURNAL_FILE},
     shortcuts::Modifiers,
 };
 
@@ -32,6 +33,20 @@ fn brand_new_install_on_option_punctuation_layout_seeds_ctrl_alt_once() {
 
     let seeded = seed_first_run_config_at(&dir.0, &config_path, || true).unwrap();
     assert!(seeded);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "seeded config.toml must be mode 0600 from creation"
+        );
+    }
 
     let config = load_path(&config_path).unwrap();
     assert_eq!(
@@ -69,11 +84,14 @@ fn brand_new_install_on_us_layout_leaves_option_default_without_writing_config()
 }
 
 #[test]
-fn existing_install_state_markers_prevent_first_run_modifier_seeding() {
+fn existing_install_state_markers_including_journal_prevent_first_run_modifier_seeding() {
+    assert!(FIRST_RUN_STATE_MARKERS.contains(&JOURNAL_FILE));
+    assert!(FIRST_RUN_STATE_MARKERS.contains(&ROTATED_JOURNAL_FILE));
+
     for marker in FIRST_RUN_STATE_MARKERS {
         let dir = TempSupportDir::new(marker);
         let config_path = dir.0.join("config.toml");
-        std::fs::write(dir.0.join(marker), b"1\n").unwrap();
+        std::fs::write(dir.0.join(marker), b"{}\n").unwrap();
 
         let seeded = seed_first_run_config_at(&dir.0, &config_path, || {
             panic!("existing marker {marker} must skip layout seeding")

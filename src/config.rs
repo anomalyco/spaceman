@@ -657,28 +657,37 @@ pub fn application_support_path(file: &str) -> Option<PathBuf> {
         .map(|directory| directory.join(file))
 }
 
-const FIRST_RUN_STATE_MARKERS: [&str; 5] = [
+const FIRST_RUN_STATE_MARKERS: [&str; 7] = [
     "onboarding-complete",
     "onboarding-step",
     "workspace-state.json",
     "parked-windows.json",
     "window-memory.json",
+    crate::journal::JOURNAL_FILE,
+    crate::journal::ROTATED_JOURNAL_FILE,
 ];
 
 const FIRST_RUN_CTRL_ALT_CONFIG: &str =
     "# Spaceman configuration.\nversion = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n";
 
+fn is_missing(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// Seeds `config.toml` with `modifier = "ctrl+alt"` on a brand-new install when the active
-/// keyboard layout relies on Option to type ASCII punctuation. Existing `config.toml` files
-/// and existing installs are left untouched.
+/// keyboard layout relies on Option to type ASCII punctuation. Custom `SPACEMAN_CONFIG` paths,
+/// existing `config.toml` files, and existing installs are left untouched.
 pub(crate) fn seed_first_run_config() -> Result<bool, String> {
-    let Some(config_path) = config_path() else {
+    if std::env::var_os("SPACEMAN_CONFIG").is_some() {
+        return Ok(false);
+    }
+    let Some(config_path) = application_support_path("config.toml") else {
         return Ok(false);
     };
-    let Some(marker) = application_support_path("onboarding-complete") else {
-        return Ok(false);
-    };
-    let Some(support_dir) = marker.parent() else {
+    let Some(support_dir) = config_path.parent() else {
         return Ok(false);
     };
     seed_first_run_config_at(support_dir, &config_path, || {
@@ -692,21 +701,15 @@ pub(crate) fn seed_first_run_config_at(
     config_path: &Path,
     option_types_punctuation: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
-    match std::fs::symlink_metadata(config_path) {
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Ok(false),
-    }
-    if FIRST_RUN_STATE_MARKERS
-        .iter()
-        .any(|marker| std::fs::symlink_metadata(support_dir.join(marker)).is_ok())
+    if !is_missing(config_path)
+        || FIRST_RUN_STATE_MARKERS
+            .iter()
+            .any(|marker| !is_missing(&support_dir.join(marker)))
+        || !option_types_punctuation()
     {
         return Ok(false);
     }
-    if !option_types_punctuation() {
-        return Ok(false);
-    }
-    write_config_atomic(config_path, FIRST_RUN_CTRL_ALT_CONFIG.as_bytes())
+    crate::state_file::write_atomic_owner_only(config_path, FIRST_RUN_CTRL_ALT_CONFIG.as_bytes())
         .map_err(|error| error.to_string())?;
     Ok(true)
 }

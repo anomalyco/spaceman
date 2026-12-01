@@ -285,33 +285,25 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// How the holder reads in a sentence: its name, `reported: loginwindow` when macOS names an
-/// app it uses when it cannot tell, or `None` when it names nothing.
-fn holder_label(holder: Option<&Holder>) -> Option<String> {
-    let name = holder?.name.as_deref()?;
-    Some(if UNRELIABLE_HOLDERS.contains(&name) {
-        format!("reported: {name}")
-    } else {
-        name.to_owned()
-    })
-}
-
 /// The toast for a swallowed press: `⌥ shortcuts paused — Secure Input active (1Password)`.
 pub(crate) fn toast_message(holder: Option<&Holder>) -> String {
-    match holder_label(holder) {
-        Some(label) => format!("⌥ shortcuts paused — Secure Input active ({label})"),
-        None => "⌥ shortcuts paused — Secure Input active".to_owned(),
+    match ui_secure_input(holder) {
+        UiSecureInput::App(app) => format!("⌥ shortcuts paused — Secure Input active ({app})"),
+        UiSecureInput::Reported(app) => {
+            format!("⌥ shortcuts paused — Secure Input active (reported: {app})")
+        }
+        UiSecureInput::Unknown => "⌥ shortcuts paused — Secure Input active".to_owned(),
     }
 }
 
 /// The menu bar status line: `Shortcuts paused by 1Password (Secure Input)`.
 pub(crate) fn status_line(holder: Option<&Holder>) -> String {
-    match (holder_label(holder), holder.and_then(|h| h.name.as_deref())) {
-        (Some(label), Some(name)) if label == name => {
-            format!("Shortcuts paused by {name} (Secure Input)")
+    match ui_secure_input(holder) {
+        UiSecureInput::App(app) => format!("Shortcuts paused by {app} (Secure Input)"),
+        UiSecureInput::Reported(app) => {
+            format!("Shortcuts paused by Secure Input (reported: {app})")
         }
-        (Some(label), _) => format!("Shortcuts paused by Secure Input ({label})"),
-        _ => "Shortcuts paused by Secure Input".to_owned(),
+        UiSecureInput::Unknown => "Shortcuts paused by Secure Input".to_owned(),
     }
 }
 

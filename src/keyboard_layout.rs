@@ -181,6 +181,12 @@ impl LayoutSnapshot {
             .map(|output| output.character)
     }
 
+    fn produced_without_option(&self, character: char) -> bool {
+        self.primary
+            .iter()
+            .any(|output| output.character == character && !output.dead)
+    }
+
     /// What `key_code` types with Option (and Shift, when `shift`) held, when the primary layout
     /// types that character no other way: no key makes it without Option. `@` for German
     /// QWERTZ's L, where Option+L is the only `@` (and `¬` for a US L, which no shortcut
@@ -192,11 +198,7 @@ impl LayoutSnapshot {
             .iter()
             .find(|output| output.key_code == key_code && output.shift == shift)?
             .character;
-        let elsewhere = self
-            .primary
-            .iter()
-            .any(|output| output.character == character && !output.dead);
-        (!elsewhere).then_some(character)
+        (!self.produced_without_option(character)).then_some(character)
     }
 
     /// Whether the primary layout relies on Option (or Option+Shift) to type any ASCII
@@ -204,9 +206,7 @@ impl LayoutSnapshot {
     pub(crate) fn option_types_ascii_punctuation(&self) -> bool {
         self.option.iter().any(|output| {
             OPTION_LAYER_PUNCTUATION.contains(&output.character)
-                && self
-                    .option_only_character(u32::from(output.key_code), output.shift)
-                    .is_some()
+                && !self.produced_without_option(output.character)
         })
     }
 

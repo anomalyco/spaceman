@@ -72,7 +72,8 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
         ));
     }
     workspace_rows.extend(swipe::rows(ui, p));
-    let modifier_section = match secure_input_badge(ui, p, &shortcuts) {
+    let live_shortcuts = running_shortcuts(ui).unwrap_or(&shortcuts);
+    let modifier_section = match secure_input_badge(ui, p, live_shortcuts) {
         Some(badge) => controls::section_with(
             p,
             "modifier",
@@ -112,22 +113,17 @@ impl SecureInputBadge {
         let holder = holder?;
         let pauses = (shortcuts.defaults && !shortcuts.modifier.works_during_secure_input())
             || shortcuts.bindings_paused_by_secure_input() > 0;
-        let label = if pauses {
-            match holder {
-                UiSecureInput::App(app) => format!("Paused by {app} (Secure Input)"),
-                UiSecureInput::Reported(app) => {
-                    format!("Paused by Secure Input (reported: {app})")
-                }
-                UiSecureInput::Unknown => "Paused by Secure Input".to_owned(),
+        let label = match (pauses, holder) {
+            (true, UiSecureInput::App(app)) => format!("Paused by {app} (Secure Input)"),
+            (true, UiSecureInput::Reported(app)) => {
+                format!("Paused by Secure Input (reported: {app})")
             }
-        } else {
-            match holder {
-                UiSecureInput::App(app) => format!("Active during Secure Input ({app})"),
-                UiSecureInput::Reported(app) => {
-                    format!("Active during Secure Input (reported: {app})")
-                }
-                UiSecureInput::Unknown => "Active during Secure Input".to_owned(),
+            (true, UiSecureInput::Unknown) => "Paused by Secure Input".to_owned(),
+            (false, UiSecureInput::App(app)) => format!("Active during Secure Input ({app})"),
+            (false, UiSecureInput::Reported(app)) => {
+                format!("Active during Secure Input (reported: {app})")
             }
+            (false, UiSecureInput::Unknown) => "Active during Secure Input".to_owned(),
         };
         Some(Self {
             active: !pauses,

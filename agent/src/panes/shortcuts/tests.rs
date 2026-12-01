@@ -251,6 +251,27 @@ fn secure_input_badge_stays_hidden_until_secure_input_is_active() {
             label: "Paused by 1Password (Secure Input)".to_owned(),
         })
     );
+
+    // When a saved ctrl+alt table was rejected while plain-Option shortcuts still run,
+    // the pane evaluates SecureInputBadge against running_shortcuts rather than saved doc.
+    let p = Paint::new(true, 2.0);
+    let mut ui = crate::playground::blank_fixture();
+    ui.doc = Doc::parse("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n");
+    ui.agent = Some(spaceman::app::UiAgentSnapshot {
+        automatic: true,
+        secure_input: Some(app.clone()),
+        running_shortcuts: Some(option.clone()),
+        ..Default::default()
+    });
+    let live = super::running_shortcuts(&ui).unwrap_or(&option);
+    assert_eq!(
+        SecureInputBadge::of(Some(&app), live),
+        Some(SecureInputBadge {
+            active: false,
+            label: "Paused by 1Password (Secure Input)".to_owned(),
+        })
+    );
+    let _ = super::pane(&ui, p);
 }
 
 #[test]
