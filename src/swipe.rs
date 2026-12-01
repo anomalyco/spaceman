@@ -640,7 +640,10 @@ mod tests {
             feed_identified(f, t, 0.02, &fingers(0.4, 0.3, 3), &three, 0, false),
             Some((Swipe::Right, Fingers::Three))
         );
-        assert_eq!(feed_identified(f, t, 0.04, &[(0.5, 0.3)], &[4], 1, false), None);
+        assert_eq!(
+            feed_identified(f, t, 0.04, &[(0.5, 0.3)], &[4], 1, false),
+            None
+        );
         assert_eq!(
             feed_identified(f, t, 0.06, &fingers(0.45, 0.3, 3), &three, 0, true),
             None

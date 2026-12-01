@@ -131,10 +131,8 @@ mod tests {
     use super::*;
 
     fn sink_in(name: &str, limit: u64) -> (PathBuf, Sink) {
-        let directory = std::env::temp_dir().join(format!(
-            "spaceman-agent-log-{name}-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("spaceman-agent-log-{name}-{}", std::process::id()));
         drop(fs::remove_dir_all(&directory));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("agent.log");
