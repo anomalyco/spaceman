@@ -19,7 +19,9 @@
 //! returning windows beside the departing desktop's still-visible tiles. It
 //! tiles them together, so by the settled pass the departing layout is gone.
 //! That cycle saves the departing tiles' untouched layout provisionally, and
-//! the settled pass commits it when its own capture cannot (#845).
+//! the settled pass commits it when its own capture cannot (#845). Later
+//! mid-swipe cycles that still see the departing tiles keep that save rather
+//! than dropping it (#848).
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
@@ -176,17 +178,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .bound_windows()
             .into_iter()
             .collect();
-        if !snapshot.windows.is_subset(&bound)
-            || !snapshot.windows.iter().all(|window| {
-                self.departed_off_screen(
-                    window,
-                    scoped_observation,
-                    &observed_here,
-                    server_frames,
-                    onscreen_frames,
-                )
-            })
-        {
+        if !snapshot.windows.is_subset(&bound) {
+            return None;
+        }
+        if !snapshot.windows.iter().all(|window| {
+            self.departed_off_screen(
+                window,
+                scoped_observation,
+                &observed_here,
+                server_frames,
+                onscreen_frames,
+            )
+        }) {
+            // Another mid-swipe cycle still sees the departing tiles; the
+            // engine is already mixed, so this save cannot be redone. Keep it
+            // for the pass that sees them leave (#848).
+            self.space_transition
+                .departed_layouts
+                .provisional
+                .insert(key, snapshot);
             return None;
         }
         log_event!(

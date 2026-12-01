@@ -259,7 +259,8 @@ so a full queue fails that command with `Input queue full; command was not queue
   windows return (without flashing the Fullscreen HUD), while a closed, moved, parked-conflicting,
   or newly opened window (or `UndoArrangement`) discards the snapshot and falls back to normal tiling (#826). Returning windows a cycle sees
   mid-swipe beside the departing desktop's still-visible tile keep the snapshot for the settled pass (#842),
-  and the departing desktop's layout from right before that cycle is saved for its next visit (#845).
+  and the departing desktop's layout from right before that cycle is saved for its next visit,
+  even when a second mid-swipe cycle right after the previous slide still sees its tiles (#845, #848).
 - Fixture replay: `cargo run -- replay fixtures/ghostty-tab-replacement.json` (reconciliation of a
   native-tab replacement, without the runtime).
 - Live harness (not run): `scripts/live-ghostty-tabs.sh` for native-tab slot preservation.
