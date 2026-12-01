@@ -649,7 +649,7 @@ impl MainThreadAgent {
                         self.trackpad_swipe = on;
                     }
                     if let Some(fingers) = probe.swipe_fingers {
-                        self.set_swipe_fingers(fingers);
+                        self.swipe_fingers = fingers;
                     }
                     if let Some(threshold) = probe.swipe_threshold {
                         self.set_swipe_threshold(threshold);

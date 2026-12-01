@@ -3,10 +3,7 @@
 
 mod suppress;
 
-pub use suppress::{
-    MOMENTUM_DEADLINE_SECONDS, MomentumPhase, POST_LIFT_TAIL_SECONDS, SCROLL_LOCK_DISTANCE,
-    ScrollEvent, ScrollPhase, ScrollSuppressor,
-};
+pub use suppress::{MomentumPhase, ScrollEvent, ScrollPhase, ScrollSuppressor};
 
 /// The most fingers a swipe may have; a fifth finger spends the gesture.
 pub(super) const MAX_FINGERS: usize = 4;
@@ -327,6 +324,17 @@ impl TouchFilter {
         *self = Self::default();
     }
 
+    /// Whether `identities` are known and every contact is new relative to the
+    /// last accepted report.
+    #[must_use]
+    pub fn are_all_new(&self, identities: &[usize]) -> bool {
+        !identities.is_empty()
+            && !self.identities.is_empty()
+            && identities
+                .iter()
+                .all(|identity| !self.identities.contains(identity))
+    }
+
     /// Returns the touches to act on, or `None` to skip a partial report.
     pub fn report(&mut self, at: f64, report: TouchReport<'_>) -> Option<AcceptedTouches> {
         if self
@@ -342,12 +350,7 @@ impl TouchFilter {
         // Three fingers make a swipe, so that many fresh contacts are a whole
         // new set even if the old gesture had four.
         let whole_set = count > 0 && count >= self.count.min(3);
-        let all_new = !report.identities.is_empty()
-            && !self.identities.is_empty()
-            && report
-                .identities
-                .iter()
-                .all(|identity| !self.identities.contains(identity));
+        let all_new = self.are_all_new(report.identities);
         let restart = self.count > 0 && whole_set && (report.began == count || all_new);
         if !(restart || report.lifted || count >= self.count) {
             let since = *self.short_since.get_or_insert(at);

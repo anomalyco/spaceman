@@ -10,15 +10,18 @@ use super::{DOMINANCE, Fingers, MAX_FINGERS, STALE_SECONDS, TouchReport, centroi
 /// Minimum horizontal travel (as a fraction of trackpad width, `1%`) with horizontal
 /// dominance before an unfired candidate touch locks in scroll suppression, ignoring
 /// stationary resting contacts and palm jitter.
-pub const SCROLL_LOCK_DISTANCE: f64 = 0.01;
+const SCROLL_LOCK_DISTANCE: f64 = 0.01;
 
 /// Maximum time after a recognized workspace swipe ends during which residual
 /// inertial momentum (`MomentumPhase != None`) may be suppressed before failing open.
-pub const MOMENTUM_DEADLINE_SECONDS: f64 = 0.6;
+const MOMENTUM_DEADLINE_SECONDS: f64 = 0.6;
 
-/// Short post-lift window for suppressing an in-flight `ScrollPhase::Changed` frame
-/// queued just before finger release when `MomentumPhase::None` is reported.
-pub const POST_LIFT_TAIL_SECONDS: f64 = 0.05;
+/// Short post-lift tail / cross-stream timestamp skew tolerance (`50 ms`).
+const POST_LIFT_TAIL_SECONDS: f64 = 0.05;
+
+/// Maximum duration (`150 ms`) that reduced/changed contacts after a fired swipe can
+/// count as release peel-off before disarming so continuous two-finger scrolling runs.
+const PEEL_MAX_SECONDS: f64 = 0.15;
 
 /// Direct finger-on-trackpad phase of a continuous `ScrollWheel` event
 /// (`CGEventField::ScrollWheelEventScrollPhase` / `CGScrollPhase`).
@@ -115,7 +118,7 @@ enum TouchState {
         horizontal: bool,
         vertical: bool,
         fired: bool,
-        peeling: bool,
+        peeling_since: Option<f64>,
         saw_scroll_began: bool,
     },
     /// Disqualified gesture (e.g. 4->3 drop or 5+ contacts before firing): disarmed
@@ -132,6 +135,10 @@ pub struct ScrollSuppressor {
     /// `(lifted_at, deadline)` window suppressing inertial momentum and immediate
     /// post-lift tail after a recognized workspace swipe lifts.
     momentum_window: Option<(f64, f64)>,
+    /// `true` when an early non-horizontal `ScrollPhase::Began` passed through to
+    /// the app during an active touch, so a closing zero-delta `Ended`/`Cancelled`
+    /// is allowed through once without leaking inertial momentum.
+    unclosed_scroll_began: bool,
 }
 
 impl Default for ScrollSuppressor {
@@ -148,6 +155,7 @@ impl ScrollSuppressor {
             fingers,
             touch: TouchState::Idle,
             momentum_window: None,
+            unclosed_scroll_began: false,
         }
     }
 
@@ -177,6 +185,7 @@ impl ScrollSuppressor {
     pub fn reset(&mut self) {
         self.touch = TouchState::Idle;
         self.momentum_window = None;
+        self.unclosed_scroll_began = false;
     }
 
     /// Immediately fails open when a pointer button is pressed or dragged.
@@ -185,40 +194,62 @@ impl ScrollSuppressor {
     }
 
     /// Inspects the raw `TouchReport` before `TouchFilter`'s partial-report hold:
-    /// two or more fresh contacts landing together at a non-configured finger count
-    /// (such as a fresh two-finger scroll after a missed lift) disarm immediately.
-    pub fn note_raw_report(&mut self, report: TouchReport<'_>) {
+    /// two or more fresh contacts (by `Began` phase or all-new touch identities) at a
+    /// non-configured finger count disarm immediately.
+    pub fn note_raw_report(&mut self, report: TouchReport<'_>, all_new: bool) {
         let count = report.touching.len();
-        if count >= 2 && report.began == count && Fingers::of(count) != Some(self.fingers) {
+        if count >= 2
+            && (report.began == count || all_new)
+            && Fingers::of(count) != Some(self.fingers)
+        {
             self.reset();
         }
     }
 
-    /// Keeps the active touch timestamp fresh when `TouchFilter` skips a partial report.
+    /// Keeps the active touch timestamp fresh when `TouchFilter` skips a partial report,
+    /// tolerating minor cross-stream timestamp skew up to `POST_LIFT_TAIL_SECONDS`.
     pub fn hold(&mut self, at: f64) {
         match &mut self.touch {
             TouchState::Active { last_at, .. } | TouchState::Spent { last_at }
-                if at >= *last_at && at - *last_at <= STALE_SECONDS =>
+                if at + POST_LIFT_TAIL_SECONDS >= *last_at && at - *last_at <= STALE_SECONDS =>
             {
-                *last_at = at;
+                *last_at = last_at.max(at);
             }
             TouchState::Active { .. } | TouchState::Spent { .. } => {
-                self.touch = TouchState::Idle;
+                self.reset();
             }
             TouchState::Idle => {}
         }
     }
 
     fn expire_stale(&mut self, at: f64) {
-        if let TouchState::Active { last_at, .. } | TouchState::Spent { last_at } = self.touch
-            && !(at >= last_at && at - last_at <= STALE_SECONDS)
+        if let TouchState::Active {
+            last_at,
+            peeling_since,
+            ..
+        } = self.touch
+        {
+            let fresh = at + POST_LIFT_TAIL_SECONDS >= last_at && at - last_at <= STALE_SECONDS;
+            let peel_expired = peeling_since.is_some_and(|since| at - since > PEEL_MAX_SECONDS);
+            if !fresh || peel_expired {
+                self.touch = TouchState::Idle;
+                self.unclosed_scroll_began = false;
+                if peel_expired {
+                    self.momentum_window = None;
+                }
+            }
+        } else if let TouchState::Spent { last_at } = self.touch
+            && !(at + POST_LIFT_TAIL_SECONDS >= last_at && at - last_at <= STALE_SECONDS)
         {
             self.touch = TouchState::Idle;
         }
         if let Some((lifted_at, deadline)) = self.momentum_window
-            && !(at >= lifted_at && at <= deadline)
+            && !(at + POST_LIFT_TAIL_SECONDS >= lifted_at && at <= deadline)
         {
             self.momentum_window = None;
+            if matches!(self.touch, TouchState::Idle) {
+                self.unclosed_scroll_began = false;
+            }
         }
     }
 
@@ -230,6 +261,8 @@ impl ScrollSuppressor {
         if touches.is_empty() {
             if matches!(self.touch, TouchState::Active { fired: true, .. }) {
                 self.momentum_window = Some((at, at + MOMENTUM_DEADLINE_SECONDS));
+            } else {
+                self.unclosed_scroll_began = false;
             }
             self.touch = TouchState::Idle;
             return;
@@ -239,33 +272,41 @@ impl ScrollSuppressor {
             if let TouchState::Active {
                 fired: true,
                 last_at,
-                peeling,
+                peeling_since,
                 ..
             } = &mut self.touch
             {
-                *last_at = at;
-                *peeling = true;
+                *last_at = last_at.max(at);
+                let since = *peeling_since.get_or_insert(at);
+                if at - since > PEEL_MAX_SECONDS {
+                    self.reset();
+                }
             } else {
                 self.touch = TouchState::Spent { last_at: at };
                 self.momentum_window = None;
+                self.unclosed_scroll_began = false;
             }
             return;
         }
 
         let Some(fingers) = Fingers::of(touches.len()) else {
-            // 1 or 2 contacts: either finger peel-off at the end of a fired swipe,
+            // 1 or 2 contacts: either bounded finger peel-off at the end of a fired swipe,
             // or an ordinary pointer/two-finger gesture that clears momentum.
             if let TouchState::Active {
                 fired: true,
                 last_at,
-                peeling,
+                peeling_since,
                 ..
             } = &mut self.touch
             {
-                *last_at = at;
-                *peeling = true;
+                *last_at = last_at.max(at);
+                let since = *peeling_since.get_or_insert(at);
+                if at - since > PEEL_MAX_SECONDS {
+                    self.reset();
+                }
             } else {
                 self.touch = TouchState::Idle;
+                self.unclosed_scroll_began = false;
                 if touches.len() >= 2 {
                     self.momentum_window = None;
                 }
@@ -274,24 +315,32 @@ impl ScrollSuppressor {
         };
 
         if let TouchState::Spent { last_at } = &mut self.touch {
-            *last_at = at;
+            *last_at = last_at.max(at);
             return;
         }
 
         if let TouchState::Active {
             fired: true,
             last_at,
-            peeling,
+            peeling_since,
             ..
         } = &mut self.touch
         {
-            *last_at = at;
-            *peeling = fingers != self.fingers;
+            *last_at = last_at.max(at);
+            if fingers == self.fingers {
+                *peeling_since = None;
+            } else {
+                let since = *peeling_since.get_or_insert(at);
+                if at - since > PEEL_MAX_SECONDS {
+                    self.reset();
+                }
+            }
             return;
         }
 
         if fingers != self.fingers {
             self.momentum_window = None;
+            self.unclosed_scroll_began = false;
             match (self.fingers, fingers, self.touch) {
                 (Fingers::Three, Fingers::Four, _)
                 | (Fingers::Four, Fingers::Three, TouchState::Active { .. }) => {
@@ -313,11 +362,11 @@ impl ScrollSuppressor {
                 horizontal,
                 vertical,
                 fired,
-                peeling,
+                peeling_since,
                 ..
             } => {
-                *last_at = at;
-                *peeling = false;
+                *last_at = last_at.max(at);
+                *peeling_since = None;
                 let dx = (x - *start_x).abs();
                 let dy = (y - *start_y).abs();
                 *fired |= swipe_fired;
@@ -325,6 +374,7 @@ impl ScrollSuppressor {
                 *vertical = !*fired && dy >= SCROLL_LOCK_DISTANCE && dy > dx;
             }
             TouchState::Idle | TouchState::Spent { .. } => {
+                self.unclosed_scroll_began = false;
                 self.touch = TouchState::Active {
                     start_x: x,
                     start_y: y,
@@ -332,7 +382,7 @@ impl ScrollSuppressor {
                     horizontal: swipe_fired,
                     vertical: false,
                     fired: swipe_fired,
-                    peeling: false,
+                    peeling_since: None,
                     saw_scroll_began: false,
                 };
             }
@@ -351,18 +401,24 @@ impl ScrollSuppressor {
             if self.momentum_window.is_some() {
                 if event.momentum == MomentumPhase::End {
                     self.momentum_window = None;
+                    if matches!(self.touch, TouchState::Idle) {
+                        self.unclosed_scroll_began = false;
+                    }
                 }
                 return true;
             }
             if matches!(self.touch, TouchState::Active { fired: true, .. }) {
                 self.touch = TouchState::Idle;
-                if event.momentum != MomentumPhase::End {
+                if event.momentum == MomentumPhase::End {
+                    self.unclosed_scroll_began = false;
+                } else {
                     self.momentum_window = Some((at, at + MOMENTUM_DEADLINE_SECONDS));
                 }
                 return true;
             }
             if matches!(self.touch, TouchState::Active { fired: false, .. }) {
                 self.touch = TouchState::Idle;
+                self.unclosed_scroll_began = false;
             }
             return false;
         }
@@ -371,29 +427,52 @@ impl ScrollSuppressor {
             horizontal,
             vertical,
             fired,
-            peeling,
+            peeling_since,
             saw_scroll_began,
             ..
         } = &mut self.touch
         {
-            if matches!(event.phase, ScrollPhase::MayBegin | ScrollPhase::Began)
-                && (*peeling || (*saw_scroll_began && event.phase == ScrollPhase::Began))
-            {
-                self.touch = TouchState::Idle;
+            if !matches!(event.phase, ScrollPhase::None | ScrollPhase::MayBegin) {
                 self.momentum_window = None;
+            }
+            if matches!(event.phase, ScrollPhase::MayBegin | ScrollPhase::Began)
+                && (peeling_since.is_some() || *saw_scroll_began)
+            {
+                self.reset();
                 return false;
             }
             let pre_lock_horizontal = !*vertical
                 && event.delta_x.abs() > 0.0
                 && event.delta_x.abs() >= DOMINANCE * event.delta_y.abs();
-            if *fired || *horizontal || pre_lock_horizontal {
-                if event.phase == ScrollPhase::Began {
-                    *saw_scroll_began = true;
+            if event.phase == ScrollPhase::Began {
+                *saw_scroll_began = true;
+                if *fired && !pre_lock_horizontal {
+                    self.reset();
+                    return false;
                 }
+            }
+            if !*vertical && event.phase == ScrollPhase::MayBegin {
+                return true;
+            }
+            if self.unclosed_scroll_began
+                && matches!(event.phase, ScrollPhase::Ended | ScrollPhase::Cancelled)
+                && event.delta_x == 0.0
+                && event.delta_y == 0.0
+            {
+                peeling_since.get_or_insert(at);
+                self.unclosed_scroll_began = false;
+                return false;
+            }
+            if *fired || *horizontal || pre_lock_horizontal {
                 if matches!(event.phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
-                    *peeling = true;
+                    peeling_since.get_or_insert(at);
                 }
                 return true;
+            }
+            if event.phase == ScrollPhase::Began {
+                self.unclosed_scroll_began = true;
+            } else if matches!(event.phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+                self.unclosed_scroll_began = false;
             }
             return false;
         }
@@ -401,15 +480,21 @@ impl ScrollSuppressor {
         if let Some((lifted_at, _)) = self.momentum_window {
             if matches!(event.phase, ScrollPhase::MayBegin | ScrollPhase::Began) {
                 self.momentum_window = None;
+                self.unclosed_scroll_began = false;
                 return false;
             }
             if matches!(event.phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+                if self.unclosed_scroll_began && event.delta_x == 0.0 && event.delta_y == 0.0 {
+                    self.unclosed_scroll_began = false;
+                    return false;
+                }
                 return true;
             }
-            if event.phase == ScrollPhase::Changed && at - lifted_at <= POST_LIFT_TAIL_SECONDS {
+            if event.phase == ScrollPhase::Changed && at <= lifted_at + POST_LIFT_TAIL_SECONDS {
                 return true;
             }
             self.momentum_window = None;
+            self.unclosed_scroll_began = false;
             return false;
         }
 
@@ -466,7 +551,6 @@ mod tests {
         let mut suppressor = ScrollSuppressor::new(Fingers::Three);
         assert!(!suppressor.is_armed());
 
-        // Two-finger vertical, horizontal, diagonal, and momentum scrolling never arm or suppress.
         for (step, (dx, dy)) in [(0.0, 12.0), (-18.0, 0.0), (-14.0, 10.0)]
             .into_iter()
             .enumerate()
@@ -516,17 +600,18 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_three_finger_swipe_suppresses_scroll_peel_off_and_momentum_until_end() {
+    fn horizontal_three_finger_swipe_suppresses_may_begin_scroll_peel_off_and_momentum() {
         let mut tracker = SwipeTracker::default();
         let mut suppressor = ScrollSuppressor::new(Fingers::Three);
 
-        // Landing at rest: MayBegin (zero delta) passes, but horizontal Began is caught even pre-1%.
+        // Landing at rest suppresses MayBegin (never leaving an unclosed MayBegin in AppKit)
+        // and catches horizontal Began even pre-1%.
         assert_eq!(
             step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.60, 0.50, 3)),
             None
         );
         assert!(
-            !suppressor.should_suppress_scroll(0.002, continuous(ScrollPhase::MayBegin, 0.0, 0.0))
+            suppressor.should_suppress_scroll(0.002, continuous(ScrollPhase::MayBegin, 0.0, 0.0))
         );
         assert_eq!(
             step_touch(
@@ -564,7 +649,7 @@ mod tests {
             suppressor.should_suppress_scroll(0.055, continuous(ScrollPhase::Changed, -4.0, 6.0))
         );
 
-        // Finger peel-off at release (3 -> 2 -> 0) keeps suppression intact into momentum.
+        // Brief finger peel-off at release (3 -> 2 -> 0) keeps suppression intact into momentum.
         assert_eq!(
             step_touch(&mut tracker, &mut suppressor, 0.07, &fingers(0.40, 0.51, 2)),
             None
@@ -599,7 +684,6 @@ mod tests {
         let mut tracker = SwipeTracker::default();
         let mut suppressor = ScrollSuppressor::new(Fingers::Four);
 
-        // Three-finger horizontal gesture in four-finger mode passes all scroll events through.
         assert_eq!(
             step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.6, 0.5, 3)),
             None
@@ -637,7 +721,6 @@ mod tests {
         let mut tracker = SwipeTracker::default();
         let mut suppressor = ScrollSuppressor::new(Fingers::Three);
 
-        // Four fingers landing and dropping to three stays Spent until every finger lifts.
         step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.6, 0.5, 4));
         assert!(!suppressor.is_armed());
         step_touch(&mut tracker, &mut suppressor, 0.02, &fingers(0.55, 0.5, 3));
@@ -648,7 +731,6 @@ mod tests {
         );
         step_touch(&mut tracker, &mut suppressor, 0.08, &[]);
 
-        // Five contacts before firing also spend the gesture until lift.
         step_touch(&mut tracker, &mut suppressor, 0.20, &fingers(0.6, 0.5, 3));
         step_touch(&mut tracker, &mut suppressor, 0.22, &fingers(0.55, 0.5, 5));
         assert!(!suppressor.is_armed());
@@ -662,13 +744,15 @@ mod tests {
         let mut tracker = SwipeTracker::default();
         let mut suppressor = ScrollSuppressor::new(Fingers::Three);
 
-        // Vertical 3-finger Mission Control / pan passes all scroll and momentum events through.
         step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.5, 0.3, 3));
         step_touch(
             &mut tracker,
             &mut suppressor,
             0.02,
             &fingers(0.505, 0.42, 3),
+        );
+        assert!(
+            !suppressor.should_suppress_scroll(0.022, continuous(ScrollPhase::MayBegin, 0.0, 0.0))
         );
         assert!(
             !suppressor.should_suppress_scroll(0.025, continuous(ScrollPhase::Began, 2.0, 24.0))
@@ -682,8 +766,6 @@ mod tests {
             !suppressor.should_suppress_scroll(0.07, momentum(MomentumPhase::Begin, 1.0, 16.0))
         );
 
-        // Sub-threshold horizontal nudge (3% < 15%) suppresses while moving horizontally,
-        // turns off if steered vertical, and never suppresses post-lift momentum.
         step_touch(&mut tracker, &mut suppressor, 0.20, &fingers(0.50, 0.50, 3));
         step_touch(&mut tracker, &mut suppressor, 0.22, &fingers(0.47, 0.50, 3));
         assert!(
@@ -701,7 +783,6 @@ mod tests {
         let mut tracker = SwipeTracker::default();
         let mut suppressor = ScrollSuppressor::new(Fingers::Three);
 
-        // Via ScrollPhase::Began before any two-finger Gesture frame arrives:
         step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.6, 0.5, 3));
         assert!(step_touch(&mut tracker, &mut suppressor, 0.04, &fingers(0.4, 0.5, 3)).is_some());
         step_touch(&mut tracker, &mut suppressor, 0.06, &[]);
@@ -713,7 +794,6 @@ mod tests {
         );
         assert!(!suppressor.is_armed());
 
-        // Via two-finger touch landing before ScrollWheel arrives:
         step_touch(&mut tracker, &mut suppressor, 0.30, &fingers(0.6, 0.5, 3));
         assert!(step_touch(&mut tracker, &mut suppressor, 0.34, &fingers(0.4, 0.5, 3)).is_some());
         step_touch(&mut tracker, &mut suppressor, 0.36, &[]);
@@ -736,17 +816,10 @@ mod tests {
             tracker: &mut SwipeTracker,
             suppressor: &mut ScrollSuppressor,
             at: f64,
-            touching: &[(f64, f64)],
-            began: usize,
-            lifted: bool,
+            report: TouchReport<'_>,
         ) {
-            let report = TouchReport {
-                touching,
-                began,
-                lifted,
-                identities: &[],
-            };
-            suppressor.note_raw_report(report);
+            let all_new = filter.are_all_new(report.identities);
+            suppressor.note_raw_report(report, all_new);
             let Some(accepted) = filter.report(at, report) else {
                 tracker.hold(at);
                 suppressor.hold(at);
@@ -758,24 +831,31 @@ mod tests {
             step_touch(tracker, suppressor, at, &accepted.touches);
         }
 
-        // 3-finger swipe fires, then its lift is lost; 40 ms later 2 fresh fingers land.
+        // 1a: 3-finger swipe fires, then BOTH lift and landing phases are lost (began = 0),
+        // and 2 new finger identities [4, 5] appear -> disarms immediately at 0 ms!
         feed_raw(
             &mut filter,
             &mut tracker,
             &mut suppressor,
             0.0,
-            &fingers(0.6, 0.5, 3),
-            3,
-            false,
+            TouchReport {
+                touching: &fingers(0.6, 0.5, 3),
+                began: 3,
+                lifted: false,
+                identities: &[1, 2, 3],
+            },
         );
         feed_raw(
             &mut filter,
             &mut tracker,
             &mut suppressor,
             0.03,
-            &fingers(0.4, 0.5, 3),
-            0,
-            false,
+            TouchReport {
+                touching: &fingers(0.4, 0.5, 3),
+                began: 0,
+                lifted: false,
+                identities: &[1, 2, 3],
+            },
         );
         assert!(suppressor.is_armed());
         feed_raw(
@@ -783,9 +863,12 @@ mod tests {
             &mut tracker,
             &mut suppressor,
             0.07,
-            &fingers(0.5, 0.5, 2),
-            2,
-            false,
+            TouchReport {
+                touching: &fingers(0.5, 0.5, 2),
+                began: 0,
+                lifted: false,
+                identities: &[4, 5],
+            },
         );
         assert!(!suppressor.is_armed());
         assert!(
@@ -814,11 +897,205 @@ mod tests {
     }
 
     #[test]
+    fn continuous_two_finger_scroll_after_fired_swipe_disarms_via_peel_cap_and_began_guards() {
+        let mut tracker = SwipeTracker::default();
+        let mut suppressor = ScrollSuppressor::new(Fingers::Three);
+
+        // 1b: 3-finger swipe fires, then user lifts 1 finger (3 -> 2) and keeps scrolling
+        // with the remaining 2 fingers: bounded peel expires past 150 ms.
+        step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.6, 0.5, 3));
+        assert!(step_touch(&mut tracker, &mut suppressor, 0.03, &fingers(0.4, 0.5, 3)).is_some());
+        step_touch(&mut tracker, &mut suppressor, 0.05, &fingers(0.39, 0.5, 2));
+        assert!(
+            suppressor.should_suppress_scroll(0.12, continuous(ScrollPhase::Changed, 0.0, 12.0))
+        );
+        step_touch(&mut tracker, &mut suppressor, 0.21, &fingers(0.39, 0.55, 2));
+        assert!(!suppressor.is_armed());
+        assert!(
+            !suppressor.should_suppress_scroll(0.22, continuous(ScrollPhase::Changed, 0.0, 12.0))
+        );
+
+        // 1c (part 1): swipe fires with zero ScrollWheel events (e.g. macOS Spaces ate it),
+        // lift is missed, and a vertical ScrollPhase::Began arrives -> disarms immediately.
+        step_touch(&mut tracker, &mut suppressor, 1.0, &fingers(0.6, 0.5, 3));
+        assert!(step_touch(&mut tracker, &mut suppressor, 1.03, &fingers(0.4, 0.5, 3)).is_some());
+        assert!(
+            !suppressor.should_suppress_scroll(1.08, continuous(ScrollPhase::Began, 0.0, 14.0))
+        );
+        assert!(!suppressor.is_armed());
+
+        // 1c (part 2): swipe emits horizontal Began (saw_scroll_began = true), lift is missed,
+        // and a new scroll gesture begins with ScrollPhase::MayBegin -> disarms immediately.
+        step_touch(&mut tracker, &mut suppressor, 2.0, &fingers(0.6, 0.5, 3));
+        step_touch(&mut tracker, &mut suppressor, 2.01, &fingers(0.57, 0.5, 3));
+        assert!(
+            suppressor.should_suppress_scroll(2.015, continuous(ScrollPhase::Began, -10.0, 0.5))
+        );
+        assert!(step_touch(&mut tracker, &mut suppressor, 2.03, &fingers(0.4, 0.5, 3)).is_some());
+        assert!(
+            !suppressor.should_suppress_scroll(2.08, continuous(ScrollPhase::MayBegin, 0.0, 0.0))
+        );
+        assert!(!suppressor.is_armed());
+    }
+
+    #[test]
+    fn cross_stream_timestamp_skew_within_fifty_ms_preserves_active_and_momentum_suppression() {
+        let mut tracker = SwipeTracker::default();
+        let mut suppressor = ScrollSuppressor::new(Fingers::Three);
+
+        // Active touch updated at 1.050 s; ScrollWheel arrives with slightly earlier 1.035 s
+        // timestamp and hold(1.040) runs -> stays armed and keeps last_at = 1.050.
+        step_touch(&mut tracker, &mut suppressor, 1.000, &fingers(0.6, 0.5, 3));
+        assert!(step_touch(&mut tracker, &mut suppressor, 1.050, &fingers(0.4, 0.5, 3)).is_some());
+        suppressor.hold(1.040);
+        assert!(
+            suppressor.should_suppress_scroll(1.035, continuous(ScrollPhase::Began, -16.0, 1.0))
+        );
+        assert!(suppressor.is_armed());
+
+        // Lift at 1.100 s; trailing Changed and MomentumPhase::Begin carry 1.085 s / 1.090 s
+        // timestamps (10-15 ms skew) -> momentum_window survives and suppresses full stream.
+        step_touch(&mut tracker, &mut suppressor, 1.100, &[]);
+        assert!(
+            suppressor.should_suppress_scroll(1.085, continuous(ScrollPhase::Changed, -4.0, 0.0))
+        );
+        assert!(
+            suppressor.should_suppress_scroll(1.090, momentum(MomentumPhase::Begin, -12.0, 0.0))
+        );
+        assert!(
+            suppressor.should_suppress_scroll(1.250, momentum(MomentumPhase::Continue, -6.0, 0.0))
+        );
+        assert!(suppressor.should_suppress_scroll(1.350, momentum(MomentumPhase::End, 0.0, 0.0)));
+        assert!(!suppressor.is_armed());
+
+        // Large backward jump (> 50 ms) still fails open cleanly.
+        step_touch(&mut tracker, &mut suppressor, 2.000, &fingers(0.6, 0.5, 3));
+        assert!(step_touch(&mut tracker, &mut suppressor, 2.040, &fingers(0.4, 0.5, 3)).is_some());
+        step_touch(&mut tracker, &mut suppressor, 2.060, &[]);
+        assert!(
+            !suppressor.should_suppress_scroll(1.950, momentum(MomentumPhase::Begin, -8.0, 0.0))
+        );
+        assert!(!suppressor.is_armed());
+    }
+
+    #[test]
+    fn new_active_touch_scroll_phases_clear_leftover_zero_inertia_momentum_window() {
+        let mut tracker = SwipeTracker::default();
+        let mut suppressor = ScrollSuppressor::new(Fingers::Three);
+
+        // Swipe 1 fires and lifts at 0.06 s with zero inertia (no MomentumPhase::End).
+        step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.6, 0.5, 3));
+        assert!(step_touch(&mut tracker, &mut suppressor, 0.04, &fingers(0.4, 0.5, 3)).is_some());
+        step_touch(&mut tracker, &mut suppressor, 0.06, &[]);
+        assert!(suppressor.is_armed());
+
+        // Touch 2 lands at 0.15 s and flicks vertically (Began, Changed, Ended) before 0.66 s.
+        step_touch(&mut tracker, &mut suppressor, 0.15, &fingers(0.5, 0.3, 3));
+        step_touch(
+            &mut tracker,
+            &mut suppressor,
+            0.17,
+            &fingers(0.505, 0.45, 3),
+        );
+        assert!(
+            !suppressor.should_suppress_scroll(0.175, continuous(ScrollPhase::Began, 1.0, 22.0))
+        );
+        assert!(
+            !suppressor.should_suppress_scroll(0.19, continuous(ScrollPhase::Changed, 0.5, 28.0))
+        );
+        assert!(!suppressor.should_suppress_scroll(0.21, continuous(ScrollPhase::Ended, 0.0, 0.0)));
+        step_touch(&mut tracker, &mut suppressor, 0.22, &[]);
+
+        // Touch 2's vertical momentum at 0.23 s passes through untouched!
+        assert!(!suppressor.is_armed());
+        assert!(
+            !suppressor.should_suppress_scroll(0.23, momentum(MomentumPhase::Begin, 0.0, 20.0))
+        );
+        assert!(
+            !suppressor.should_suppress_scroll(0.30, momentum(MomentumPhase::Continue, 0.0, 12.0))
+        );
+    }
+
+    #[test]
+    fn early_diagonal_began_receives_closing_zero_delta_ended_while_momentum_stays_suppressed() {
+        let mut tracker = SwipeTracker::default();
+        let mut suppressor = ScrollSuppressor::new(Fingers::Three);
+
+        // Case A: diagonal Began passes through, touch straightens horizontal & fires, lifts,
+        // then zero-delta Ended arrives in momentum_window -> passes through once, momentum suppressed!
+        step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.60, 0.50, 3));
+        step_touch(
+            &mut tracker,
+            &mut suppressor,
+            0.008,
+            &fingers(0.595, 0.504, 3),
+        );
+        assert!(
+            !suppressor.should_suppress_scroll(0.009, continuous(ScrollPhase::Began, -3.0, 2.0))
+        );
+        assert_eq!(
+            step_touch(
+                &mut tracker,
+                &mut suppressor,
+                0.04,
+                &fingers(0.42, 0.508, 3)
+            ),
+            Some((Swipe::Left, Fingers::Three))
+        );
+        assert!(
+            suppressor.should_suppress_scroll(0.05, continuous(ScrollPhase::Changed, -18.0, 1.0))
+        );
+        step_touch(&mut tracker, &mut suppressor, 0.06, &[]);
+        // Non-zero-delta Ended would still be suppressed:
+        assert!(
+            suppressor.should_suppress_scroll(0.061, continuous(ScrollPhase::Ended, -2.0, 0.0))
+        );
+        // Zero-delta Ended passes through to close AppKit/Chromium's scroll phase:
+        assert!(
+            !suppressor.should_suppress_scroll(0.062, continuous(ScrollPhase::Ended, 0.0, 0.0))
+        );
+        // Subsequent momentum remains suppressed until MomentumPhase::End:
+        assert!(
+            suppressor.should_suppress_scroll(0.07, momentum(MomentumPhase::Begin, -14.0, 0.0))
+        );
+        assert!(suppressor.should_suppress_scroll(0.20, momentum(MomentumPhase::End, 0.0, 0.0)));
+        assert!(!suppressor.is_armed());
+
+        // Case B: zero-delta Cancelled arrives BEFORE touch lift (while still in TouchState::Active).
+        step_touch(&mut tracker, &mut suppressor, 1.0, &fingers(0.60, 0.50, 3));
+        step_touch(
+            &mut tracker,
+            &mut suppressor,
+            1.008,
+            &fingers(0.595, 0.504, 3),
+        );
+        assert!(
+            !suppressor.should_suppress_scroll(1.009, continuous(ScrollPhase::Began, -3.0, 2.0))
+        );
+        assert!(
+            step_touch(
+                &mut tracker,
+                &mut suppressor,
+                1.04,
+                &fingers(0.42, 0.508, 3)
+            )
+            .is_some()
+        );
+        assert!(
+            !suppressor.should_suppress_scroll(1.05, continuous(ScrollPhase::Cancelled, 0.0, 0.0))
+        );
+        step_touch(&mut tracker, &mut suppressor, 1.06, &[]);
+        assert!(
+            suppressor.should_suppress_scroll(1.07, momentum(MomentumPhase::Begin, -10.0, 0.0))
+        );
+        assert!(suppressor.should_suppress_scroll(1.15, momentum(MomentumPhase::End, 0.0, 0.0)));
+    }
+
+    #[test]
     fn rapid_consecutive_swipes_absorb_prior_momentum_end_without_disarming_next_swipe() {
         let mut tracker = SwipeTracker::default();
         let mut suppressor = ScrollSuppressor::new(Fingers::Three);
 
-        // Swipe 1 fires and lifts into momentum.
         step_touch(&mut tracker, &mut suppressor, 0.0, &fingers(0.6, 0.5, 3));
         assert!(step_touch(&mut tracker, &mut suppressor, 0.04, &fingers(0.4, 0.5, 3)).is_some());
         step_touch(&mut tracker, &mut suppressor, 0.06, &[]);
@@ -826,18 +1103,15 @@ mod tests {
             suppressor.should_suppress_scroll(0.08, momentum(MomentumPhase::Begin, -14.0, 0.0))
         );
 
-        // Swipe 2's three fingers land at 0.15 s, and Swipe 1's MomentumPhase::End arrives 2 ms later.
         step_touch(&mut tracker, &mut suppressor, 0.15, &fingers(0.6, 0.5, 3));
         assert!(suppressor.should_suppress_scroll(0.152, momentum(MomentumPhase::End, 0.0, 0.0)));
 
-        // Swipe 2 stays armed and suppresses its own horizontal scroll frames.
         assert!(suppressor.is_armed());
         step_touch(&mut tracker, &mut suppressor, 0.17, &fingers(0.56, 0.5, 3));
         assert!(
             suppressor.should_suppress_scroll(0.175, continuous(ScrollPhase::Began, -10.0, 0.5))
         );
 
-        // Pointer press and tap-disable reset both fail open immediately.
         suppressor.pointer_pressed();
         assert!(!suppressor.is_armed());
 

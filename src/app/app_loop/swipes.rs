@@ -76,13 +76,6 @@ impl MainThreadAgent {
         }
     }
 
-    pub(super) fn set_swipe_fingers(&mut self, fingers: Fingers) {
-        self.swipe_fingers = fingers;
-        if let Some(swipes) = &self.swipes {
-            swipes.set_fingers(fingers);
-        }
-    }
-
     pub(super) fn set_swipe_threshold(&mut self, threshold: SwipeThreshold) {
         self.swipe_threshold = threshold;
         if let Some(swipes) = &self.swipes {

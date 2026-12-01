@@ -111,7 +111,8 @@ impl SwipeGate {
         report: TouchReport<'_>,
         pointer_down: bool,
     ) -> Option<(Swipe, Fingers)> {
-        self.scroll.note_raw_report(report);
+        let all_new = self.touches.are_all_new(report.identities);
+        self.scroll.note_raw_report(report, all_new);
         let Some(accepted) = self.touches.report(at, report) else {
             // Keep the stale timers in step: a skipped report is not a gap.
             self.last_frame = Some(at);
@@ -470,12 +471,7 @@ unsafe extern "C-unwind" fn tap_callback(
         let Some(ns_event) = NSEvent::eventWithCGEvent(cg_event) else {
             return;
         };
-        let raw_timestamp = CGEvent::timestamp(Some(cg_event));
-        let at = if raw_timestamp != 0 {
-            raw_timestamp as f64 * 1e-9
-        } else {
-            ns_event.timestamp()
-        };
+        let at = ns_event.timestamp();
         let mut touching = Vec::new();
         let mut identities = Vec::new();
         let mut identified = true;
@@ -930,10 +926,53 @@ mod tests {
         ));
         assert!(!gate.is_scroll_armed());
 
+        // All-new two-finger identities after a missed lift & landing disarm at 0 ms.
+        assert_eq!(
+            gate.report(
+                0.50,
+                TouchReport {
+                    touching: &fingers(0.6, 0.5, 3),
+                    began: 3,
+                    lifted: false,
+                    identities: &[1, 2, 3],
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            gate.report(
+                0.53,
+                TouchReport {
+                    touching: &fingers(0.4, 0.5, 3),
+                    began: 0,
+                    lifted: false,
+                    identities: &[1, 2, 3],
+                },
+                false,
+            ),
+            Some((Swipe::Left, Fingers::Three))
+        );
+        assert!(gate.is_scroll_armed());
+        assert_eq!(
+            gate.report(
+                0.56,
+                TouchReport {
+                    touching: &fingers(0.5, 0.5, 2),
+                    began: 0,
+                    lifted: false,
+                    identities: &[4, 5],
+                },
+                false,
+            ),
+            None
+        );
+        assert!(!gate.is_scroll_armed());
+
         // Switching live to four-finger mode disarms three-finger scroll suppression.
         gate.set_fingers(Fingers::Four);
         assert_eq!(
-            sweep(&mut gate, 1.0, (0.6, 0.5), (0.3, 0.5), |_| false),
+            sweep(&mut gate, 1.2, (0.6, 0.5), (0.3, 0.5), |_| false),
             [(Swipe::Left, Fingers::Three)]
         );
         assert!(!gate.is_scroll_armed());

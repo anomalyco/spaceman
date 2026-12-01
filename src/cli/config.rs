@@ -654,7 +654,7 @@ fn run_reset(args: &[&str], path_override: Option<&Path>) -> Result<String, Stri
     }
 }
 
-/// `true` or `false`, the only values a `[labs]` switch takes.
+/// `true` or `false`, the only values a boolean `[settings]` or `[labs]` switch takes.
 fn parse_switch(key: Key, raw: &str) -> Result<bool, String> {
     match raw {
         "true" => Ok(true),
