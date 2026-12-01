@@ -4,6 +4,9 @@
 //!
 //! #848: a second such cycle, while the previous slide still counts as just
 //! settled, must not discard the layout the first one saved.
+//!
+//! #850: an unrelated app's unavailable observation during the first mixed
+//! cycle must not skip that save.
 
 use super::*;
 
@@ -30,7 +33,23 @@ fn departing_split_survives_mixed_cycles_on_either_side_of_settle_window() {
     check_departing_split(3, 2);
 }
 
+#[test]
+fn departing_split_survives_unrelated_unavailable_app_in_first_mixed_cycle() {
+    // #850: the first mixed cycle also reports an app with no tile on either
+    // desktop as unavailable, alone and followed by a complete mixed cycle.
+    check_departing_split_with(3, 1, true);
+    check_departing_split_with(3, 2, true);
+}
+
 fn check_departing_split(seconds_before_swipe: u64, mixed_cycles: usize) {
+    check_departing_split_with(seconds_before_swipe, mixed_cycles, false);
+}
+
+fn check_departing_split_with(
+    seconds_before_swipe: u64,
+    mixed_cycles: usize,
+    first_unavailable: bool,
+) {
     let mut rig = setup_826();
     let displays = builtin_display();
     let cancelled = AtomicBool::new(false);
@@ -83,7 +102,7 @@ fn check_departing_split(seconds_before_swipe: u64, mixed_cycles: usize) {
         for win in [&rig.a1, &rig.a2, &rig.b1] {
             rig.rt.backend.ordered_out.remove(&win.window_id);
         }
-        mid_swipe_cycle(&mut rig, &c2, split);
+        mid_swipe_cycle(&mut rig, &c2, split, first_unavailable && cycle == 0);
     }
 
     let frames = &rig.rt.backend.frames;
@@ -125,11 +144,12 @@ fn mid_swipe_cycle(
     rig: &mut Rig826,
     c2: &crate::PhysicalWindowId,
     split: (crate::Rect, crate::Rect),
+    unrelated_unavailable: bool,
 ) {
     let displays = builtin_display();
     let cancelled = AtomicBool::new(false);
     let frames = &rig.rt.backend.frames;
-    rig.rt.backend.observation = Some(observe(vec![
+    let mut applications = vec![
         app_obs(
             "com.example.AppA",
             &rig.a1.app,
@@ -149,7 +169,14 @@ fn mid_swipe_cycle(
             &[(&rig.c1, split.0)],
         ),
         app_obs("com.example.AppD", &c2.app, None, &[(c2, split.1)]),
-    ]));
+    ];
+    if unrelated_unavailable {
+        applications.push(crate::AppObservation::Unavailable {
+            app: app_win(5, 501).app,
+            error: "AXWindows timed out".into(),
+        });
+    }
+    rig.rt.backend.observation = Some(observe(applications));
     let mid_swipe = rig.rt.cycle(displays, &cancelled).unwrap();
     assert!(mid_swipe.space_hold_until.is_none());
 }

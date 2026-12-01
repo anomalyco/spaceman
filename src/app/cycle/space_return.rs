@@ -21,7 +21,8 @@
 //! That cycle saves the departing tiles' untouched layout provisionally, and
 //! the settled pass commits it when its own capture cannot (#845). Later
 //! mid-swipe cycles that still see the departing tiles keep that save rather
-//! than dropping it (#848).
+//! than dropping it (#848), and an unrelated app's unavailable observation
+//! does not skip it (#850).
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
@@ -353,7 +354,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .applications
             .iter()
             .any(|app| matches!(app, crate::AppObservation::Unavailable { .. }));
-        if has_unavailable || observed_here.is_empty() {
+        if observed_here.is_empty() {
             return Ok(None);
         }
         let Some(snapshots) = self
@@ -399,8 +400,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         || onscreen_frames
                             .is_some_and(|onscreen| onscreen.contains_key(&existing.window_id)))
             });
-        if departing_on_screen {
-            self.save_provisional_departure(resolved, &matching, settings);
+        // An unrelated app's unavailable observation must not skip this save:
+        // this cycle still tiles the returning windows beside the departing
+        // ones, and no later cycle can save the departing layout alone (#850).
+        // It does rule out restoring here, so keep the saved layout for a
+        // complete pass.
+        if departing_on_screen || has_unavailable {
+            if departing_on_screen {
+                self.save_provisional_departure(resolved, &matching, settings);
+            }
             self.space_transition
                 .departed_layouts
                 .by_target
