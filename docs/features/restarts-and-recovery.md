@@ -18,6 +18,9 @@ Pause / auto-pause on built-in display / quit / update / macOS termination   // 
 │   └── Accessibility says "gone" but the window server still lists it -> entry kept, retried
 │       for as long as it lasts (a window on another macOS desktop restores once that desktop
 │       is shown); only the window server dropping it or its app quitting retires the entry
+│       (a float: a workspace switch skips it rather than rolling back, it keeps its
+│       workspace, and is retried about once a second while that workspace shows; a tile
+│       still rolls the switch back because it cannot be laid out, #844)
 ├── Restoration fails -> menu shows "Restoring windows · N failed", retries every second
 │   ├── pause: retries until it succeeds
 │   ├── quit / macOS termination: exits after 15 s (5 s more for a restore still running),

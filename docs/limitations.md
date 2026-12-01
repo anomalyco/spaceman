@@ -40,7 +40,12 @@ Spaceman is an experimental public preview, not a broadly qualified release.
   between Control+arrow and the macOS report is
   not held and still acts on the desktop being left.
   Accessibility cannot reach a parked window on a Space that isn't showing, so pausing or quitting
-  there waits, with its recovery entry kept, until that Space is shown.
+  there waits, with its recovery entry kept, until that Space is shown. If that window is a
+  float, switching to or away from its workspace goes ahead without moving it (#844): it stays on
+  its workspace with its recovery entry, Spaceman retries it about once a second while that
+  workspace shows (the menu bar may report a failed window operation meanwhile), and it comes
+  back once Accessibility reaches it. If it is a tile, switching to its workspace still rolls
+  back because the tile cannot be laid out.
 - Hidden workspaces' windows are parked just past a display's bottom corner. With Mission Control's
   **Group windows by application** off (the macOS default), Mission Control lays windows out by
   position, so parked windows can shrink every thumbnail in the overview (#555). Turn it on in

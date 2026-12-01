@@ -643,8 +643,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Read where parking `window` hides it and which recovery frame that
     /// records, writing nothing. `Ok(None)`: there is nothing to hide (the
     /// window stays on screen everywhere, or is already off screen by its
-    /// app's own doing). `server_frames`, one window-server snapshot shared
-    /// by a batch of parks, stands in for a per-window read.
+    /// app's own doing, or already parked and out of Accessibility's reach
+    /// while the window server lists it, #844). `server_frames`, one
+    /// window-server snapshot shared by a batch of parks, stands in for a
+    /// per-window read.
     pub(super) fn plan_park(
         &mut self,
         window: &crate::PhysicalWindowId,
@@ -658,6 +660,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let ax_frame = match self.backend.frame(window) {
             Ok(frame) => frame,
+            // A parked window the window server still lists stays parked with
+            // its recovery frame and workspace; forgetting it as closed would
+            // strand its record unowned and halt every cycle (#844).
+            Err(macos::WindowAccessError::Gone)
+                if self.parked.contains_key(window) && !self.confirm_gone(window) =>
+            {
+                log_event!("park skip: {:?} already parked and unreachable", window);
+                return Ok(None);
+            }
             Err(macos::WindowAccessError::Gone) => return Err(macos::ApplyOutcome::Gone),
             Err(macos::WindowAccessError::Unavailable) => {
                 return Err(macos::ApplyOutcome::Unavailable);

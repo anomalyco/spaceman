@@ -167,6 +167,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.forget_window(workspace, window);
         }
         let restored = reveal.done;
+        incoming.retain(|window| !reveal.unreachable.contains(window));
         match reveal.stopped {
             None => {}
             Some(BatchStop::Cancelled) => {
@@ -249,7 +250,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Re-read incoming windows after reveal/layout so a tile retired as Gone
         // during restore is never chosen over a surviving tile (#308).
         let mut live_incoming = self.workspaces.windows(workspace);
-        live_incoming.retain(|window| !set_aside_floats.contains(window));
+        live_incoming.retain(|w| !set_aside_floats.contains(w) && !reveal.unreachable.contains(w));
         let outcome = self.focus_workspace_entry(
             workspace,
             &live_incoming,
