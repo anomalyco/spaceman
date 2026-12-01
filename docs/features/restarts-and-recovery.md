@@ -90,7 +90,8 @@ Diagnose                                                   // recover.doctor
 ```ts
 Menu bar: workspaces (switch) | Pause Tiling (pause + restore) | Workspace HUD | Settings... (⌘,)
           | Check for Updates... / Install Spaceman <version> and Restart | Quit Spaceman (⌘Q)
-Settings: sidebar foot -> version, Check for updates, Install & restart
+Settings: sidebar foot -> version, Check for updates, Install & restart, or the state's action
+          (Download update, Review switch, Update install failed) that opens General's Updates
           General -> Updates (Update channel; plus one row only when there is something to act
           on: Install & restart, Switch to Dev/Stable, Download, Check again)
 Settings: Activity ([labs] activity = true) -> Journal (Show in Finder) | Save snapshot

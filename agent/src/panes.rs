@@ -8,7 +8,7 @@ pub(crate) mod workspaces;
 
 use rune::{El, Icon};
 use spaceman::{
-    app::{UiLaunchAtLogin, UiUpdateStatus},
+    app::{UPDATE_FAILED_PREFIX, UiLaunchAtLogin, UiUpdateStatus},
     config::{LabFeature, LabsConfig},
 };
 
@@ -206,6 +206,35 @@ pub(crate) const SCENES: &[Scene] = &[
             agent.update = UiUpdateStatus::Ready {
                 version: "0.3.3".into(),
             };
+        }
+    }),
+    // A release this copy must download: the sidebar offers it, General explains why.
+    ("general-update-download", |ui| {
+        reset_fixture(ui, Pane::General);
+        if let Some(agent) = &mut ui.agent {
+            agent.update = UiUpdateStatus::Download {
+                version: "0.3.3".into(),
+            };
+        }
+    }),
+    // Another channel's release: Review switch lands on General's confirmation.
+    ("general-update-switch", |ui| {
+        reset_fixture(ui, Pane::General);
+        if let Some(agent) = &mut ui.agent {
+            agent.update = UiUpdateStatus::Switch {
+                channel: "dev".into(),
+                version: "0.3.3".into(),
+            };
+        }
+    }),
+    // An install that failed: the sidebar keeps the reason and opens its details in General.
+    ("general-update-install-failed", |ui| {
+        reset_fixture(ui, Pane::General);
+        if let Some(agent) = &mut ui.agent {
+            agent.update = UiUpdateStatus::Failed;
+            agent.last_error = Some(format!(
+                "{UPDATE_FAILED_PREFIX}could not replace the app bundle"
+            ));
         }
     }),
     ("layout", |ui| reset_fixture(ui, Pane::Layout)),
