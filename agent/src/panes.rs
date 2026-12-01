@@ -292,6 +292,13 @@ pub(crate) const SCENES: &[Scene] = &[
             doc.set_trackpad_swipe(false);
         });
     }),
+    // A custom `trackpad_swipe_threshold` in `config.toml` leaves the presets unselected.
+    ("shortcuts-swipe-custom", |ui| {
+        reset_fixture(ui, Pane::Shortcuts);
+        if let Ok(custom) = spaceman::swipe::SwipeThreshold::check(4) {
+            ui.edit(|doc| doc.set_trackpad_swipe_threshold(custom));
+        }
+    }),
     ("labs", |ui| reset_fixture(ui, Pane::Labs)),
     // Physical display order on and highlighted, as `spaceman://labs/physical-displays` opens it.
     ("labs-physical-displays", |ui| {

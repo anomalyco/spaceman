@@ -1,7 +1,11 @@
 //! `[settings]` and `[labs]` scalar accessors on `Doc`.
 
-use spaceman::config::{
-    HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus, UpdateChannel,
+use spaceman::{
+    config::{
+        HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus,
+        UpdateChannel,
+    },
+    swipe::SwipeThreshold,
 };
 use toml_edit::{Item, Table, value};
 
@@ -147,6 +151,25 @@ impl Doc {
 
     pub fn set_trackpad_swipe(&mut self, enabled: bool) {
         self.set_setting("trackpad_swipe", (!enabled).then(|| value(false)));
+    }
+
+    /// How far a horizontal workspace swipe must travel across the trackpad (`3..=40%`), from
+    /// `settings.trackpad_swipe_threshold` (defaults to `15%`).
+    pub fn trackpad_swipe_threshold(&self) -> SwipeThreshold {
+        self.doc
+            .get("settings")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("trackpad_swipe_threshold"))
+            .and_then(Item::as_integer)
+            .and_then(|value| SwipeThreshold::check(value).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_trackpad_swipe_threshold(&mut self, threshold: SwipeThreshold) {
+        self.set_setting(
+            "trackpad_swipe_threshold",
+            (threshold != SwipeThreshold::default()).then(|| value(i64::from(threshold.percent()))),
+        );
     }
 
     /// Whether Spaceman auto-pauses when only a built-in display is connected and resumes

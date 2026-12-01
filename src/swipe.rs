@@ -2,8 +2,56 @@
 
 /// The most fingers a swipe may have; a fifth finger spends the gesture.
 const MAX_FINGERS: usize = 4;
-/// How far the fingers travel, as a fraction of the trackpad's width.
-const DISTANCE: f64 = 0.15;
+/// How far three or four fingers must travel horizontally (as a whole percentage
+/// of the trackpad's width, `3..=40`) before [`SwipeTracker`] fires a workspace
+/// step: `settings.trackpad_swipe_threshold`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SwipeThreshold(u8);
+
+impl SwipeThreshold {
+    /// Smallest accepted travel percentage (`3%`).
+    pub const MIN: Self = Self(3);
+    /// Settings › Shortcuts `Short` preset (`6%`).
+    pub const SHORT: Self = Self(6);
+    /// Default travel percentage and Settings › Shortcuts `Normal` preset (`15%`).
+    pub const NORMAL: Self = Self(15);
+    /// Settings › Shortcuts `Long` preset (`25%`).
+    pub const LONG: Self = Self(25);
+    /// Largest accepted travel percentage (`40%`).
+    pub const MAX: Self = Self(40);
+
+    /// Validates a `settings.trackpad_swipe_threshold` percentage (`3..=40`).
+    pub fn check(value: i64) -> Result<Self, String> {
+        let min = i64::from(Self::MIN.0);
+        let max = i64::from(Self::MAX.0);
+        if (min..=max).contains(&value) {
+            Ok(Self(value as u8))
+        } else {
+            Err(format!(
+                "settings.trackpad_swipe_threshold must be between {min} and {max}%, got {value}"
+            ))
+        }
+    }
+
+    /// The travel threshold as a whole percentage (`3..=40`).
+    #[must_use]
+    pub const fn percent(self) -> u8 {
+        self.0
+    }
+
+    /// The travel threshold as a fraction of the trackpad's width (`0.03..=0.40`).
+    #[must_use]
+    pub fn fraction(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+}
+
+impl Default for SwipeThreshold {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
 /// Horizontal travel must beat vertical travel by this much, so Mission Control's
 /// upward swipe never switches.
 const DOMINANCE: f64 = 2.0;
@@ -86,9 +134,37 @@ enum State {
 pub struct SwipeTracker {
     state: State,
     last_frame: Option<f64>,
+    threshold: SwipeThreshold,
 }
 
 impl SwipeTracker {
+    /// Creates a tracker that fires once horizontal travel reaches `threshold`.
+    #[must_use]
+    pub const fn new(threshold: SwipeThreshold) -> Self {
+        Self {
+            state: State::Ready,
+            last_frame: None,
+            threshold,
+        }
+    }
+
+    /// Updates the horizontal travel threshold for subsequent frames.
+    pub fn set_threshold(&mut self, threshold: SwipeThreshold) {
+        self.threshold = threshold;
+    }
+
+    /// The active horizontal travel threshold.
+    #[must_use]
+    pub const fn threshold(&self) -> SwipeThreshold {
+        self.threshold
+    }
+
+    /// Ends any active or spent gesture while keeping the configured threshold.
+    pub fn reset(&mut self) {
+        self.state = State::Ready;
+        self.last_frame = None;
+    }
+
     /// Notes an event at `at` whose touches were skipped as a partial report,
     /// so the gap before the next frame is not mistaken for a missed lift.
     pub fn hold(&mut self, at: f64) {
@@ -141,7 +217,7 @@ impl SwipeTracker {
             }
         };
         let (dx, dy) = (x - start_x, y - start_y);
-        if dx.abs() < DISTANCE || dx.abs() < DOMINANCE * dy.abs() {
+        if dx.abs() < self.threshold.fraction() || dx.abs() < DOMINANCE * dy.abs() {
             return None;
         }
         self.state = State::Spent;
@@ -691,6 +767,81 @@ mod tests {
         assert_eq!(
             feed_identified(f, t, 0.11, &fingers(0.4, 0.3, 3), &second, 0, false),
             Some((Swipe::Left, Fingers::Three))
+        );
+    }
+
+    #[test]
+    fn threshold_validates_bounds_and_scales_three_and_four_finger_travel() {
+        for invalid in [-5, 0, 2, 41, 100] {
+            let err = SwipeThreshold::check(invalid).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "settings.trackpad_swipe_threshold must be between 3 and 40%, got {invalid}"
+                )
+            );
+        }
+        assert_eq!(SwipeThreshold::default(), SwipeThreshold::NORMAL);
+        assert_eq!(SwipeThreshold::default().percent(), 15);
+
+        for (percent, expected_fingers) in [
+            (3, Fingers::Three),
+            (6, Fingers::Three),
+            (15, Fingers::Three),
+            (25, Fingers::Four),
+            (40, Fingers::Four),
+        ] {
+            let threshold = SwipeThreshold::check(percent).unwrap();
+            let count = match expected_fingers {
+                Fingers::Three => 3,
+                Fingers::Four => 4,
+            };
+            let mut tracker = SwipeTracker::new(threshold);
+            assert_eq!(tracker.threshold(), threshold);
+
+            // Travel just shy of the threshold never fires.
+            let below = threshold.fraction() - 0.005;
+            assert!(
+                drag(&mut tracker, 0.0, (0.5, 0.5), (0.5 - below, 0.5), count).is_empty(),
+                "percent={percent} below threshold fired"
+            );
+            tracker.frame(0.3, &[]);
+
+            // Travel past the threshold fires exactly once.
+            let above = threshold.fraction() + 0.005;
+            assert_eq!(
+                drag(&mut tracker, 0.4, (0.5, 0.5), (0.5 - above, 0.5), count),
+                [(Swipe::Left, expected_fingers)],
+                "percent={percent} above threshold did not fire"
+            );
+        }
+    }
+
+    #[test]
+    fn direction_dominance_and_live_threshold_updates_hold_at_three_percent() {
+        let mut tracker = SwipeTracker::new(SwipeThreshold::MIN);
+        // At 3%, stationary taps and diagonal/vertical drifts still do nothing:
+        // dx = 0.04 crosses 3%, but dy = 0.03 means dx < 2 * dy.
+        assert!(drag(&mut tracker, 0.0, (0.5, 0.5), (0.5, 0.5), 3).is_empty());
+        tracker.frame(0.3, &[]);
+        assert!(drag(&mut tracker, 0.4, (0.5, 0.5), (0.54, 0.53), 3).is_empty());
+        tracker.frame(0.7, &[]);
+        // Purely horizontal 3.7% travel fires at 3%.
+        assert_eq!(
+            drag(&mut tracker, 0.8, (0.5, 0.5), (0.537, 0.5), 3),
+            [(Swipe::Right, Fingers::Three)]
+        );
+
+        // Live reload to Long (25%) takes effect without recreating the tracker,
+        // and reset() keeps the updated threshold.
+        tracker.set_threshold(SwipeThreshold::LONG);
+        tracker.reset();
+        assert_eq!(tracker.threshold(), SwipeThreshold::LONG);
+        assert!(drag(&mut tracker, 1.2, (0.5, 0.5), (0.3, 0.5), 3).is_empty());
+        tracker.frame(1.5, &[]);
+        assert_eq!(
+            drag(&mut tracker, 1.6, (0.6, 0.5), (0.3, 0.5), 3),
+            [(Swipe::Left, Fingers::Three)]
         );
     }
 }

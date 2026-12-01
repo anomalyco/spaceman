@@ -78,3 +78,25 @@ fn a_note_directly_above_a_removed_key_goes_with_it() {
     assert!(!saved.contains("# Trying this week."), "{saved}");
     assert!(saved.contains("activity = true"), "{saved}");
 }
+
+#[test]
+fn trackpad_swipe_threshold_writes_presets_and_omits_fifteen_default() {
+    use spaceman::swipe::SwipeThreshold;
+
+    let source = "# Trackpad notes.\n\nversion = 1\n";
+    let short = saved_after(source, |doc| {
+        doc.set_trackpad_swipe_threshold(SwipeThreshold::SHORT);
+    });
+    assert!(short.contains("trackpad_swipe_threshold = 6"), "{short}");
+    assert_eq!(
+        Config::parse(&short).unwrap().trackpad_swipe_threshold(),
+        SwipeThreshold::SHORT
+    );
+
+    let reset = saved_after(&short, |doc| {
+        doc.set_trackpad_swipe_threshold(SwipeThreshold::NORMAL);
+    });
+    assert!(!reset.contains("trackpad_swipe_threshold"), "{reset}");
+    assert!(!reset.contains("[settings]"), "{reset}");
+    assert!(reset.contains("# Trackpad notes."), "{reset}");
+}

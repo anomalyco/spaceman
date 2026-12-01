@@ -297,7 +297,7 @@ impl Ui {
         self.send_action(UiAction::Quit);
     }
 
-    fn send_action(&self, action: UiAction) {
+    pub(crate) fn send_action(&self, action: UiAction) {
         if !self.fixture
             && let Some(bridge) = &self.bridge
         {

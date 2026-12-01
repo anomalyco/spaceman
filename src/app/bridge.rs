@@ -63,6 +63,7 @@ pub enum UiAction {
     DownloadUpdate,
     ToggleLaunchAtLogin,
     SetHud(bool),
+    SetSwipeThreshold(crate::swipe::SwipeThreshold),
     SetPauseOnBuiltinDisplay(bool),
     SwitchWorkspace(WorkspaceId),
     Retile,
@@ -95,6 +96,7 @@ impl From<UiAction> for Action {
             UiAction::DownloadUpdate => Self::DownloadUpdate,
             UiAction::ToggleLaunchAtLogin => Self::ToggleLaunchAtLogin,
             UiAction::SetHud(enabled) => Self::SetHud(enabled),
+            UiAction::SetSwipeThreshold(threshold) => Self::SetSwipeThreshold(threshold),
             UiAction::SetPauseOnBuiltinDisplay(enabled) => Self::SetPauseOnBuiltinDisplay(enabled),
             UiAction::SwitchWorkspace(workspace) => {
                 Self::Worker(WorkerAction::SelectWorkspace(workspace))

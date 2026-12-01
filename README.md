@@ -169,7 +169,9 @@ four fingers or off in Trackpad settings so only one of them moves, or keep it: 
 Settings › Labs, then turn off **Swipe to switch workspace** in Settings › Shortcuts. If you use
 Accessibility's three-finger drag, macOS moves its own swipes to four fingers; turn on **Four-finger
 swipe** in Settings › Labs to move Spaceman's swipe to four fingers too. Like macOS Spaces, the swipe follows
-Natural scrolling: with it off, swiping right goes to the next workspace.
+Natural scrolling (with it off, swiping right goes to the next workspace), and **Swipe distance** in
+Settings › Shortcuts adjusts how far fingers travel (`Short`, `Normal`, `Long`, or `3`–`40%` via
+`trackpad_swipe_threshold` in `config.toml`).
 
 Every shortcut can be rebound in `config.toml`'s `[shortcuts]` table, for example to match a Linux
 tiling setup; see [Configuration › Shortcuts](docs/configuration.md#shortcuts).

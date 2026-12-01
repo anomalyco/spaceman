@@ -173,6 +173,11 @@ impl MainThreadAgent {
                     status_item::set_hud(enabled);
                     self.ui_dirty = true;
                 }
+                Action::SetSwipeThreshold(threshold) => {
+                    // As for `ToggleHud`, the probe's next reading applies the whole saved file.
+                    self.set_swipe_threshold(threshold);
+                    self.ui_dirty = true;
+                }
                 Action::SetPauseOnBuiltinDisplay(enabled) => {
                     // As for `ToggleHud`, the probe's next reading applies the whole saved file.
                     self.set_pause_on_builtin_display(enabled);

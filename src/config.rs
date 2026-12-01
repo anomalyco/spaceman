@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 mod choices;
 mod disposition;
 mod labs;
 mod write;
-pub use choices::{MenuBarIcon, MouseFollowsFocus};
+pub use choices::{
+    HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows, UpdateChannel,
+};
 pub use disposition::{DispositionPatch, Management};
 pub use labs::{LabFeature, LabsConfig};
 pub use write::{
@@ -18,6 +20,7 @@ use crate::{
     DisplaySelector, ObservedWindow, WorkspaceId, Workspaces,
     shortcuts::{RawShortcuts, Shortcuts},
     spacing::{Spacing, SpacingKey, check_outer},
+    swipe::SwipeThreshold,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +32,7 @@ struct AppSettings {
     update_channel: UpdateChannel,
     mouse_follows_focus: MouseFollowsFocus,
     trackpad_swipe: bool,
+    trackpad_swipe_threshold: SwipeThreshold,
     menu_bar_icon: MenuBarIcon,
     pause_on_builtin_display: bool,
     spacing: Spacing,
@@ -44,129 +48,10 @@ impl Default for AppSettings {
             update_channel: UpdateChannel::default(),
             mouse_follows_focus: MouseFollowsFocus::default(),
             trackpad_swipe: true,
+            trackpad_swipe_threshold: SwipeThreshold::default(),
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
             spacing: Spacing::default(),
-        }
-    }
-}
-
-/// How newly opened tiled windows split the workspace: `settings.layout`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LayoutMode {
-    /// Binary space partition: each new window splits the active tile along its longer side.
-    #[default]
-    Dwindle,
-    /// Side-by-side columns: each new window joins the active tile's split as a sibling.
-    Columns,
-}
-
-impl LayoutMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dwindle => "dwindle",
-            Self::Columns => "columns",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "dwindle" => Some(Self::Dwindle),
-            "columns" => Some(Self::Columns),
-            _ => None,
-        }
-    }
-}
-
-/// Which release channel the in-app updater follows: `settings.update_channel`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UpdateChannel {
-    /// Public releases.
-    #[default]
-    Stable,
-    /// A build of every merge to `dev`.
-    Dev,
-}
-
-impl UpdateChannel {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::Dev => "dev",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "stable" => Some(Self::Stable),
-            "dev" => Some(Self::Dev),
-            _ => None,
-        }
-    }
-}
-
-/// How the Workspace HUD draws each workspace in its row: `settings.hud_style`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HudStyle {
-    /// Each workspace as its layout, with an app icon in every tile; the current one larger.
-    Layouts,
-    /// Each workspace as its number and the icons of its apps.
-    #[default]
-    Icons,
-}
-
-impl HudStyle {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Layouts => "layouts",
-            Self::Icons => "icons",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "layouts" => Some(Self::Layouts),
-            "icons" => Some(Self::Icons),
-            _ => None,
-        }
-    }
-}
-
-/// Where the Workspace HUD capsule sits on each display: `settings.hud_position`.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HudPosition {
-    /// Just above the bottom of the display, clear of the Dock.
-    #[default]
-    Bottom,
-    /// Just below the top of the display, clear of the menu bar.
-    Top,
-}
-
-impl HudPosition {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Bottom => "bottom",
-            Self::Top => "top",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "bottom" => Some(Self::Bottom),
-            "top" => Some(Self::Top),
-            _ => None,
         }
     }
 }
@@ -203,35 +88,6 @@ struct WindowRule {
     /// `windows = "all"`: a `route` rule that routes every new window of its app, read only
     /// with `[labs] route_all_windows` on.
     every_window: bool,
-}
-
-/// A `route` rule's `windows` key: which of an app's new windows it routes.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RouteWindows {
-    /// Only the app's first window (the default without the key).
-    First,
-    /// Every new window, read only with `[labs] route_all_windows` on.
-    All,
-}
-
-impl RouteWindows {
-    /// The value as `config.toml` writes it.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::First => "first",
-            Self::All => "all",
-        }
-    }
-
-    /// Parses `"first"` or `"all"`.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        [Self::First, Self::All]
-            .into_iter()
-            .find(|windows| windows.as_str() == raw)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +132,8 @@ struct RawSettings {
     #[serde(default = "default_trackpad_swipe")]
     trackpad_swipe: bool,
     #[serde(default)]
+    trackpad_swipe_threshold: Option<i64>,
+    #[serde(default)]
     menu_bar_icon: MenuBarIcon,
     #[serde(default)]
     pause_on_builtin_display: bool,
@@ -299,6 +157,7 @@ impl Default for RawSettings {
             update_channel: UpdateChannel::default(),
             mouse_follows_focus: MouseFollowsFocus::default(),
             trackpad_swipe: true,
+            trackpad_swipe_threshold: None,
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
             single_window_max_width: 0,
@@ -348,6 +207,13 @@ impl RawSettings {
             key.set(&mut spacing, value);
         }
         Ok(spacing)
+    }
+
+    fn swipe_threshold(&self) -> Result<SwipeThreshold, String> {
+        self.trackpad_swipe_threshold
+            .map(SwipeThreshold::check)
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 }
 
@@ -459,6 +325,7 @@ impl Config {
                 update_channel: raw.settings.update_channel,
                 mouse_follows_focus: raw.settings.mouse_follows_focus,
                 trackpad_swipe: raw.settings.trackpad_swipe,
+                trackpad_swipe_threshold: raw.settings.swipe_threshold()?,
                 menu_bar_icon: raw.settings.menu_bar_icon,
                 pause_on_builtin_display: raw.settings.pause_on_builtin_display,
                 spacing: raw.settings.spacing()?,
@@ -519,6 +386,14 @@ impl Config {
     #[must_use]
     pub const fn trackpad_swipe(&self) -> bool {
         !self.labs.swipe_switch || self.settings.trackpad_swipe
+    }
+
+    /// How far a horizontal workspace swipe must travel across the trackpad (`3..=40%`,
+    /// default `15%`), for both three- and four-finger swipes:
+    /// `settings.trackpad_swipe_threshold`.
+    #[must_use]
+    pub const fn trackpad_swipe_threshold(&self) -> SwipeThreshold {
+        self.settings.trackpad_swipe_threshold
     }
 
     /// How the menu bar icon looks: always [`MenuBarIcon::Full`] unless

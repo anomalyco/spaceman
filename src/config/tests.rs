@@ -275,47 +275,7 @@ fn rejects_obsolete_keyboard_mapping_override() {
     assert!(Config::parse("version = 1\nkey_mapping = 'dvorak'").is_err());
 }
 
-#[test]
-fn trackpad_swipe_turns_off_only_with_its_lab_on() {
-    let lab = "[labs]\nswipe_switch = true\n";
-    let off = "[settings]\ntrackpad_swipe = false\n";
-    assert!(Config::default().trackpad_swipe());
-    assert!(Config::parse("version = 1").unwrap().trackpad_swipe());
-    // Without the Lab, the setting is ignored and swipes behave as before.
-    assert!(
-        Config::parse(&format!("version = 1\n{off}"))
-            .unwrap()
-            .trackpad_swipe()
-    );
-    assert!(
-        Config::parse(&format!("version = 1\n{lab}"))
-            .unwrap()
-            .trackpad_swipe()
-    );
-    assert!(
-        !Config::parse(&format!("version = 1\n{off}{lab}"))
-            .unwrap()
-            .trackpad_swipe()
-    );
-    assert!(Config::parse("version = 1\n[settings]\ntrackpad_swipe = \"off\"\n").is_err());
-}
-
-#[test]
-fn swipe_switch_lab_parses_and_round_trips_its_key() {
-    assert_eq!(
-        LabFeature::parse("swipe_switch"),
-        Some(LabFeature::SwipeSwitch)
-    );
-    assert_eq!(LabFeature::SwipeSwitch.key(), "swipe_switch");
-    for feature in LabFeature::ALL {
-        assert_eq!(LabFeature::parse(feature.key()), Some(feature));
-    }
-    assert!(!Config::default().labs().enabled(LabFeature::SwipeSwitch));
-    let on = Config::parse("version = 1\n[labs]\nswipe_switch = true\n").unwrap();
-    assert!(on.labs().enabled(LabFeature::SwipeSwitch));
-    assert!(!on.labs().enabled(LabFeature::Scratchpad));
-    assert!(Config::parse("version = 1\n[labs]\nswipe_switch = 1\n").is_err());
-}
+mod swipe;
 
 #[test]
 fn parses_hud_setting_with_enabled_default() {

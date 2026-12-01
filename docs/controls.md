@@ -28,7 +28,10 @@ A three-finger horizontal swipe steps through the workspaces that the display's 
 (the visible one and every one holding windows), stopping at either end. The direction follows
 macOS Spaces and the Natural scrolling setting in Trackpad settings: with it on (the default),
 swiping left goes to the next one; with it off, swiping right does. The setting is read on every
-swipe, so changing it needs no restart. Spaceman only listens to the trackpad, so macOS still acts on the
+swipe, so changing it needs no restart. **Swipe distance** in Settings › Shortcuts picks **Short**
+(`6%`), **Normal** (`15%`, default) or **Long** (`25%`), or set `settings.trackpad_swipe_threshold`
+(`3`–`40%`) in `config.toml`; see [Configuration › Trackpad Swipe](configuration.md#trackpad-swipe).
+Spaceman only listens to the trackpad, so macOS still acts on the
 same swipe: set "Swipe between full-screen applications" to four fingers or off in Trackpad
 settings. Four-finger swipes (unless the Four-finger swipe Lab below is on) and vertical swipes are
 left to macOS. To keep the macOS gesture and drop Spaceman's instead, turn on **Swipe switch** in

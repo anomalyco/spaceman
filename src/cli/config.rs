@@ -7,6 +7,7 @@ use spaceman::{
         UpdateChannel, load_path,
     },
     spacing::{self, SpacingKey},
+    swipe::SwipeThreshold,
 };
 
 use super::{
@@ -62,6 +63,7 @@ enum SettingKey {
     UpdateChannel,
     MouseFollowsFocus,
     TrackpadSwipe,
+    TrackpadSwipeThreshold,
     MenuBarIcon,
     PauseOnBuiltinDisplay,
     Outer,
@@ -78,13 +80,15 @@ impl SettingKey {
             "update_channel" => Ok(Self::UpdateChannel),
             "mouse_follows_focus" => Ok(Self::MouseFollowsFocus),
             "trackpad_swipe" => Ok(Self::TrackpadSwipe),
+            "trackpad_swipe_threshold" => Ok(Self::TrackpadSwipeThreshold),
             "menu_bar_icon" => Ok(Self::MenuBarIcon),
             "pause_on_builtin_display" => Ok(Self::PauseOnBuiltinDisplay),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
                     "unknown setting {raw:?}; valid keys: hud, hud_style, hud_position, layout, \
-                     update_channel, mouse_follows_focus, trackpad_swipe, menu_bar_icon, \
+                     update_channel, mouse_follows_focus, trackpad_swipe, \
+                     trackpad_swipe_threshold, menu_bar_icon, \
                      pause_on_builtin_display, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
@@ -101,6 +105,7 @@ impl SettingKey {
             Self::UpdateChannel => "update_channel",
             Self::MouseFollowsFocus => "mouse_follows_focus",
             Self::TrackpadSwipe => "trackpad_swipe",
+            Self::TrackpadSwipeThreshold => "trackpad_swipe_threshold",
             Self::MenuBarIcon => "menu_bar_icon",
             Self::PauseOnBuiltinDisplay => "pause_on_builtin_display",
             Self::Outer => spacing::OUTER,
@@ -151,6 +156,10 @@ impl SettingKey {
                 let on = settings.effective_trackpad_swipe();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
+            Self::TrackpadSwipeThreshold => {
+                let value = settings.effective_trackpad_swipe_threshold();
+                (value.to_string(), serde_json::Value::from(value))
+            }
             Self::MenuBarIcon => {
                 let icon = settings.effective_menu_bar_icon().as_str();
                 (icon.to_owned(), serde_json::Value::String(icon.to_owned()))
@@ -180,6 +189,7 @@ impl SettingKey {
             Self::UpdateChannel => settings.update_channel.is_some(),
             Self::MouseFollowsFocus => settings.mouse_follows_focus.is_some(),
             Self::TrackpadSwipe => settings.trackpad_swipe.is_some(),
+            Self::TrackpadSwipeThreshold => settings.trackpad_swipe_threshold.is_some(),
             Self::MenuBarIcon => settings.menu_bar_icon.is_some(),
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
@@ -197,6 +207,7 @@ impl SettingKey {
             Self::UpdateChannel => settings.update_channel = None,
             Self::MouseFollowsFocus => settings.mouse_follows_focus = None,
             Self::TrackpadSwipe => settings.trackpad_swipe = None,
+            Self::TrackpadSwipeThreshold => settings.trackpad_swipe_threshold = None,
             Self::MenuBarIcon => settings.menu_bar_icon = None,
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display = None,
             Self::Outer => settings.gaps.outer = None,
@@ -381,6 +392,7 @@ enum SettingValue {
     UpdateChannel(UpdateChannel),
     MouseFollowsFocus(MouseFollowsFocus),
     TrackpadSwipe(bool),
+    TrackpadSwipeThreshold(SwipeThreshold),
     MenuBarIcon(MenuBarIcon),
     PauseOnBuiltinDisplay(bool),
     Outer(i64),
@@ -440,6 +452,10 @@ impl SettingValue {
                     "invalid value for trackpad_swipe: expected 'true' or 'false', got {raw_value:?}"
                 )),
             },
+            SettingKey::TrackpadSwipeThreshold => {
+                let parsed = parse_percent(key, raw_value)?;
+                SwipeThreshold::check(parsed).map(Self::TrackpadSwipeThreshold)
+            }
             SettingKey::MenuBarIcon => MenuBarIcon::parse(raw_value)
                 .map(Self::MenuBarIcon)
                 .ok_or_else(|| {
@@ -529,6 +545,14 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 (
                     format!("set trackpad_swipe = {parsed}"),
                     serde_json::Value::Bool(parsed),
+                )
+            }
+            SettingValue::TrackpadSwipeThreshold(parsed) => {
+                let percent = parsed.percent();
+                doc.settings.trackpad_swipe_threshold = Some(i64::from(percent));
+                (
+                    format!("set trackpad_swipe_threshold = {percent}"),
+                    serde_json::Value::from(percent),
                 )
             }
             SettingValue::MenuBarIcon(parsed) => {
@@ -642,6 +666,17 @@ fn parse_points(key: SettingKey, raw: &str) -> Result<i64, String> {
         format!(
             "invalid value for {}: expected a whole number of points, got {raw:?}",
             key.as_str()
+        )
+    })
+}
+
+fn parse_percent(key: SettingKey, raw: &str) -> Result<i64, String> {
+    raw.parse().map_err(|_| {
+        format!(
+            "invalid value for {}: expected a whole number between {} and {}, got {raw:?}",
+            key.as_str(),
+            SwipeThreshold::MIN.percent(),
+            SwipeThreshold::MAX.percent(),
         )
     })
 }

@@ -18,7 +18,7 @@ use crate::{
     deep_link::OpenTarget,
     hotkeys::{HotkeyPlan, HotkeyWake, Hotkeys},
     live, login_item, macos, permission_guide, status_item,
-    swipe::{Fingers, Swipe},
+    swipe::{Fingers, Swipe, SwipeThreshold},
     termination, url_handler,
 };
 
@@ -279,6 +279,7 @@ pub(crate) enum Action {
     OpenAccessibility,
     ToggleHud,
     SetHud(bool),
+    SetSwipeThreshold(SwipeThreshold),
     SetPauseOnBuiltinDisplay(bool),
     CheckForUpdates,
     InstallUpdate,
@@ -545,6 +546,7 @@ pub struct PreparedAgent {
     shortcuts: crate::shortcuts::Shortcuts,
     hud: bool,
     swipe_fingers: Fingers,
+    swipe_threshold: SwipeThreshold,
     menu_bar_icon: crate::config::MenuBarIcon,
     focus_follows_mouse: bool,
     window_overlay: bool,
@@ -568,6 +570,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
         recover_startup_metadata(Config::load(), load_workspace_state());
     let hud = config.hud();
     let swipe_fingers = config.swipe_fingers();
+    let swipe_threshold = config.trackpad_swipe_threshold();
     let menu_bar_icon = config.menu_bar_icon();
     let focus_follows_mouse = config.labs().focus_follows_mouse;
     let window_overlay = config.labs().window_overlay;
@@ -630,6 +633,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             shortcuts,
             hud,
             swipe_fingers,
+            swipe_threshold,
             menu_bar_icon,
             focus_follows_mouse,
             window_overlay,
@@ -701,6 +705,7 @@ impl PreparedAgent {
                 shortcuts: self.shortcuts,
                 hud: self.hud,
                 swipe_fingers: self.swipe_fingers,
+                swipe_threshold: self.swipe_threshold,
                 focus_follows_mouse: self.focus_follows_mouse,
                 window_overlay: self.window_overlay,
                 command_tab: self.command_tab,

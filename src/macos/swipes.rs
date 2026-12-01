@@ -15,7 +15,9 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSUserDefaults};
 
-use crate::swipe::{Fingers, SpaceSlide, Swipe, SwipeTracker, TouchFilter, TouchReport};
+use crate::swipe::{
+    Fingers, SpaceSlide, Swipe, SwipeThreshold, SwipeTracker, TouchFilter, TouchReport,
+};
 
 /// A gap this long between gesture frames means the lift was missed (matches
 /// `crate::swipe::SwipeTracker`).
@@ -46,9 +48,20 @@ struct SwipeGate {
 }
 
 impl SwipeGate {
+    fn new(threshold: SwipeThreshold) -> Self {
+        Self {
+            tracker: SwipeTracker::new(threshold),
+            ..Self::default()
+        }
+    }
+
+    fn set_threshold(&mut self, threshold: SwipeThreshold) {
+        self.tracker.set_threshold(threshold);
+    }
+
     fn reset(&mut self) {
         self.touches.reset();
-        self.tracker = SwipeTracker::default();
+        self.tracker.reset();
         self.touching = false;
         self.suppressed = false;
         self.sliding_spaces = false;
@@ -65,7 +78,7 @@ impl SwipeGate {
             self.space_slide.reset();
             self.last_space_note = None;
             self.space_gesture_note_due = false;
-            self.tracker = SwipeTracker::default();
+            self.tracker.reset();
         }
     }
 
@@ -132,7 +145,7 @@ impl SwipeGate {
             self.space_slide.reset();
             self.last_space_note = None;
             self.space_gesture_note_due = false;
-            self.tracker = SwipeTracker::default();
+            self.tracker.reset();
             return None;
         }
         if self.suppressed {
@@ -201,7 +214,7 @@ fn natural_scrolling() -> bool {
 pub struct SwipeMonitor {
     tap: CFRetained<CFMachPort>,
     source: CFRetained<CFRunLoopSource>,
-    _context: Box<Context>,
+    context: Box<Context>,
 }
 
 /// Each swipe with the number of fingers and where the pointer was, in window-server
@@ -217,10 +230,13 @@ struct Context {
 
 impl SwipeMonitor {
     /// Installs on the main run loop. Fails without Accessibility.
-    pub fn install(report: impl Fn(Swipe, Fingers, (i32, i32)) + 'static) -> Result<Self, String> {
+    pub fn install(
+        threshold: SwipeThreshold,
+        report: impl Fn(Swipe, Fingers, (i32, i32)) + 'static,
+    ) -> Result<Self, String> {
         let context = Box::new(Context {
             report: Box::new(report),
-            gate: RefCell::default(),
+            gate: RefCell::new(SwipeGate::new(threshold)),
             left_button_down: Cell::new(false),
             tap: RefCell::default(),
         });
@@ -252,8 +268,15 @@ impl SwipeMonitor {
         Ok(Self {
             tap,
             source,
-            _context: context,
+            context,
         })
+    }
+
+    /// Updates the horizontal travel threshold live without reinstalling the tap.
+    pub fn set_threshold(&self, threshold: SwipeThreshold) {
+        if let Ok(mut gate) = self.context.gate.try_borrow_mut() {
+            gate.set_threshold(threshold);
+        }
     }
 }
 
@@ -567,5 +590,38 @@ mod tests {
         assert_eq!(gate.report(0.02, touching(&[], 0), false), None);
         assert!(gate.may_slide_spaces());
         assert!(gate.take_space_gesture_note());
+    }
+
+    #[test]
+    fn custom_threshold_survives_drag_suppression_tap_reset_and_live_reload() {
+        let mut gate = SwipeGate::new(SwipeThreshold::MIN);
+
+        // At 3%, pointer drags remain suppressed throughout the touch sequence.
+        assert!(
+            sweep(&mut gate, 0.0, (0.5, 0.5), (0.58, 0.5), |step| step >= 1).is_empty(),
+            "pointer drag must stay suppressed even at 3% threshold"
+        );
+        assert_eq!(gate.frame(0.25, &[], false), None);
+
+        // A 4% swipe still fires after pointer suppression and after tap reset().
+        assert_eq!(
+            sweep(&mut gate, 0.35, (0.5, 0.5), (0.46, 0.5), |_| false),
+            [(Swipe::Left, Fingers::Three)]
+        );
+        gate.reset();
+        assert_eq!(
+            sweep(&mut gate, 0.65, (0.5, 0.5), (0.54, 0.5), |_| false),
+            [(Swipe::Right, Fingers::Three)]
+        );
+        assert_eq!(gate.frame(0.9, &[], false), None);
+
+        // Live threshold update to Long (25%) requires 25% travel immediately.
+        gate.set_threshold(SwipeThreshold::LONG);
+        assert!(sweep(&mut gate, 1.0, (0.5, 0.5), (0.35, 0.5), |_| false).is_empty());
+        assert_eq!(gate.frame(1.25, &[], false), None);
+        assert_eq!(
+            sweep(&mut gate, 1.35, (0.6, 0.5), (0.3, 0.5), |_| false),
+            [(Swipe::Left, Fingers::Three)]
+        );
     }
 }

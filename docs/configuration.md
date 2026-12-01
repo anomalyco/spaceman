@@ -49,6 +49,7 @@ layout = "dwindle"                    # optional (default: "dwindle"); or "colum
 update_channel = "stable"             # optional (default: "stable"); or "dev", a build of every merge
 mouse_follows_focus = "off"           # optional (default: "off"); or "display", "window"
 trackpad_swipe = true                 # optional (default: true); read only with [labs] swipe_switch
+trackpad_swipe_threshold = 15         # optional (default: 15); 3 through 40% of trackpad width
 menu_bar_icon = "full"                # optional (default: "full"); or "compact", "off"; read only with [labs] menu_bar_icon_style
 pause_on_builtin_display = false      # optional (default: false); auto-pause on built-in display, resume on external
 single_window_max_width = 0           # optional (default: 0, off); or 320 through 16384 points
@@ -177,6 +178,23 @@ to its default; `settings.workspace_order` is edited in the file instead (see
 
 ## Trackpad Swipe
 
+`settings.trackpad_swipe_threshold` sets how far three or four fingers must travel horizontally
+across the trackpad before Spaceman switches workspaces, as a whole percentage of the trackpad's
+width from `3` through `40` (default `15`). Both three- and four-finger workspace swipes use it, and
+the horizontal-over-vertical dominance check and pointer-drag suppression stay in place across the
+full range. Changes reload live without restarting Spaceman.
+
+```sh
+spaceman config set trackpad_swipe_threshold 6
+spaceman config get trackpad_swipe_threshold
+spaceman config reset trackpad_swipe_threshold
+```
+
+Settings › Shortcuts › Workspaces exposes **Swipe distance** right under the workspace swipe row,
+offering **Short** (`6%`), **Normal** (`15%`, the default), and **Long** (`25%`). When `config.toml`
+sets another percentage in `3..=40`, none of the three segments is selected and the row notes the
+custom percentage until you pick a preset.
+
 `settings.trackpad_swipe` is read only while the `swipe_switch` Lab is on (see [Labs](#labs)); with
 the Lab off, the three-finger swipe always steps through workspaces, whatever the key says. With the
 Lab on, `trackpad_swipe = true` (the default) keeps the swipe, and `trackpad_swipe = false` stops it
@@ -194,7 +212,8 @@ spaceman config reset trackpad_swipe
 `true` while unset), whether or not the Lab is on.
 
 With the Lab on, Settings › Shortcuts shows **Swipe to switch workspace** under Workspaces, the same
-switch; with it off, that row is the fixed `3-finger swipe` keys as before.
+switch (hiding **Swipe distance** while swipes are turned off); with it off, that row is the fixed
+`3-finger swipe` keys as before.
 
 ## Built-in Display Auto-Pause
 
@@ -543,7 +562,8 @@ In Settings it is `Labs › Workspaces › Swipe switch`.
 `four_finger_swipe = true` makes the workspace swipe take four fingers instead of three, for anyone
 who uses Accessibility's "Three Finger Drag" (which moves macOS's own swipes to four fingers).
 Three-finger swipes are then left to macOS, and the swipe row in Settings › Shortcuts says
-`4-finger swipe`. `settings.trackpad_swipe` and `workspace_order` apply to it as before. macOS
+`4-finger swipe`. `settings.trackpad_swipe`, `settings.trackpad_swipe_threshold` and `workspace_order`
+apply to it as before. macOS
 still acts on its own four-finger swipes, so turn "Swipe between full-screen applications" off in
 Trackpad settings. It applies live. In Settings it is `Labs › Workspaces › Four-finger swipe`.
 
@@ -748,7 +768,7 @@ normal recovery data.
 Edits saved in Spaceman Settings or in an external editor take effect automatically: rule changes,
 workspace display assignments, `settings.hud`, `settings.hud_style`,
 `settings.hud_position`, `settings.mouse_follows_focus`, `settings.trackpad_swipe`,
-`settings.workspace_order`, `settings.gaps`, `settings.single_window_max_width`, and
+`settings.trackpad_swipe_threshold`, `settings.workspace_order`, `settings.gaps`, `settings.single_window_max_width`, and
 `settings.single_window_max_height` reload without restarting (Settings › Layout retiles at once; an
 external edit applies on the next retile; a workspace given another display brings its floats
 back on that display, same size and place, when it next shows, whether it was hidden or shown when

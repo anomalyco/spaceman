@@ -41,6 +41,10 @@ Swipe                                                      // ws.swipe
 │   Accessibility "Three Finger Drag")
 ├── An empty or partial trackpad report mid-swipe (fingers still down) no longer restarts the
 │   swipe; only a reported lift, fresh fingers landing, or such reports lasting 0.15 s end it
+├── Swipe distance ([settings] trackpad_swipe_threshold, 3..=40%, default 15%; Settings ›
+│   Shortcuts › Workspaces › Swipe distance: Short 6%, Normal 15%, Long 25%, or unselected when
+│   config.toml sets another value) -> minimum horizontal travel for three- and four-finger swipes;
+│   reloads live on SwipeMonitor without restarting while keeping dominance and drag suppression
 ├── Labs › Swipe switch on ([labs] swipe_switch) + [settings] trackpad_swipe = false (Settings ›
 │   Shortcuts › Swipe to switch workspace) -> swipes never switch; macOS keeps the gesture. Reloads
 │   live. With the Lab off, trackpad_swipe is ignored and the Shortcuts row stays fixed
@@ -712,7 +716,10 @@ on the same letter.
   `persistent_empty_reports_count_as_the_missed_lift`) and
   `an_empty_report_mid_slide_refreshes_the_space_hold_without_lifting` (`src/macos/swipes.rs`),
   pointer-button / three-finger-drag suppression in
-  `src/macos/swipes.rs` and `src/app/input.rs` (issue 151), the Lab-gated off switch in
+  `src/macos/swipes.rs` and `src/app/input.rs` (issue 151), configurable travel threshold and live
+  reload in `src/swipe.rs`, `src/macos/swipes.rs`, `src/config/tests/swipe.rs`,
+  `src/app/app_loop/probe.rs`, `src/cli/tests/config.rs`, and `agent/src/panes/shortcuts/tests.rs`
+  (issue 822), the Lab-gated off switch in
   `trackpad_swipe_off_stops_swipes_only_with_its_lab_on_and_reloads_live`
   (`src/app/tests/workspace_order.rs`, issue 333), the four-finger Lab in
   `four_finger_swipe_lab_moves_the_swipe_to_four_fingers_and_reloads_live` (same file, issue 464;

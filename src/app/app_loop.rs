@@ -48,6 +48,8 @@ pub(super) struct AppLoopInit {
     pub(super) hud: bool,
     /// `Config::swipe_fingers` as loaded at startup; the config probe keeps it current.
     pub(super) swipe_fingers: Fingers,
+    /// `Config::trackpad_swipe_threshold` as loaded at startup; the config probe keeps it current.
+    pub(super) swipe_threshold: SwipeThreshold,
     /// `[labs] focus_follows_mouse` as loaded at startup; the config probe keeps it current.
     pub(super) focus_follows_mouse: bool,
     /// `[labs] window_overlay` as loaded at startup; the config probe keeps it current.
@@ -86,6 +88,8 @@ pub struct MainThreadAgent {
     hud: bool,
     /// The only finger count whose swipes are queued for the worker.
     swipe_fingers: Fingers,
+    /// Horizontal travel threshold applied to `swipes` live on config reload.
+    swipe_threshold: SwipeThreshold,
     /// The Focus follows mouse Lab: hover focuses tiles, timed by `hover`.
     focus_follows_mouse: bool,
     hover: hover::HoverTracker,
@@ -215,6 +219,7 @@ impl MainThreadAgent {
             automatic,
             hud: init.hud,
             swipe_fingers: init.swipe_fingers,
+            swipe_threshold: init.swipe_threshold,
             focus_follows_mouse: init.focus_follows_mouse,
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
@@ -279,13 +284,23 @@ impl MainThreadAgent {
         self.callbacks = callbacks;
     }
 
+    pub(super) fn set_swipe_threshold(&mut self, threshold: SwipeThreshold) {
+        self.swipe_threshold = threshold;
+        if let Some(swipes) = &self.swipes {
+            swipes.set_threshold(threshold);
+        }
+    }
+
     fn listen_for_input(&mut self) {
         if self.swipes.is_none() {
             let sender = self.actions_sender.clone();
-            match macos::SwipeMonitor::install(move |swipe, fingers, point| {
-                let swipe = WorkerAction::Swipe(swipe, fingers, point);
-                drop(sender.send(Action::Worker(swipe)));
-            }) {
+            match macos::SwipeMonitor::install(
+                self.swipe_threshold,
+                move |swipe, fingers, point| {
+                    let swipe = WorkerAction::Swipe(swipe, fingers, point);
+                    drop(sender.send(Action::Worker(swipe)));
+                },
+            ) {
                 Ok(monitor) => self.swipes = Some(monitor),
                 Err(error) => log_event!("trackpad swipes unavailable: {error}"),
             }
@@ -638,6 +653,9 @@ impl MainThreadAgent {
                     }
                     if let Some(fingers) = probe.swipe_fingers {
                         self.swipe_fingers = fingers;
+                    }
+                    if let Some(threshold) = probe.swipe_threshold {
+                        self.set_swipe_threshold(threshold);
                     }
                     if let Some(icon) = probe.menu_bar_icon {
                         status_item::set_visible(icon != crate::config::MenuBarIcon::Off);
