@@ -376,7 +376,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         now: Instant,
         close_recheck: &mut Option<Instant>,
     ) -> bool {
-        if !server_frames.contains_key(&window.window_id) || self.parked.contains_key(window) {
+        if !server_frames.contains_key(&window.window_id)
+            || self.parked.contains_key(window)
+            || self.space_slide_just_settled()
+        {
             return false;
         }
         if self.workspaces.workspace_of(window) != Some(workspace) {

@@ -117,6 +117,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // window above every tile it can now have; the next layout learns the
             // sizes the app refuses on the displays that remain.
             self.minimum_sizes.clear();
+            self.space_transition
+                .departed_layouts
+                .note_displays_changed(outputs);
             if let Some(before) = self.displays.known.clone() {
                 self.carry_floats_with_workspaces(&before, outputs);
             }

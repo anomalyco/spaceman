@@ -64,6 +64,7 @@ mod route_float_gap;
 mod route_menu_strip;
 mod scratchpad_mark_pin;
 mod sleep_keeps_inaccessible_tile;
+mod space_return_layout;
 mod step_dragged_pin;
 mod tall_float_round_trip;
 mod unhide_multi_window_app;

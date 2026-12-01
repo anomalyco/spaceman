@@ -6,6 +6,7 @@ mod moved_tab;
 mod omission;
 mod readback;
 mod routing;
+mod space_return;
 mod tab_handoff;
 pub(super) use deck::SetAsideTiles;
 pub(super) use moved_tab::DepartedTile;
@@ -15,6 +16,7 @@ pub(super) use omission::Omission;
 #[cfg(test)]
 pub(super) use readback::ASYNC_BOUNCE_SETTLE;
 pub(super) use readback::{APPLY_ATTEMPT_LIMIT, AppliedFrame, record_apply_attempt};
+pub(super) use space_return::DepartedSpaces;
 #[cfg(test)]
 pub(super) use tab_handoff::TAB_HANDOFF_SETTLE;
 
@@ -420,7 +422,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         };
         let mut scoped_observation = observation.clone();
         scoped_observation.cycle = ticket.cycle;
-        let settings = self.layout_settings(output);
+        let mut settings = self.layout_settings(output);
         for app in &mut scoped_observation.applications {
             // An app with a native tab held mid-handoff keeps its tiles and focus history
             // until the handoff settles (#706).
@@ -508,8 +510,31 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .map(|(window, _)| window.clone())
             .collect();
         let fullscreen_before = self.fullscreen_tiles_before(workspace);
-        let recalled_tiles: HashMap<crate::PhysicalWindowId, crate::window_memory::RememberedTile> =
-            scoped_observation
+        let departing_space = self.capture_departing_space(
+            resolved,
+            &scoped_observation,
+            &settings,
+            server_frames,
+            onscreen_frames,
+        );
+        let (reconciliation, restored_space) = if let Some((reconciliation, spacing_changed)) = self
+            .try_restore_departed_space(
+                resolved,
+                ticket,
+                &scoped_observation,
+                &settings,
+                server_frames,
+                onscreen_frames,
+            )? {
+            if spacing_changed {
+                settings.frame_tolerance = 0;
+            }
+            (reconciliation, true)
+        } else {
+            let recalled_tiles: HashMap<
+                crate::PhysicalWindowId,
+                crate::window_memory::RememberedTile,
+            > = scoped_observation
                 .applications
                 .iter()
                 .filter_map(|app| match app {
@@ -524,61 +549,65 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         .flatten()
                 })
                 .collect();
-        let known_bundles: HashMap<AppInstanceId, String> = if recalled_tiles.is_empty() {
-            HashMap::new()
-        } else {
-            self.workspaces
-                .engine(workspace)
-                .model()
-                .workspace
-                .slots
-                .iter()
-                .filter_map(|slot| {
-                    let app = &slot.identity_window().app;
-                    Some((app.clone(), self.bundle_id(app)?.to_owned()))
-                })
-                .collect()
+            let known_bundles: HashMap<AppInstanceId, String> = if recalled_tiles.is_empty() {
+                HashMap::new()
+            } else {
+                self.workspaces
+                    .engine(workspace)
+                    .model()
+                    .workspace
+                    .slots
+                    .iter()
+                    .filter_map(|slot| {
+                        let app = &slot.identity_window().app;
+                        Some((app.clone(), self.bundle_id(app)?.to_owned()))
+                    })
+                    .collect()
+            };
+            let engine = self.workspaces.engine_mut(workspace);
+            engine.set_non_tab_windows(non_tab_windows);
+            engine.set_recalled_tiles(recalled_tiles, known_bundles);
+            let reconciliation = engine
+                .accept(ticket, &scoped_observation, &settings)
+                .map_err(|error| format!("stale workspace cycle: {error:?}"))?;
+            (reconciliation, false)
         };
-        let engine = self.workspaces.engine_mut(workspace);
-        engine.set_non_tab_windows(non_tab_windows);
-        engine.set_recalled_tiles(recalled_tiles, known_bundles);
-        let reconciliation = engine
-            .accept(ticket, &scoped_observation, &settings)
-            .map_err(|error| format!("stale workspace cycle: {error:?}"))?;
+        self.commit_departing_space(departing_space);
         self.log_binding_decisions(workspace, &reconciliation.decisions, affinity_policy);
-        for decision in &reconciliation.decisions {
-            let Decision::WindowInserted { window, .. } = decision else {
-                continue;
-            };
-            let source = match affinity_policy.windows.get(window) {
-                Some(FrozenWindowAffinity::ExplicitRoute(_)) => PlacementSource::Rule,
-                Some(FrozenWindowAffinity::Inferred(_)) => PlacementSource::Recall,
-                Some(FrozenWindowAffinity::CurrentDisplay) | None => PlacementSource::Active,
-                Some(_) => continue,
-            };
-            if let Some(owner) = self.workspaces.workspace_of(window) {
-                self.note_placement(window, source, owner);
+        if !restored_space {
+            for decision in &reconciliation.decisions {
+                let Decision::WindowInserted { window, .. } = decision else {
+                    continue;
+                };
+                let source = match affinity_policy.windows.get(window) {
+                    Some(FrozenWindowAffinity::ExplicitRoute(_)) => PlacementSource::Rule,
+                    Some(FrozenWindowAffinity::Inferred(_)) => PlacementSource::Recall,
+                    Some(FrozenWindowAffinity::CurrentDisplay) | None => PlacementSource::Active,
+                    Some(_) => continue,
+                };
+                if let Some(owner) = self.workspaces.workspace_of(window) {
+                    self.note_placement(window, source, owner);
+                }
+            }
+            let inserted: Vec<_> = reconciliation
+                .decisions
+                .iter()
+                .filter_map(|decision| match decision {
+                    Decision::WindowInserted { window, .. } => Some(window),
+                    _ => None,
+                })
+                .collect();
+            self.settle_fullscreen_set_aside(workspace, &fullscreen_before, &inserted);
+            if !inserted.is_empty() && self.workspaces.deck(workspace).is_monocle() {
+                *fullscreen_hud = Some(workspace);
             }
         }
-        let inserted: Vec<_> = reconciliation
-            .decisions
-            .iter()
-            .filter_map(|decision| match decision {
-                Decision::WindowInserted { window, .. } => Some(window),
-                _ => None,
-            })
-            .collect();
-        let inserted_here = !inserted.is_empty();
-        self.settle_fullscreen_set_aside(workspace, &fullscreen_before, &inserted);
         let bound: HashSet<_> = self
             .workspaces
             .engine(workspace)
             .bound_windows()
             .into_iter()
             .collect();
-        if inserted_here && self.workspaces.deck(workspace).is_monocle() {
-            *fullscreen_hud = Some(workspace);
-        }
         self.workspaces.prune_intents(workspace);
         self.clear_fullscreen_restore_if_inactive(workspace);
         self.constrained[workspace.index()].retain(|window, _| bound.contains(window));

@@ -1,6 +1,7 @@
 use super::*;
 
 mod debug;
+mod status;
 pub(super) use debug::RuntimeDebug;
 
 pub(super) struct CycleStatus {
@@ -206,6 +207,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let requested = self.parked.len();
                 // Restored scratchpad windows are ordinary windows when tiling resumes.
                 self.clear_scratchpad();
+                self.space_transition.departed_layouts.clear();
                 let failed = self.restore_all();
                 self.journal_restore("restore all", requested, failed);
                 // Pause, quit and restart all restore first; the layout they
@@ -700,10 +702,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.inaccessible_since.remove(window);
         self.minimum_sizes.remove(window);
         self.float_frames.remove(window);
-    }
-
-    pub(super) fn status(&self, failed: usize, outputs: &macos::DisplayOutputs) -> CycleStatus {
-        self.status_for_visible(failed, &self.visible_workspaces(outputs), outputs)
+        self.space_transition.departed_layouts.forget_window(window);
     }
 
     pub(super) fn flush_workspace_state(&mut self) {
@@ -721,72 +720,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.backend.persist_workspace_state(&state)?;
         self.persisted_workspace_state = state;
         Ok(())
-    }
-
-    fn preview_layout(&self, workspace: WorkspaceId, output: crate::Rect) -> Vec<crate::Rect> {
-        let mut layout = self.workspaces.engine(workspace).preview(output);
-        if self.workspaces.deck(workspace).is_monocle() {
-            layout.fill(output);
-        }
-        layout
-    }
-
-    pub(super) fn status_for_visible(
-        &self,
-        failed: usize,
-        visible: &[ResolvedWorkspace],
-        outputs: &macos::DisplayOutputs,
-    ) -> CycleStatus {
-        let active: Vec<_> = visible
-            .iter()
-            .filter(|resolved| self.scope.manages_selector(&resolved.selector))
-            .map(|resolved| resolved.workspace)
-            .collect();
-        CycleStatus {
-            missing_frontmost_window: None,
-            close_recheck: None,
-            space_hold_until: None,
-            layouts: self.status_layouts(visible, outputs),
-            menu: self.workspace_menu(visible, outputs),
-            active,
-            failed,
-            hud: None,
-            window_overlay: None,
-        }
-    }
-
-    /// A display's visible workspace and every other one holding windows, in order:
-    /// the rows of its menu section and the stops of a swipe.
-    pub(super) fn listed_workspaces(
-        &self,
-        display_id: &str,
-        current: Option<WorkspaceId>,
-        outputs: &macos::DisplayOutputs,
-    ) -> Vec<WorkspaceId> {
-        self.config
-            .ordered_workspaces()
-            .filter(|workspace| {
-                let selector = self.workspaces.assignment(*workspace);
-                self.workspaces.is_enabled(*workspace)
-                    && self.scope.manages_selector(selector)
-                    && outputs.resolve(selector).id == display_id
-                    && (current == Some(*workspace)
-                        || !self.workspaces.windows(*workspace).is_empty())
-            })
-            .collect()
-    }
-
-    /// `workspace`'s menu-bar glyph, its tiles in `preview` space.
-    pub(super) fn workspace_preview(
-        &self,
-        workspace: WorkspaceId,
-        preview: crate::Rect,
-    ) -> UiHudLayout {
-        if self.workspaces.deck(workspace).is_monocle() {
-            UiHudLayout::Fullscreen
-        } else {
-            UiHudLayout::Split(self.preview_layout(workspace, preview))
-        }
     }
 }
 

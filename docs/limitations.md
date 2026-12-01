@@ -19,7 +19,10 @@ Spaceman is an experimental public preview, not a broadly qualified release.
   exits safely but does not relaunch.
 - Spaceman assumes one macOS Space per display. Windows on another Space are adopted into the active
   workspace when that Space is shown, and tiles whose windows are ordered out while it is shown may
-  be released. Floats and pins on a Space that isn't shown keep floating until it is shown again,
+  be released; when the exact same live windows return to that workspace and display on a later
+  Space switch, Spaceman restores their in-memory tile order, nested splits, weights, Fullscreen
+  Layout mode, and focused-tile intent instead of rebuilding the layout from scratch, and falls
+  back to normal tiling if a window closed, moved to another Space, or a new window joined (#826). Floats and pins on a Space that isn't shown keep floating until it is shown again,
   even when their app has a window on the Space being shown (#768). Layout waits about 0.7 s after
   each Space slide so the two Spaces' windows are not tiled together. A trackpad swipe shows the
   arriving Space's windows before macOS reports the change, which comes about a second after the

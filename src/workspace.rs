@@ -526,6 +526,18 @@ impl Workspaces {
         self.last_focused_float[workspace.index()] = intent.float;
     }
 
+    pub(crate) const fn last_focused_tile(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
+        self.last_focused[workspace.index()]
+    }
+
+    pub(crate) fn restore_last_focused_tile(
+        &mut self,
+        workspace: WorkspaceId,
+        slot: Option<crate::SlotId>,
+    ) {
+        self.last_focused[workspace.index()] = slot.filter(|&slot| self.has_slot(workspace, slot));
+    }
+
     /// Remember `window`, focused while `workspace` shows where it sits. A pin
     /// from another workspace (its home hidden or elsewhere) counts as that
     /// workspace's focused float, so coming back refocuses it (#676). The

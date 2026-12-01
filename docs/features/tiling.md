@@ -19,6 +19,7 @@ Automatic tiling                                        // tile.auto
 │   ├── Close and open seen together in dwindle -> the new tile splits the survivor by the space it has after the close, not its earlier minimum-size fit (#599)
 │   ├── Last app window closes but its surface lingers -> siblings reflow when the app confirms closure
 │   ├── Window closes while parked on a hidden workspace (app still running) -> forgotten once the window server stops listing it, so the workspace no longer counts as occupied for swipes and workspace steps (#553)
+│   ├── macOS desktop (Space) departure releases a workspace's tiles on a display -> in-memory layout (slot bindings, nested splits, weights, Fullscreen Layout mode, focused-tile intent) is restored if the exact same live windows return to that workspace and display (#826), and discarded otherwise
 │   └── App keeps its ordered-out window alive -> slot settles for two seconds
 └── Native tab replaces its window -> same slot, order, weight, nesting
     ├── Any app (Finder, Safari, Terminal...) -> when the evidence is unambiguous (one window out, one in, focus moved to it, at the tile's frame or, for an app that caps its window size, where the old tab was)
@@ -247,6 +248,11 @@ so a full queue fails that command with `Input queue full; command was not queue
   workspace 2 then opens with all its windows; two new windows at the group's corner claim
   nothing, and a window parked before that cycle (on another Space) keeps its tile and recovery
   frame (#753).
+- `src/app/tests/reported/space_return_layout.rs`: a trackpad or keyboard round trip to another
+  populated macOS desktop keeps a Dwindle workspace's exact tile order, nested splits, custom
+  split weights, Fullscreen Layout mode, frames, and focused-tile intent when the same live
+  windows return (without flashing the Fullscreen HUD), while a closed, moved, parked-conflicting,
+  or newly opened window (or `UndoArrangement`) discards the snapshot and falls back to normal tiling (#826).
 - Fixture replay: `cargo run -- replay fixtures/ghostty-tab-replacement.json` (reconciliation of a
   native-tab replacement, without the runtime).
 - Live harness (not run): `scripts/live-ghostty-tabs.sh` for native-tab slot preservation.

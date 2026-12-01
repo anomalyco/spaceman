@@ -1,3 +1,6 @@
+mod space_snapshot;
+pub(crate) use space_snapshot::EngineSpaceSnapshot;
+
 use crate::{
     Model, NativeObservation, PhysicalWindowId, Placement, Reconciliation, ReconciliationEvidence,
     Settings, Slot,

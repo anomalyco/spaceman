@@ -36,6 +36,9 @@ pub(super) struct SpaceTransitionState {
     /// Ordinary WindowServer IDs (`.optionAll`) alive at the end of the last
     /// settled cycle, inactive native tabs included (#615).
     known_server_windows: Option<HashSet<u32>>,
+    /// In-memory layouts released by a macOS Space departure, keyed by
+    /// `(workspace, display_id)` (#826).
+    pub(super) departed_layouts: cycle::DepartedSpaces,
 }
 
 impl SpaceTransitionState {
