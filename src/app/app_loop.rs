@@ -742,6 +742,7 @@ impl MainThreadAgent {
             update: self.updater.status(),
             active_workspaces: self.active_workspaces.clone(),
             last_error: self.last_error.clone(),
+            secure_input: self.input.secure_input(),
             running_shortcuts: self
                 .previous_shortcuts_run()
                 .then(|| self.input.shortcuts().clone()),

@@ -321,6 +321,18 @@ impl UiUpdateStatus {
     }
 }
 
+/// Active Secure Event Input hold, published once it outlasts a routine blip (or swallows an
+/// Option press) and cleared as soon as Secure Input ends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UiSecureInput {
+    /// macOS attributed Secure Input to a specific app (such as `"1Password"`).
+    App(String),
+    /// macOS named an unreliable session fallback (`"loginwindow"` or `"Finder"`).
+    Reported(String),
+    /// Secure Input is active without a reported process name.
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UiAgentSnapshot {
     pub accessibility: bool,
@@ -330,6 +342,8 @@ pub struct UiAgentSnapshot {
     pub update: UiUpdateStatus,
     pub active_workspaces: Vec<WorkspaceId>,
     pub last_error: Option<String>,
+    /// Live Secure Input hold while another process holds it; `None` when off.
+    pub secure_input: Option<UiSecureInput>,
     /// The previous `[shortcuts]` table while it is still registered because the saved one was
     /// rejected; `None` otherwise, including once tiling stops and no shortcut is registered.
     pub running_shortcuts: Option<crate::shortcuts::Shortcuts>,
@@ -600,6 +614,7 @@ mod tests {
             update: UiUpdateStatus::Idle,
             active_workspaces: vec![WorkspaceId::ONE],
             last_error: None,
+            secure_input: None,
             running_shortcuts: None,
             shortcut_workspaces: None,
         };
@@ -744,6 +759,7 @@ mod tests {
             update: UiUpdateStatus::Checking,
             active_workspaces: vec![WorkspaceId::THREE, WorkspaceId::named('M').unwrap()],
             last_error: Some("Hotkeys unavailable".into()),
+            secure_input: None,
             running_shortcuts: None,
             shortcut_workspaces: None,
         };

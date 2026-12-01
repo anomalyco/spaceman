@@ -275,6 +275,7 @@ fn rejects_obsolete_keyboard_mapping_override() {
     assert!(Config::parse("version = 1\nkey_mapping = 'dvorak'").is_err());
 }
 
+mod first_run;
 mod swipe;
 
 #[test]

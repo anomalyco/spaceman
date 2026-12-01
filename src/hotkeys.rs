@@ -14,7 +14,9 @@ pub(crate) use table::HotkeyTable;
 use crate::{
     Direction, DisplayTarget, ResizeDirection, WorkspaceId,
     app::{Action, WorkerAction},
-    keyboard_layout::{LayoutFingerprint, LayoutSnapshot, LogicalKey, SemanticKey},
+    keyboard_layout::{
+        LayoutFingerprint, LayoutSnapshot, LogicalKey, OPTION_LAYER_PUNCTUATION, SemanticKey,
+    },
     scratchpad::ScratchpadCommand,
     shortcuts::{self, Binding, Command, Shortcuts},
 };
@@ -25,12 +27,6 @@ pub(crate) const COMMAND_KEY: u32 = 1 << 8;
 pub(crate) const SHIFT_KEY: u32 = 1 << 9;
 pub(crate) const OPTION_KEY: u32 = 1 << 11;
 pub(crate) const CONTROL_KEY: u32 = 1 << 12;
-
-/// ASCII punctuation a European layout often types only through Option (`@` and `[ ] | { }` on
-/// German QWERTZ's L and number row, `|` on French AZERTY's Option+Shift+L). A built-in shortcut
-/// on plain Option never takes a chord that is the layout's only way to type one of these: a
-/// global hotkey always takes its key, so the character could never be typed at all (#783).
-const OPTION_LAYER_PUNCTUATION: [char; 8] = ['@', '[', ']', '{', '}', '|', '\\', '~'];
 
 /// Whether Secure Event Input stops a hotkey with these Carbon modifiers: WindowServer skips
 /// every chord without ⌘ or ⌃ while any process holds it, and the key reaches the focused app.

@@ -8,7 +8,7 @@ pub(crate) mod workspaces;
 
 use rune::{El, Icon};
 use spaceman::{
-    app::{UPDATE_FAILED_PREFIX, UiLaunchAtLogin, UiUpdateStatus},
+    app::{UPDATE_FAILED_PREFIX, UiLaunchAtLogin, UiSecureInput, UiUpdateStatus},
     config::{LabFeature, LabsConfig},
 };
 
@@ -317,5 +317,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("shortcuts-custom", |ui| {
         reset_fixture(ui, Pane::Shortcuts);
         shortcuts::fixture_custom(ui);
+    }),
+    // Live Secure Input held by 1Password: the Modifier header names the holding app.
+    ("shortcuts-secure-input", |ui| {
+        reset_fixture(ui, Pane::Shortcuts);
+        if let Some(agent) = &mut ui.agent {
+            agent.secure_input = Some(UiSecureInput::App("1Password".into()));
+        }
     }),
 ];

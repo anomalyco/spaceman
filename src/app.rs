@@ -72,7 +72,7 @@ pub use arrange::undo_partial_restore_message;
 pub use bridge::{
     HUD_MAX_DISPLAYS, HUD_MAX_FLOATING, HUD_MAX_TILES, HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT,
     UiAction, UiAgentSnapshot, UiBridge, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout,
-    UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiUpdateStatus,
+    UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus,
     UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
@@ -565,6 +565,15 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
         crate::updater::build_version()
     );
     let scope = ManagementScope::from_environment()?;
+    let (control_requests, controls) = channel();
+    let control_server = control::listen(control_requests)?;
+    match crate::config::seed_first_run_config() {
+        Ok(true) => log_event!(
+            "shortcuts: defaulted base modifier to ctrl+alt on first run (keyboard layout types ASCII punctuation with Option)"
+        ),
+        Ok(false) => {}
+        Err(error) => log_event!("shortcuts: could not write first-run config: {error}"),
+    }
     let parked = load_parked()?;
     let (config, workspace_state) =
         recover_startup_metadata(Config::load(), load_workspace_state());
@@ -595,8 +604,6 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let (commands, worker_commands) = channel();
     let (worker_results, results) = channel();
     let (actions_sender, actions) = channel();
-    let (control_requests, controls) = channel();
-    let control_server = control::listen(control_requests)?;
     // Only the one agent holding the lock: a ⌘Tab an earlier agent left off comes back on,
     // whatever the Lab says.
     macos::symbolic_hotkeys::install_panic_hook();

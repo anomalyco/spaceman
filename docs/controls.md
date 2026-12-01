@@ -45,14 +45,16 @@ takes four fingers instead, and three-finger swipes are left to macOS. That suit
 full-screen applications" off in Trackpad settings so only Spaceman moves.
 
 Every shortcut above can be rebound, unbound, or replaced in the config file's `[shortcuts]` table;
-see [Configuration › Shortcuts](configuration.md#shortcuts). The table lists the built-in defaults.
+see [Configuration › Shortcuts](configuration.md#shortcuts). The table lists the built-in defaults
+(brand-new installs on keyboard layouts whose only way to type `@ [ ] { } | \ ~` is Option seed
+`modifier = "ctrl+alt"` automatically, while existing configs keep `⌥`).
 Settings › Shortcuts shows each shortcut's current chord: click its keys and press a new chord to
-rebind it (`esc` cancels, `⌫` clears it), pick a Base modifier (`⌥`, `⌃⌥`, or `⌃⌥⌘`) to move
-every built-in shortcut at once (the Modifier header shows whether the chosen modifier pauses or
-stays active during macOS Secure Input), or toggle **Keep app visible on Option-click** (on by default,
-`[shortcuts] option_click_keep_visible`) so clicking another app's window while holding `⌥` focuses
-it without hiding the current app (or hiding other apps on `⌥⌘`-click) while leaving in-app
-Option-clicks, menu bar items, open menus, the Dock, Control Center, and desktop clicks untouched.
+rebind it (`esc` cancels, `⌫` clears it), or pick a Base modifier (`⌥`, `⌃⌥`, or `⌃⌥⌘`) to move
+every built-in shortcut at once; while another app holds macOS Secure Input, the Modifier header
+shows a live indicator naming that app. Clicking another app's window while holding `⌥` focuses it
+without hiding the current app (or hiding other apps on `⌥⌘`-click), leaving in-app Option-clicks,
+menu bar items, open menus, the Dock, Control Center, and desktop clicks untouched (`[shortcuts]
+option_click_keep_visible`, on by default in `config.toml`).
 Changes register live, with no restart. If a saved table can't be
 registered, the pane still lists it; while the last working shortcuts stay registered it is marked
 **Previous shortcuts still run** and names each modifier, workspace, or action row's running

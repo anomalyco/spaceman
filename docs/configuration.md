@@ -346,7 +346,10 @@ option_click_keep_visible = true      # optional (default: true); Option-clickin
 `modifier` moves every built-in shortcut at once: `"ctrl+alt"` makes Switch to workspace 3
 `Control+Option+3` and Move to workspace 3 `Control+Option+Shift+3`. It takes the same modifier names
 as a chord, needs `alt`, `cmd`, or `ctrl`, and can't include `shift`, which the built-in Move
-shortcuts add. Bindings are exact chords and don't follow it.
+shortcuts add. Bindings are exact chords and don't follow it. On a brand-new install (no
+`config.toml` or app-support state yet) whose active keyboard layout relies on Option to type
+`@ [ ] { } | \ ~`, Spaceman seeds `config.toml` with `modifier = "ctrl+alt"`; existing installs and
+existing `config.toml` files stay untouched on `"alt"`.
 
 While any app holds Secure Input (a focused password field, a terminal's Secure Keyboard Entry, a
 password manager), macOS skips every shortcut without `ctrl` or `cmd`, so the default `alt`
@@ -356,11 +359,11 @@ then shows a HUD toast naming the app macOS reports, such as
 `Shortcuts paused by 1Password (Secure Input)` and **Change Shortcut Modifier…**, both gone as soon
 as it ends. `"ctrl+alt"`, `"cmd+alt"`, and `"ctrl+alt+cmd"` keep working through Secure Input.
 
-`option_click_keep_visible` (default `true`, **Settings › Shortcuts › Modifier › Keep app visible on
-Option-click**) stops macOS from hiding the current app on Option-click (and from hiding all other
-apps on Option+Command-click) when clicking another app's window while tiling is enabled. It strips
-only `Option` from cross-app normal/floating window clicks and leaves in-app Option-clicks, menu bar
-items, open menus, the Dock, Control Center, and desktop clicks untouched. Changes apply live.
+`option_click_keep_visible` (default `true`, configured in `config.toml`) stops macOS from hiding
+the current app on Option-click (and from hiding all other apps on Option+Command-click) when
+clicking another app's window while tiling is enabled. It strips only `Option` from cross-app
+normal/floating window clicks and leaves in-app Option-clicks, menu bar items, open menus, the Dock,
+Control Center, and desktop clicks untouched. Changes apply live.
 
 A chord is one or more modifiers and one key, joined by `+`, in any order and case:
 
@@ -453,8 +456,9 @@ so is a numeric keypad key (a binding can't tell it from the main key), and so i
 shortcut uses, naming it. A Shift chord is taken under either spelling: on a US layout
 `Option`+`Shift`+`=` is both `alt+shift+=` and `alt++`, so a binding written either way refuses it.
 The reason stays in the recorder after the keys come up, until a modifier is pressed for the next
-attempt. Base modifier sets `modifier`, and Reset to defaults removes the `[shortcuts]` table. Comments and
-other bindings in the file are kept.
+attempt. Base modifier sets `modifier`, and Reset to defaults clears `defaults`, `modifier`, and
+`[shortcuts.bindings]` (removing `[shortcuts]` unless `option_click_keep_visible` is set). Comments
+and other bindings in the file are kept.
 
 ## Labs
 

@@ -13,6 +13,7 @@ use rune::{El, Shadow, col, row, text};
 use rune_kit::SegmentedControl;
 use spaceman::{
     WorkspaceId,
+    app::UiSecureInput,
     shortcuts::{Chord, Modifiers, Shortcuts},
 };
 
@@ -71,18 +72,22 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
         ));
     }
     workspace_rows.extend(swipe::rows(ui, p));
+    let modifier_section = match secure_input_badge(ui, p, &shortcuts) {
+        Some(badge) => controls::section_with(
+            p,
+            "modifier",
+            "Modifier",
+            badge,
+            modifier_rows(ui, p, &shortcuts),
+        ),
+        None => controls::section(p, "modifier", "Modifier", modifier_rows(ui, p, &shortcuts)),
+    };
     scroll_body(
         "shortcuts-body",
         controls::page(
             "sections",
             vec![
-                controls::section_with(
-                    p,
-                    "modifier",
-                    "Modifier",
-                    secure_input_badge(p, &shortcuts),
-                    modifier_rows(ui, p, &shortcuts),
-                ),
+                modifier_section,
                 controls::section(p, "workspaces", "Workspaces", workspace_rows),
                 controls::section(
                     p,
@@ -95,11 +100,7 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
     )
 }
 
-/// WindowServer's `0x00B40000` Secure Input rule, shown beside the base-modifier picker.
-const SECURE_INPUT_NOTE: &str =
-    "⌥ pauses in password fields (macOS Secure Input); ⌃⌥, ⌘⌥, and ⌃⌥⌘ stay active";
-
-/// What the Modifier header's Secure Input badge shows for `shortcuts`.
+/// Live Secure Input status shown on the Modifier header only while Secure Input is held.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SecureInputBadge {
     active: bool,
@@ -107,56 +108,58 @@ struct SecureInputBadge {
 }
 
 impl SecureInputBadge {
-    fn of(shortcuts: &Shortcuts) -> Self {
-        if shortcuts.defaults {
-            if shortcuts.modifier.works_during_secure_input() {
-                Self {
-                    active: true,
-                    label: "Active during Secure Input".to_owned(),
+    fn of(holder: Option<&UiSecureInput>, shortcuts: &Shortcuts) -> Option<Self> {
+        let holder = holder?;
+        let pauses = (shortcuts.defaults && !shortcuts.modifier.works_during_secure_input())
+            || shortcuts.bindings_paused_by_secure_input() > 0;
+        let label = if pauses {
+            match holder {
+                UiSecureInput::App(app) => format!("Paused by {app} (Secure Input)"),
+                UiSecureInput::Reported(app) => {
+                    format!("Paused by Secure Input (reported: {app})")
                 }
-            } else {
-                Self {
-                    active: false,
-                    label: "Pauses during Secure Input".to_owned(),
-                }
+                UiSecureInput::Unknown => "Paused by Secure Input".to_owned(),
             }
         } else {
-            match shortcuts.bindings_paused_by_secure_input() {
-                0 => Self {
-                    active: true,
-                    label: "Active during Secure Input".to_owned(),
-                },
-                1 => Self {
-                    active: false,
-                    label: "1 shortcut pauses during Secure Input".to_owned(),
-                },
-                count => Self {
-                    active: false,
-                    label: format!("{count} shortcuts pause during Secure Input"),
-                },
+            match holder {
+                UiSecureInput::App(app) => format!("Active during Secure Input ({app})"),
+                UiSecureInput::Reported(app) => {
+                    format!("Active during Secure Input (reported: {app})")
+                }
+                UiSecureInput::Unknown => "Active during Secure Input".to_owned(),
             }
-        }
+        };
+        Some(Self {
+            active: !pauses,
+            label,
+        })
     }
 }
 
-fn secure_input_badge(p: Paint, shortcuts: &Shortcuts) -> El {
-    let badge = SecureInputBadge::of(shortcuts);
+fn secure_input_badge(ui: &Ui, p: Paint, shortcuts: &Shortcuts) -> Option<El> {
+    let holder = ui
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.secure_input.as_ref());
+    let badge = SecureInputBadge::of(holder, shortcuts)?;
     let dot = if badge.active {
         p.success()
     } else {
         p.warning()
     };
-    row()
-        .key("secure-input-badge")
-        .gap(6.0)
-        .center_y()
-        .child(controls::status_dot(dot))
-        .child(
-            text(badge.label)
-                .key("label")
-                .font(p.meta())
-                .color(p.muted()),
-        )
+    Some(
+        row()
+            .key("secure-input-badge")
+            .gap(6.0)
+            .center_y()
+            .child(controls::status_dot(dot))
+            .child(
+                text(badge.label)
+                    .key("label")
+                    .font(p.meta())
+                    .color(p.muted()),
+            ),
+    )
 }
 
 /// The base modifier every built-in shortcut holds, and a way back to the built-ins.
@@ -191,52 +194,13 @@ fn modifier_rows(ui: &Ui, p: Paint, shortcuts: &Shortcuts) -> Vec<El> {
             })
             .build(p.k)
             .key("picker");
-        let description = match modifier_note {
-            Some(note) => format!("Moves add ⇧ · {note}"),
-            None => "Moves add ⇧".into(),
-        };
-        let copy = col()
-            .key("copy")
-            .grow(1.0)
-            .shrink()
-            .gap(2.0)
-            .child(
-                text("Base modifier")
-                    .key("label")
-                    .font(p.row_title())
-                    .color(p.text()),
-            )
-            .child(
-                text(description)
-                    .key("description")
-                    .font(p.description())
-                    .color(p.muted())
-                    .wrap(),
-            );
-        let main = row()
-            .key("main")
-            .gap(24.0)
-            .justify_between()
-            .center_y()
-            .child(copy)
-            .child(picker);
-        let note = text(SECURE_INPUT_NOTE)
-            .key("secure-input-note")
-            .font(p.description())
-            .color(p.muted())
-            .wrap();
-        rows.push(
-            controls::row_frame("base-modifier", true)
-                .label("Base modifier")
-                .child(
-                    col()
-                        .key("content")
-                        .grow(1.0)
-                        .gap(8.0)
-                        .child(main)
-                        .child(note),
-                ),
-        );
+        rows.push(controls::setting_row(
+            p,
+            "base-modifier",
+            "Base modifier",
+            modifier_note.map(|note| (note, p.muted())),
+            picker,
+        ));
     } else {
         let description = match modifier_note {
             Some(note) => format!("defaults = false in config.toml · {note}"),
@@ -250,20 +214,6 @@ fn modifier_rows(ui: &Ui, p: Paint, shortcuts: &Shortcuts) -> Vec<El> {
             row().key("none"),
         ));
     }
-    let keep_visible = shortcuts.option_click_keep_visible;
-    let keep_visible_description = if keep_visible {
-        "Clicking another app with ⌥ focuses it without hiding the current app"
-    } else {
-        "Clicking another app with ⌥ hides the current app"
-    };
-    rows.push(controls::toggle_row(
-        p,
-        "option-click-keep-visible",
-        "Keep app visible on Option-click",
-        Some((keep_visible_description.into(), p.muted())),
-        keep_visible,
-        move |ui| set_option_click_keep_visible(ui, !keep_visible),
-    ));
     if ui.doc.has_custom_shortcuts() {
         rows.push(controls::setting_row(
             p,
@@ -442,10 +392,6 @@ pub(crate) fn set_modifier(ui: &mut Ui, modifier: Modifiers) {
     recorder::cancel(ui);
     ui.shortcut_capture = Capture::Idle;
     recorder::edit_shortcuts(ui, |doc| doc.set_shortcut_modifier(modifier));
-}
-
-fn set_option_click_keep_visible(ui: &mut Ui, enabled: bool) {
-    recorder::edit_shortcuts(ui, |doc| doc.set_option_click_keep_visible(enabled));
 }
 
 fn reset(ui: &mut Ui) {

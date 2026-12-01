@@ -191,103 +191,65 @@ fn a_row_names_the_chord_that_still_runs() {
 }
 
 #[test]
-fn option_click_keep_visible_toggle_round_trips_and_draws_both_states() {
-    let p = Paint::new(true, 2.0);
-    let mut ui = crate::playground::blank_fixture();
-    assert!(ui.doc.shortcuts().option_click_keep_visible);
-    let _ = super::pane(&ui, p);
+fn secure_input_badge_stays_hidden_until_secure_input_is_active() {
+    use spaceman::app::UiSecureInput;
 
-    super::set_option_click_keep_visible(&mut ui, false);
-    assert!(!ui.doc.shortcuts().option_click_keep_visible);
-    assert!(
-        ui.doc
-            .source()
-            .contains("option_click_keep_visible = false"),
-        "{}",
-        ui.doc.source()
-    );
-    assert!(
-        !Config::parse(&ui.doc.source())
-            .unwrap()
-            .shortcuts()
-            .option_click_keep_visible
-    );
-    let _ = super::pane(&ui, p);
-
-    super::set_option_click_keep_visible(&mut ui, true);
-    assert!(ui.doc.shortcuts().option_click_keep_visible);
-    assert!(
-        !ui.doc.source().contains("option_click_keep_visible"),
-        "{}",
-        ui.doc.source()
-    );
-    assert!(
-        Config::parse(&ui.doc.source())
-            .unwrap()
-            .shortcuts()
-            .option_click_keep_visible
-    );
-}
-
-#[test]
-fn secure_input_badge_reflects_windowserver_modifier_rule() {
     let option = shortcuts("version = 1\n");
     assert_eq!(
-        SecureInputBadge::of(&option),
-        SecureInputBadge {
+        SecureInputBadge::of(None, &option),
+        None,
+        "no badge when Secure Input is off"
+    );
+
+    let app = UiSecureInput::App("1Password".into());
+    let reported = UiSecureInput::Reported("loginwindow".into());
+    assert_eq!(
+        SecureInputBadge::of(Some(&app), &option),
+        Some(SecureInputBadge {
             active: false,
-            label: "Pauses during Secure Input".to_owned(),
-        }
+            label: "Paused by 1Password (Secure Input)".to_owned(),
+        })
+    );
+    assert_eq!(
+        SecureInputBadge::of(Some(&reported), &option),
+        Some(SecureInputBadge {
+            active: false,
+            label: "Paused by Secure Input (reported: loginwindow)".to_owned(),
+        })
+    );
+    assert_eq!(
+        SecureInputBadge::of(Some(&UiSecureInput::Unknown), &option),
+        Some(SecureInputBadge {
+            active: false,
+            label: "Paused by Secure Input".to_owned(),
+        })
     );
 
     for modifier in ["ctrl+alt", "cmd+alt", "ctrl+alt+cmd"] {
         let immune = shortcuts(&format!(
             "version = 1\n[shortcuts]\nmodifier = \"{modifier}\"\n"
         ));
+        assert_eq!(SecureInputBadge::of(None, &immune), None, "{modifier}");
         assert_eq!(
-            SecureInputBadge::of(&immune),
-            SecureInputBadge {
+            SecureInputBadge::of(Some(&app), &immune),
+            Some(SecureInputBadge {
                 active: true,
-                label: "Active during Secure Input".to_owned(),
-            },
+                label: "Active during Secure Input (1Password)".to_owned(),
+            }),
             "{modifier}"
         );
     }
 
-    let custom_immune = shortcuts(concat!(
-        "version = 1\n[shortcuts]\ndefaults = false\n",
-        "[shortcuts.bindings]\n\"ctrl+alt+1\" = \"switch 1\"\n",
+    let custom_with_plain_alt = shortcuts(concat!(
+        "version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n",
+        "[shortcuts.bindings]\n\"alt+1\" = \"switch 1\"\n",
     ));
     assert_eq!(
-        SecureInputBadge::of(&custom_immune),
-        SecureInputBadge {
-            active: true,
-            label: "Active during Secure Input".to_owned(),
-        }
-    );
-
-    let custom_one = shortcuts(concat!(
-        "version = 1\n[shortcuts]\ndefaults = false\n",
-        "[shortcuts.bindings]\n\"alt+1\" = \"switch 1\"\n\"ctrl+alt+2\" = \"switch 2\"\n",
-    ));
-    assert_eq!(
-        SecureInputBadge::of(&custom_one),
-        SecureInputBadge {
+        SecureInputBadge::of(Some(&app), &custom_with_plain_alt),
+        Some(SecureInputBadge {
             active: false,
-            label: "1 shortcut pauses during Secure Input".to_owned(),
-        }
-    );
-
-    let custom_two = shortcuts(concat!(
-        "version = 1\n[shortcuts]\ndefaults = false\n",
-        "[shortcuts.bindings]\n\"alt+1\" = \"switch 1\"\n\"alt+2\" = \"switch 2\"\n",
-    ));
-    assert_eq!(
-        SecureInputBadge::of(&custom_two),
-        SecureInputBadge {
-            active: false,
-            label: "2 shortcuts pause during Secure Input".to_owned(),
-        }
+            label: "Paused by 1Password (Secure Input)".to_owned(),
+        })
     );
 }
 

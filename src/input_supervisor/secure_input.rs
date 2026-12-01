@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::{InputPort, InputSupervisor};
 use crate::{
+    app::UiSecureInput,
     hotkeys::pauses_under_secure_input,
     journal::{JournalEvent, SecureInputState, TapDisabledReason},
     macos::{TapDisabled, secure_input::Holder},
@@ -150,6 +151,16 @@ impl SecureInputWatch {
     pub(crate) fn long_holder(&self) -> Option<Option<&Holder>> {
         let episode = self.episode.as_ref().filter(|episode| episode.long)?;
         Some(episode.holder.as_ref())
+    }
+
+    /// Live Secure Input state once an episode has lasted [`INDICATOR_AFTER`] or swallowed an
+    /// Option press; `None` while off or during a brief routine blip.
+    pub(crate) fn ui_state(&self) -> Option<UiSecureInput> {
+        let episode = self
+            .episode
+            .as_ref()
+            .filter(|episode| episode.long || episode.blocked)?;
+        Some(ui_secure_input(episode.holder.as_ref()))
     }
 }
 
@@ -301,6 +312,16 @@ pub(crate) fn status_line(holder: Option<&Holder>) -> String {
         }
         (Some(label), _) => format!("Shortcuts paused by Secure Input ({label})"),
         _ => "Shortcuts paused by Secure Input".to_owned(),
+    }
+}
+
+fn ui_secure_input(holder: Option<&Holder>) -> UiSecureInput {
+    match holder.and_then(|holder| holder.name.as_deref()) {
+        Some(name) if UNRELIABLE_HOLDERS.contains(&name) => {
+            UiSecureInput::Reported(name.to_owned())
+        }
+        Some(name) => UiSecureInput::App(name.to_owned()),
+        None => UiSecureInput::Unknown,
     }
 }
 
@@ -482,5 +503,37 @@ mod tests {
         );
         assert_eq!(describe(Some(&unnamed)), "pid 9");
         assert_eq!(describe(None), "an unreported process");
+    }
+
+    #[test]
+    fn ui_state_ignores_blips_and_reports_sustained_or_blocked_episodes() {
+        let start = Instant::now();
+        let mut watch = SecureInputWatch::default();
+        assert_eq!(watch.ui_state(), None);
+
+        // A short blip stays invisible to Settings.
+        watch.poll(at(start, 0), true, || holder("1Password"));
+        assert_eq!(watch.ui_state(), None);
+
+        // Once sustained past INDICATOR_AFTER, Settings sees the holding app.
+        watch.poll(at(start, 1_500), true, || holder("1Password"));
+        assert_eq!(
+            watch.ui_state(),
+            Some(UiSecureInput::App("1Password".into()))
+        );
+
+        // Releasing Secure Input clears the live state immediately.
+        watch.poll(at(start, 1_600), false, || None);
+        assert_eq!(watch.ui_state(), None);
+
+        // A swallowed Option press surfaces immediately even before INDICATOR_AFTER,
+        // and unreliable holders are tagged as reported.
+        watch.option_pressed(at(start, 2_000), true, OPTION_KEY, true, || {
+            holder("loginwindow")
+        });
+        assert_eq!(
+            watch.ui_state(),
+            Some(UiSecureInput::Reported("loginwindow".into()))
+        );
     }
 }

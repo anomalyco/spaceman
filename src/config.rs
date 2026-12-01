@@ -657,6 +657,60 @@ pub fn application_support_path(file: &str) -> Option<PathBuf> {
         .map(|directory| directory.join(file))
 }
 
+const FIRST_RUN_STATE_MARKERS: [&str; 5] = [
+    "onboarding-complete",
+    "onboarding-step",
+    "workspace-state.json",
+    "parked-windows.json",
+    "window-memory.json",
+];
+
+const FIRST_RUN_CTRL_ALT_CONFIG: &str =
+    "# Spaceman configuration.\nversion = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n";
+
+/// Seeds `config.toml` with `modifier = "ctrl+alt"` on a brand-new install when the active
+/// keyboard layout relies on Option to type ASCII punctuation. Existing `config.toml` files
+/// and existing installs are left untouched.
+pub(crate) fn seed_first_run_config() -> Result<bool, String> {
+    let Some(config_path) = config_path() else {
+        return Ok(false);
+    };
+    let Some(marker) = application_support_path("onboarding-complete") else {
+        return Ok(false);
+    };
+    let Some(support_dir) = marker.parent() else {
+        return Ok(false);
+    };
+    seed_first_run_config_at(support_dir, &config_path, || {
+        crate::keyboard_layout::LayoutSnapshot::current()
+            .is_ok_and(|layout| layout.option_types_ascii_punctuation())
+    })
+}
+
+pub(crate) fn seed_first_run_config_at(
+    support_dir: &Path,
+    config_path: &Path,
+    option_types_punctuation: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    match std::fs::symlink_metadata(config_path) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(false),
+    }
+    if FIRST_RUN_STATE_MARKERS
+        .iter()
+        .any(|marker| std::fs::symlink_metadata(support_dir.join(marker)).is_ok())
+    {
+        return Ok(false);
+    }
+    if !option_types_punctuation() {
+        return Ok(false);
+    }
+    write_config_atomic(config_path, FIRST_RUN_CTRL_ALT_CONFIG.as_bytes())
+        .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 pub fn load_path(path: &Path) -> Result<Config, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
