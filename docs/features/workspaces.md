@@ -337,12 +337,13 @@ Where a new window goes (first match wins)                 // ws.adoption
 │                         while it shows (#603) (src/app/cycle/routing.rs)
 ├── remembered placement (startup window, first 60 s, the app relaunched within 30 s of
 │   quitting, a returning app, or a new process presenting 2+ windows at once whose memory spans
-│   2+ workspaces) -> remembered workspace, matched by frame, then size, then creation order
-│   (floating if matched by a float rule, dialog/non-resizable without a tile rule, or remembered
-│   as floating; a remembered float moves to its remembered position on that workspace's
-│   display, keeping the size the app reopened at); a claimed window whose first park to a
-│   hidden workspace fails keeps its claim and is parked there again next cycle, a float at its
-│   remembered position (#689)
+│   2+ workspaces; also on a route rule's workspace when memory has a placement there, #785)
+│   -> remembered workspace, matched by AXDocument, title, frame, size, then creation order
+│   (a tiled placement restores its split position and weight next to remembered neighbors when
+│   present, #785, #825; floating if matched by a float rule, dialog/non-resizable without a tile
+│   rule, or remembered as floating, moving to its remembered position and size clamped onto that
+│   workspace's display); a claimed window whose first park to a hidden workspace fails keeps its
+│   claim and is parked there again next cycle, a float at its remembered frame (#689)
 ├── float / pin rule, built-in float, dialog / non-resizable (no tile rule) -> floating on the
 │   active workspace under the window's center (unless a route rule above sends it
 │   elsewhere); each float belongs to its own workspace, so two

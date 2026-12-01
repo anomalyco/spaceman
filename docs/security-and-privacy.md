@@ -91,7 +91,8 @@ Local files live under `~/Library/Application Support/Spaceman/`:
   windows, and layout trees;
 - `parked-windows.json`: physical process/window identifiers and original frames needed for recovery;
 - `window-memory.json`: mode `0600`; per-application bundle identifiers with each remembered
-  window's workspace, floating state, and last frame, plus the optional local `AXDocument` path and
+  window's workspace, floating state, last frame, and tiled split neighbors and weights, plus the
+  optional local `AXDocument` path and
   window title of each window of an application that remembers more than one, used solely to match
   and restore multi-window placements after relaunches and reboots (a lone window's entry carries
   neither);

@@ -151,6 +151,9 @@ pub fn set_restore_frame(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
                 actual.width != target.width || actual.height != target.height
             }) {
                 let _: AXError = set_size(window, target);
+                if window_frame(window).is_some_and(|actual| !position_matches(actual, target)) {
+                    return set_position(window, target);
+                }
             }
             result
         },

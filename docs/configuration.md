@@ -668,9 +668,10 @@ spaceman config reset labs.activity
 Window identity in workspace state is tied to a running process, so it cannot survive a reboot or an
 application relaunch. Spaceman therefore also remembers, per application bundle identifier in local
 mode-`0600` `window-memory.json`, which workspace each managed window lived on, whether it floated,
-its last on-screen frame, and its bounded window title and `AXDocument` path solely for relaunch
-recall. Titles never enter `workspace-state.json`, `parked-windows.json`, snapshots, logs,
-`ctl debug`, `doctor`, or the HUD.
+its last on-screen frame, its tiled split neighbors and weights on that workspace, and (when an
+application remembers more than one window) its bounded window title and `AXDocument` path solely
+for relaunch recall. Titles never enter `workspace-state.json`, `parked-windows.json`, snapshots,
+logs, `ctl debug`, `doctor`, or the HUD.
 
 A new application process that owns no windows yet may claim its remembered placements in four
 cases:
@@ -689,18 +690,21 @@ cases:
   within 120 seconds of it opening on the active workspace, Spaceman marks that application to
   return so later launches recall its remembered placements as well.
 
-Matching `route` and `ignore` rules always take precedence over memory (an application with a
-bundle-level `route` rule does not open a recall, and per-window `route` and `ignore` rules skip
-recall). An ordinary later launch without a qualifying relaunch or returning mark opens on the
+Matching `route` and `ignore` rules always take precedence over memory for workspace selection:
+`ignore` rules skip recall, and a `route` rule always chooses the workspace while still allowing a
+remembered placement on that same workspace to restore its tile position and weight (or floating
+frame). An ordinary later launch without a qualifying relaunch or returning mark opens on the
 active workspace instead of recalling historical placements.
 
 During a 60-second recall window, eligible windows claim remembered placements: first by exact
 `AXDocument` path, then by exact or fuzzy normalized window title, then a window whose frame matches
 a remembered frame within 8 pixels, then one whose size alone matches within 8 pixels (a note
 reopened somewhere else), then the remaining windows in creation order. A
-claimed window joins its remembered workspace (hidden if that workspace is not visible, and floating
-again if it was saved floating, at its remembered position but at the size the application
-reopened it at). Windows beyond the remembered count, windows opened after the
+claimed window joins its remembered workspace (hidden if that workspace is not visible): a tiled
+window returns next to its remembered neighbors at its saved split direction and weight (or splits
+the focused tile when none of those neighbors remain on the workspace), and a floating window floats
+again at its remembered position and size, clamped onto its workspace's display. Windows beyond the
+remembered count, windows opened after the
 recall window closes, and placements on workspaces that are no longer enabled or managed are adopted
 on the active workspace.
 

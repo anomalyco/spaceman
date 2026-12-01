@@ -33,6 +33,9 @@ pub struct Engine {
     /// memory. A native tab keeps its slot, so it keeps its place here.
     focus_order: Vec<crate::SlotId>,
     evidence: ReconciliationEvidence,
+    recalled_tiles:
+        std::collections::HashMap<PhysicalWindowId, crate::window_memory::RememberedTile>,
+    known_bundles: std::collections::HashMap<crate::AppInstanceId, String>,
     revision: u64,
     next_cycle: u64,
     pending: Option<CycleTicket>,
@@ -84,14 +87,57 @@ impl Engine {
 
         let mut result = reconcile(&self.model, observation, &self.evidence, settings);
         self.evidence.non_tab_windows.clear();
+        let recalled_tiles = std::mem::take(&mut self.recalled_tiles);
+        let mut known_bundles = std::mem::take(&mut self.known_bundles);
+        if !recalled_tiles.is_empty() {
+            for app in &observation.applications {
+                if let crate::AppObservation::Complete { app, .. } = app {
+                    known_bundles.insert(app.id.clone(), app.bundle_id.clone());
+                }
+            }
+        }
+        let slot_recalled: std::collections::HashMap<
+            crate::SlotId,
+            &crate::window_memory::RememberedTile,
+        > = if recalled_tiles.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            result
+                .model
+                .workspace
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let window = slot.bound_window()?;
+                    Some((slot.id, recalled_tiles.get(window)?))
+                })
+                .collect()
+        };
+        let slot_bundles: std::collections::HashMap<crate::SlotId, &str> =
+            if slot_recalled.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                result
+                    .model
+                    .workspace
+                    .slots
+                    .iter()
+                    .filter_map(|slot| {
+                        let bundle = known_bundles.get(&slot.identity_window().app)?;
+                        Some((slot.id, bundle.as_str()))
+                    })
+                    .collect()
+            };
         let shown = self.fit.as_ref().and_then(|fit| fit.tree.as_ref());
-        if self.layout.sync_shown(
+        if self.layout.sync_shown_with_recalled(
             self.layout.root_axis(),
             &result.model.workspace.slots,
             self.insertion_focus,
             settings.layout,
             settings.canvas(),
             shown,
+            &slot_recalled,
+            &slot_bundles,
         ) {
             self.fit = None;
             self.insertion_focus = self
@@ -190,6 +236,15 @@ impl Engine {
         self.evidence.non_tab_windows = windows;
     }
 
+    pub(crate) fn set_recalled_tiles(
+        &mut self,
+        tiles: std::collections::HashMap<PhysicalWindowId, crate::window_memory::RememberedTile>,
+        bundles: std::collections::HashMap<crate::AppInstanceId, String>,
+    ) {
+        self.recalled_tiles = tiles;
+        self.known_bundles = bundles;
+    }
+
     pub(crate) fn record_placement_target(&mut self, slot: crate::SlotId, frame: crate::Rect) {
         self.evidence.previous_placements.insert(slot, frame);
     }
@@ -263,10 +318,29 @@ impl Engine {
 
     pub(crate) fn insert_slot_with(
         &mut self,
+        slot: Slot,
+        mode: LayoutMode,
+        output: crate::Rect,
+        anchor: Option<crate::SlotId>,
+    ) {
+        self.insert_recalled_slot_with(
+            slot,
+            mode,
+            output,
+            anchor,
+            None,
+            &std::collections::HashMap::new(),
+        );
+    }
+
+    pub(crate) fn insert_recalled_slot_with(
+        &mut self,
         mut slot: Slot,
         mode: LayoutMode,
         output: crate::Rect,
         anchor: Option<crate::SlotId>,
+        recalled: Option<&crate::window_memory::RememberedTile>,
+        slot_bundles: &std::collections::HashMap<crate::SlotId, &str>,
     ) {
         if self
             .model
@@ -278,10 +352,17 @@ impl Engine {
             slot.id = crate::SlotId(self.model.next_slot_id);
         }
         self.model.next_slot_id = self.model.next_slot_id.max(slot.id.0.saturating_add(1));
+        let slot_id = slot.id;
         // A tile arriving here has not had focus here, whatever its ID ranked before.
-        self.focus_order.retain(|&id| id != slot.id);
+        self.focus_order.retain(|&id| id != slot_id);
         self.model.workspace.slots.push(slot);
-        self.sync_layout(anchor, mode, output);
+        if let Some(tile) = recalled
+            && self.layout.insert_remembered(slot_id, tile, slot_bundles)
+        {
+            self.fit = None;
+        } else {
+            self.sync_layout(anchor, mode, output);
+        }
         self.invalidate_layout();
     }
 

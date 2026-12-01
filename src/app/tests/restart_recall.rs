@@ -33,6 +33,7 @@ fn remembered(bundle_id: &str, placements: &[(u8, crate::Rect, bool)]) -> Window
                     workspace: workspace(*value),
                     frame: *frame,
                     floating: *floating,
+                    tile: None,
                     document: None,
                     title: None,
                 })
@@ -226,6 +227,7 @@ fn same_size_reopened_windows_match_by_document_and_fuzzy_title_in_reverse_order
                 workspace: workspace(2),
                 frame: tile,
                 floating: false,
+                tile: None,
                 document: Some("file:///Users/example/code/spaceman".into()),
                 title: Some("spaceman — Cargo.toml".into()),
             },
@@ -233,6 +235,7 @@ fn same_size_reopened_windows_match_by_document_and_fuzzy_title_in_reverse_order
                 workspace: workspace(3),
                 frame: tile,
                 floating: false,
+                tile: None,
                 document: None,
                 title: Some("Inbox (3) - Gmail".into()),
             },

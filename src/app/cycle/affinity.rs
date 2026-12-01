@@ -145,7 +145,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     }
                 }
             }
-            self.prepare_recall(app, windows);
+            self.prepare_recall(app, windows, visible);
             let detached_tab = self
                 .claim_detached_tab(app, windows)
                 .or_else(|| self.claim_app_detached_tab(app, focused.as_ref(), windows, visible));
@@ -187,12 +187,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // yet floats by hand when the setup tour or a recalled placement floated it.
                 self.workspaces
                     .settle_restored_float(&window.id, rules.floats());
-                let recalled = self.memory.recalled(&window.id);
+                let recalled = self.memory.recalled(&window.id).cloned();
                 let by_hand = self.workspaces.is_manual_float(&window.id)
                     || (self.workspaces.residency(&window.id).is_none()
                         && !rules.floats()
                         && (self.arranged_float(&window.id)
-                            || recalled.is_some_and(|placement| placement.floating)));
+                            || recalled
+                                .as_ref()
+                                .is_some_and(|placement| placement.floating)));
                 let floating = patch.floats() || by_hand;
                 let cause = if by_hand {
                     FloatCause::Manual
@@ -281,9 +283,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     affinity
                 } else if floating && self.workspaces.floating_workspace_of(&window.id).is_some() {
                     FrozenWindowAffinity::Floating
-                } else if floating && let Some(placement) = recalled {
+                } else if floating && let Some(placement) = recalled.as_ref() {
                     app_owns_window = true;
-                    self.note_placement(&window.id, PlacementSource::Recall, placement.workspace);
+                    let source = if patch.home.is_some() {
+                        PlacementSource::Rule
+                    } else {
+                        PlacementSource::Recall
+                    };
+                    self.note_placement(&window.id, source, placement.workspace);
                     float_home(self, placement.workspace, Some(placement.frame))
                 } else if floating {
                     // Routed only from a managed display holding its center, like a tiled
@@ -398,9 +405,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 } else {
                     app_owns_window = true;
                     app_owns_tiled = true;
-                    recalled.map_or(FrozenWindowAffinity::CurrentDisplay, |placement| {
-                        FrozenWindowAffinity::Inferred(placement.workspace)
-                    })
+                    recalled
+                        .as_ref()
+                        .map_or(FrozenWindowAffinity::CurrentDisplay, |placement| {
+                            FrozenWindowAffinity::Inferred(placement.workspace)
+                        })
                 };
                 self.workspaces.set_rule_pinned(&window.id, patch.pins());
                 affinities.insert(window.id.clone(), affinity);

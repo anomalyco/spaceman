@@ -28,6 +28,7 @@ mod physical_displays;
 mod recent_focus;
 mod reconciliation;
 mod reconnect_unsettled;
+mod relaunch_layout;
 mod reliability;
 mod reported;
 mod residency;

@@ -507,8 +507,40 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .map(|(window, _)| window.clone())
             .collect();
         let fullscreen_before = self.fullscreen_tiles_before(workspace);
+        let recalled_tiles: HashMap<crate::PhysicalWindowId, crate::window_memory::RememberedTile> =
+            scoped_observation
+                .applications
+                .iter()
+                .filter_map(|app| match app {
+                    crate::AppObservation::Complete { windows, .. } => Some(windows),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|window| {
+                    let recalled = self.memory.recalled(&window.id)?;
+                    (recalled.workspace == workspace && !recalled.floating)
+                        .then(|| Some((window.id.clone(), recalled.tile.clone()?)))
+                        .flatten()
+                })
+                .collect();
+        let known_bundles: HashMap<AppInstanceId, String> = if recalled_tiles.is_empty() {
+            HashMap::new()
+        } else {
+            self.workspaces
+                .engine(workspace)
+                .model()
+                .workspace
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let app = &slot.identity_window().app;
+                    Some((app.clone(), self.bundle_id(app)?.to_owned()))
+                })
+                .collect()
+        };
         let engine = self.workspaces.engine_mut(workspace);
         engine.set_non_tab_windows(non_tab_windows);
+        engine.set_recalled_tiles(recalled_tiles, known_bundles);
         let reconciliation = engine
             .accept(ticket, &scoped_observation, &settings)
             .map_err(|error| format!("stale workspace cycle: {error:?}"))?;

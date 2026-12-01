@@ -25,7 +25,7 @@ pub(super) enum Relocate {
     Keep,
     /// Moved from the first display onto the second, same place relative to it.
     Across(crate::Rect, crate::Rect),
-    /// At this position, keeping the window's size.
+    /// At this frame (position and size).
     At(crate::Rect),
 }
 
@@ -610,16 +610,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Park a window that is joining a hidden workspace with its recovery
-    /// frame at `position` (a remembered placement), keeping its current size,
-    /// so showing the workspace brings it back where it was remembered.
+    /// frame at `remembered` (position and size), so showing the workspace
+    /// brings it back at its remembered frame.
     pub(super) fn park_window_at(
         &mut self,
         window: &crate::PhysicalWindowId,
         from: crate::Rect,
-        position: crate::Rect,
+        remembered: crate::Rect,
         outputs: &macos::DisplayOutputs,
     ) -> macos::ApplyOutcome {
-        self.park_window_toward(window, from, Relocate::At(position), outputs)
+        self.park_window_toward(window, from, Relocate::At(remembered), outputs)
     }
 
     fn park_window_toward(
@@ -690,11 +690,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         };
         let original = self.parked.get(window).copied().unwrap_or(recovery_frame);
         let recovery = match relocate {
-            Relocate::At(position) => crate::Rect {
-                x: position.x,
-                y: position.y,
-                ..original
-            },
+            Relocate::At(remembered) => remembered,
             Relocate::Across(from, to)
                 if from != to
                     && (from.contains_center(original)

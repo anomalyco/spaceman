@@ -62,10 +62,12 @@ Placement recall (reboot, fresh start, or app relaunch)     // recover.memory
 │   remembered placements
 │   ├── recall closes early once every placement is claimed or the app quits
 │   ├── exact AXDocument, then exact title, then fuzzy title, then frame (8 px), then size (8 px), then creation order
-│   ├── a placement saved floating floats again at its remembered position, on its workspace's
-│   │   display (a hidden workspace reveals it there too), until Toggle Float tiles it; it keeps
-│   │   the size the app reopened at, even when that differs from the saved size (#560)
-│   ├── route/ignore rules win; disabled/unmanaged workspaces skipped
+│   ├── a tiled placement returns next to its remembered neighbors with its saved split direction
+│   │   and weight when any neighbor is on that workspace, or splits the focused tile when none remain (#785, #825)
+│   ├── a placement saved floating floats again at its remembered position and size, clamped onto
+│   │   its workspace's display (a hidden workspace reveals it there too), until Toggle Float tiles it (#560, #785, #825)
+│   ├── ignore rules skip recall; a route rule picks the workspace while a remembered placement on
+│   │   that same workspace restores its tile position/weight or floating frame there; disabled/unmanaged workspaces skipped
 │   └── apps launched after the startup window open on the active workspace
 ├── An app relaunched mid-session (an update or restart) recalls its placements too: its new
 │   instance appears within 30 s of the old one quitting, or while the old one still owns windows
@@ -153,9 +155,13 @@ See [Recovery](../recovery.md) for the safe manual procedure; never delete `park
   already own windows, route precedence, recall expiry, recall closing when the app quits,
   mid-session launches opening on the active workspace, mid-session relaunches (quit first or
   start first) returning to their workspace, floating placements staying floating
-  (`a_recalled_floating_placement_keeps_the_window_floating`, issue 122), and settle-before-record. Pure tests in
-  `src/window/memory.rs` and `src/journal.rs` cover matching, eviction, diffing, debouncing,
-  rotation, and the doctor summary. None involves a real reboot.
+  (`a_recalled_floating_placement_keeps_the_window_floating`, issue 122), and settle-before-record.
+  `relaunch_layout.rs` and `src/layout_tree/tests/recall.rs` cover 70/30 split ratio restoration
+  (#825), nested 5-app Dwindle relaunch and scrambled startup recall with `route` rules (#785),
+  fallback when remembered neighbors are gone, and floating window size + position restoration
+  clamped to the display. Pure tests in `src/window/memory.rs` and `src/journal.rs` cover
+  matching, legacy `window-memory.json` migration, eviction, diffing, debouncing, rotation, and
+  the doctor summary. None involves a real reboot.
 - Unit, `src/updater/`: manifest decisions (the release service's shared vectors), download URLs
   confined to `anoma.ly/release/spaceman/files/`, size/SHA-256 checks, bundle identity, signature
   and team checks (ad-hoc bundles must fail Anomaly's requirement), the zip holding exactly
@@ -183,9 +189,10 @@ See [Recovery](../recovery.md) for the safe manual procedure; never delete `park
   save their window positions at shutdown, or memory recall after login. On 2026-10-01 apps
   relaunched at Spaceman's off-screen parking edge after a reboot, suggesting they saved parked
   frames; read `spaceman doctor` after the next reboot.
-- Memory restores the workspace and floating state during a recall, not tile position
-  or weight; multi-window apps reopening with identical frames match by `AXDocument` and title
-  first, falling back to creation order only when neither distinguishes them.
+- Recalled tile position and weight anchor to the remembered neighbors on that workspace (falling
+  back to splitting the focused tile when none of those neighbors remain); multi-window apps
+  reopening with identical frames match by `AXDocument` and title first, falling back to creation
+  order only when neither distinguishes them.
 - `ctl restart` exits without relaunching.
 - `doctor` only sees disagreements between the model and the screen. A window that is consistently on
   the wrong workspace looks healthy; its moves are in the journal diffs.

@@ -300,6 +300,28 @@ impl Workspaces {
         output: crate::Rect,
         anchor: Option<crate::SlotId>,
     ) {
+        self.adopt_recalled_tile(
+            window,
+            workspace,
+            mode,
+            output,
+            anchor,
+            None,
+            &std::collections::HashMap::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adopt_recalled_tile(
+        &mut self,
+        window: PhysicalWindowId,
+        workspace: WorkspaceId,
+        mode: crate::config::LayoutMode,
+        output: crate::Rect,
+        anchor: Option<crate::SlotId>,
+        recalled: Option<&crate::window_memory::RememberedTile>,
+        slot_bundles: &std::collections::HashMap<crate::SlotId, &str>,
+    ) {
         if self.workspace_of(&window).is_some() {
             return;
         }
@@ -310,7 +332,7 @@ impl Workspaces {
             id: crate::SlotId(engine.model().next_slot_id),
             binding: crate::BindingState::Bound(window),
         };
-        engine.insert_slot_with(slot, mode, output, anchor);
+        engine.insert_recalled_slot_with(slot, mode, output, anchor, recalled, slot_bundles);
     }
 
     /// Whether `window` shows on every workspace, by hand or by a `pin` rule.
