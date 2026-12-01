@@ -162,7 +162,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.memory
             .bundles
             .insert(app.id.clone(), app.bundle_id.clone());
-        if windows.is_empty() {
+        if windows.is_empty() || self.pending_launch_workspace(&app.bundle_id).is_some() {
             return;
         }
         if self.memory.considered.insert(app.id.clone()) {

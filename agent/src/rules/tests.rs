@@ -587,3 +587,38 @@ fn workspace_launch_round_trips_and_coexists_with_monitor_in_tables_and_inline_a
         assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
     }
 }
+
+#[test]
+fn keep_named_on_main_preserves_monitor_comments_in_tables_and_inline_arrays() {
+    let table_src = concat!(
+        "version = 1\n\n",
+        "[[workspaces]]\n",
+        "workspace = \"D\"\n",
+        "# Docked display note.\n",
+        "monitor = \"secondary\" # trailing monitor note\n",
+    );
+    let mut doc = Doc::parse(table_src);
+    doc.set_monitor(ws("D"), None);
+    let saved = doc.source();
+    assert_eq!(doc.monitor(ws("D")).as_deref(), Some("main"));
+    assert!(saved.contains("# Docked display note."), "{saved}");
+    assert!(saved.contains("# trailing monitor note"), "{saved}");
+    assert!(spaceman::config::Config::parse(&saved).is_ok(), "{saved}");
+
+    let inline_src = concat!(
+        "version = 1\n",
+        "workspaces = [\n",
+        "  # Keep D enabled.\n",
+        "  { workspace = \"D\", monitor = \"secondary\" },\n",
+        "]\n",
+    );
+    let mut inline_doc = Doc::parse(inline_src);
+    inline_doc.set_monitor(ws("D"), None);
+    let inline_saved = inline_doc.source();
+    assert_eq!(inline_doc.monitor(ws("D")).as_deref(), Some("main"));
+    assert!(inline_saved.contains("# Keep D enabled."), "{inline_saved}");
+    assert!(
+        spaceman::config::Config::parse(&inline_saved).is_ok(),
+        "{inline_saved}"
+    );
+}

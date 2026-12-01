@@ -109,8 +109,11 @@ impl Doc {
                 (Some(index), Some(val)) => {
                     if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
                     {
-                        table.insert(field, Value::from(val));
-                        table.fmt();
+                        let is_new = !table.contains_key(field);
+                        set_table_item(table, field, value(val));
+                        if is_new {
+                            table.fmt();
+                        }
                     }
                     None
                 }
@@ -118,16 +121,20 @@ impl Doc {
                     if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
                     {
                         table.remove(field);
-                        table.fmt();
                     }
                     None
                 }
                 (Some(index), None) if keep_named_on_main => {
                     if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
                     {
-                        table.remove(field);
-                        table.insert("monitor", Value::from("main"));
-                        table.fmt();
+                        if field != "monitor" {
+                            table.remove(field);
+                        }
+                        let is_new = !table.contains_key("monitor");
+                        set_table_item(table, "monitor", value("main"));
+                        if is_new {
+                            table.fmt();
+                        }
                     }
                     None
                 }
@@ -188,7 +195,9 @@ impl Doc {
             }
             (Some(index), None) if keep_named_on_main => {
                 if let Some(table) = tables.get_mut(index) {
-                    table.remove(field);
+                    if field != "monitor" {
+                        table.remove(field);
+                    }
                     set_table_item(table, "monitor", value("main"));
                 }
                 None

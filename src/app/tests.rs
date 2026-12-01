@@ -148,6 +148,7 @@ struct FakeBackend {
     /// Raised by the next snapshot: input cancelling a cycle still reading apps.
     cancel_on_snapshot: Option<Arc<AtomicBool>>,
     server_snapshot_unavailable: bool,
+    server_frames_calls: usize,
     running_apps: Option<HashSet<AppInstanceId>>,
     snapshot_count: usize,
     observed_apply_count: usize,
@@ -370,6 +371,7 @@ impl WorkspaceBackend for FakeBackend {
     }
 
     fn window_server_frames(&mut self) -> Option<HashMap<u32, crate::Rect>> {
+        self.server_frames_calls += 1;
         if self.server_snapshot_unavailable {
             return None;
         }

@@ -14,6 +14,8 @@ pub(in crate::app) const LAUNCH_DEBOUNCE: Duration = Duration::from_millis(1500)
 /// How long a workspace-triggered launch routes the app's arriving initial window.
 pub(in crate::app) const LAUNCH_ROUTE_TIMEOUT: Duration = Duration::from_secs(15);
 
+type CachedServerFrames = Option<Option<HashMap<u32, crate::Rect>>>;
+
 #[derive(Clone, Debug)]
 pub(in crate::app) struct PendingLaunch {
     pub(in crate::app) workspace: WorkspaceId,
@@ -36,18 +38,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .is_some_and(|window| self.workspaces.workspace_of_any(window) == Some(workspace));
         let saved_intent = self.workspaces.focus_intent(workspace);
         if !was_focused_on_workspace && let Some(bundle_id) = &launch_bundle {
-            let candidates = self.live_bundle_windows_on(workspace, bundle_id);
+            let mut pre_switch_frames = None;
+            let candidates =
+                self.live_bundle_windows_on(workspace, bundle_id, &mut pre_switch_frames);
             if let Some(first) = candidates.first() {
                 let remembered_matches = self
                     .workspaces
                     .preferred_float_focus(workspace)
-                    .filter(|window| candidates.contains(window))
-                    .or_else(|| {
-                        self.workspaces
-                            .preferred_focus(workspace)
-                            .filter(|window| candidates.contains(window))
-                    })
-                    .is_some();
+                    .or_else(|| self.workspaces.preferred_focus(workspace))
+                    .is_some_and(|window| candidates.contains(&window));
                 if !remembered_matches {
                     self.workspaces.remember_focus(workspace, first);
                 }
@@ -90,13 +89,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         origin: CommandOrigin,
         outputs: &macos::DisplayOutputs,
     ) -> Result<(), String> {
-        let live_on_workspace = self.live_bundle_windows_on(workspace, bundle_id);
+        let mut server_frames: CachedServerFrames = None;
+        let live_on_workspace =
+            self.live_bundle_windows_on(workspace, bundle_id, &mut server_frames);
         if let Some(target) = live_on_workspace.first().cloned() {
-            if let Some(pending) = self
-                .pending_launches
-                .get_mut(&bundle_id.to_ascii_lowercase())
-            {
-                pending.satisfied = true;
+            if self.bundle_holds_route(bundle_id) {
+                self.satisfy_pending_launch(bundle_id);
             }
             let current = self.current_focus();
             if current
@@ -126,7 +124,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(());
         }
 
-        if self.bundle_has_live_window_elsewhere(workspace, bundle_id) {
+        if self.bundle_has_live_window_elsewhere(workspace, bundle_id, &mut server_frames) {
             return Ok(());
         }
 
@@ -169,7 +167,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Some(pending.workspace)
     }
 
-    /// Marks pending launches satisfied once their app owns a tile, and drops expired entries.
+    /// Marks `bundle_id`'s pending launch satisfied once a non-splash window claims it.
+    pub(in crate::app) fn satisfy_pending_launch(&mut self, bundle_id: &str) {
+        if let Some(pending) = self
+            .pending_launches
+            .get_mut(&bundle_id.to_ascii_lowercase())
+        {
+            pending.satisfied = true;
+        }
+    }
+
+    /// Marks pending launches satisfied once their app holds a route, and drops expired entries.
     pub(in crate::app) fn settle_pending_launches(&mut self) {
         if self.pending_launches.is_empty() {
             return;
@@ -197,11 +205,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     fn bundle_holds_route(&self, bundle_id: &str) -> bool {
-        let floats_by_default = crate::defaults::floats_by_default(bundle_id);
         self.memory.bundles.iter().any(|(app, known)| {
-            known.eq_ignore_ascii_case(bundle_id)
-                && (self.workspaces.app_holds_route(app)
-                    || (floats_by_default && self.workspaces.app_owns_windows(app)))
+            known.eq_ignore_ascii_case(bundle_id) && self.workspaces.app_holds_route(app)
         })
     }
 
@@ -209,13 +214,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         workspace: WorkspaceId,
         bundle_id: &str,
+        server_frames: &mut CachedServerFrames,
     ) -> Vec<crate::PhysicalWindowId> {
-        let server_frames = self.backend.window_server_frames();
+        if self.workspaces.windows(workspace).is_empty() {
+            return Vec::new();
+        }
         self.shown_focus_candidates(workspace)
             .into_iter()
             .filter(|window| {
                 self.window_matches_bundle(window, bundle_id)
-                    && self.window_is_alive(window, server_frames.as_ref())
+                    && self.window_is_alive(window, server_frames)
             })
             .collect()
     }
@@ -224,18 +232,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         workspace: WorkspaceId,
         bundle_id: &str,
+        server_frames: &mut CachedServerFrames,
     ) -> bool {
-        let server_frames = self.backend.window_server_frames();
         for other in WorkspaceId::all() {
             if other == workspace || !self.workspaces.is_enabled(other) {
                 continue;
             }
             for window in self.workspaces.windows(other) {
                 if self.window_matches_bundle(&window, bundle_id)
-                    && self.window_is_alive(&window, server_frames.as_ref())
+                    && self.window_is_alive(&window, server_frames)
                 {
                     return true;
                 }
+            }
+        }
+        let scratchpad = self.workspaces.scratchpad();
+        for entry in scratchpad.entries() {
+            if entry.shown_on != Some(workspace)
+                && self.window_matches_bundle(&entry.window, bundle_id)
+                && self.window_is_alive(&entry.window, server_frames)
+            {
+                return true;
             }
         }
         false
@@ -261,9 +278,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     fn window_is_alive(
         &mut self,
         window: &crate::PhysicalWindowId,
-        server_frames: Option<&HashMap<u32, crate::Rect>>,
+        server_frames: &mut CachedServerFrames,
     ) -> bool {
-        let in_server = server_frames.map(|frames| frames.contains_key(&window.window_id));
+        let in_server = server_frames
+            .get_or_insert_with(|| self.backend.window_server_frames())
+            .as_ref()
+            .map(|frames| frames.contains_key(&window.window_id));
         if in_server == Some(false) {
             return false;
         }

@@ -425,6 +425,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         })
                 };
                 self.workspaces.set_rule_pinned(&window.id, patch.pins());
+                if (rules.floats() && self.workspaces.floating_workspace_of(&window.id).is_some())
+                    || self.workspaces.app_holds_route(&app.id)
+                {
+                    self.satisfy_pending_launch(&app.bundle_id);
+                }
                 affinities.insert(window.id.clone(), affinity);
             }
         }
