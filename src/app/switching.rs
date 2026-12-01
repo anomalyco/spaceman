@@ -13,12 +13,16 @@ const REVEAL_REWRITE_INTERVAL: Duration = Duration::from_millis(100);
 use super::commands::{CommandOrigin, WorkspaceFocusOutcome};
 
 mod batch;
+mod launch;
 mod moves;
 mod repeat;
 mod steps;
 mod target;
 
 use batch::BatchStop;
+pub(in crate::app) use launch::PendingLaunch;
+#[cfg(test)]
+pub(in crate::app) use launch::{LAUNCH_DEBOUNCE, LAUNCH_ROUTE_TIMEOUT};
 pub(super) use repeat::RepeatSwitch;
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {

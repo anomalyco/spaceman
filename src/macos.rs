@@ -240,6 +240,33 @@ fn snapshot_in_output_while(
     })
 }
 
+/// Launches or reopens the application identified by `bundle_id` via Launch Services
+/// (`/usr/bin/open -b <bundle_id>`) without blocking the caller or invoking a shell.
+#[must_use]
+pub fn launch_application(bundle_id: &str) -> bool {
+    if crate::config::validate_bundle_id(bundle_id).is_err() {
+        return false;
+    }
+    let spawned = std::process::Command::new("/usr/bin/open")
+        .arg("-b")
+        .arg(bundle_id)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(mut child) => {
+            drop(
+                std::thread::Builder::new()
+                    .name("spaceman-launch".into())
+                    .spawn(move || drop(child.wait())),
+            );
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// When launched as an app bundle, stderr goes nowhere. Redirect it to a
 /// size-capped, owner-only log file so runtime diagnostics survive. Terminal
 /// launches keep stderr on the terminal.

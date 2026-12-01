@@ -1,3 +1,5 @@
+mod launch;
+
 use crate::{AppInstanceId, PhysicalWindowId, Rect};
 
 use super::*;

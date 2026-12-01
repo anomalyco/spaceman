@@ -22,7 +22,7 @@ spaceman config-check "$HOME/Library/Application Support/Spaceman/config.toml"
 
 The complete example is [config.example.toml](../config.example.toml).
 
-`spaceman config set|reset`, `spaceman rules add|remove`, and `spaceman workspaces assign|clear`
+`spaceman config set|reset`, `spaceman rules add|remove`, and `spaceman workspaces assign|clear|launch`
 edit the file in place: they change only the key or entry they name (and remove a table they
 empty), and keep every other comment, key order, and formatting. A comment directly above a key or
 entry they remove goes with it, even when another entry has the same values, while a comment set
@@ -88,7 +88,8 @@ windows = "first"                     # optional, route only: "first" (default) 
 
 [[workspaces]]
 workspace = 9                         # 1 through 10 or "A" through "Z"; unique
-monitor = "main"                      # non-empty selector
+monitor = "main"                      # optional when launch is set; non-empty selector
+launch = "com.tinyspeck.slackmacgap"  # optional when monitor is set; macOS bundle ID
 ```
 
 A rule needs at least one of `bundle_id`, `title` or `title_contains`; every matcher present must
@@ -175,7 +176,7 @@ In Settings › General, **Workspace HUD** picks `Off`, `Icons` or `Layouts`. Wh
 (`Bottom` or `Top`) and a link to Settings › Workspaces, which decides the workspaces each display's
 capsule lists. `spaceman config reset` removes a key that `spaceman config set` accepts, back
 to its default; `settings.workspace_order` is edited in the file instead (see
-[Display Assignments](#display-assignments)).
+[Display Assignments and Launch on Switch](#display-assignments-and-launch-on-switch)).
 
 ## Trackpad Swipe
 
@@ -724,7 +725,7 @@ the arrangement it should return to. Closing every window leaves the previous me
 Memory is advisory: an unreadable or invalid file is logged and ignored. It holds up to 32 windows for
 each of 128 applications, evicting the least recently changed application.
 
-## Display Assignments
+## Display Assignments and Launch on Switch
 
 Defaults assign workspaces 1-5 to `main` and 6-10 to `secondary`. `monitor` accepts:
 
@@ -756,7 +757,24 @@ from (`Default: Studio Display 1`); a row already on its default says nothing, i
 saved by the UUID of the display that is also Secondary. A saved display that is unplugged
 keeps a `Disconnected displays` card so its assignment is never lost.
 
-Named workspaces are opt-in: reference a letter in a route or `[[workspaces]]` entry to enable it.
+`launch` is an optional macOS bundle identifier on any `[[workspaces]]` entry (`monitor` may be
+omitted when `launch` is set). Pressing that workspace's switch shortcut (`Option+1`…`Option+0`,
+`Option+A`…`Option+Z`, a `[shortcuts.bindings]` `switch` chord, or `spaceman ctl switch <ws>`)
+switches immediately: if the app has a live window on that workspace, Spaceman focuses it
+(repeating the shortcut while already focused on that workspace still cycles its tiles); if the
+app has no live windows anywhere, Spaceman opens it by bundle identifier (`open -b`), debounces
+repeat presses for 1.5 seconds, and routes its arriving initial window onto that workspace even
+without a separate `[[rules]]` entry; if the app already has a window on another workspace,
+Spaceman stays on the target workspace without opening a duplicate window. Pick or clear an app
+per workspace in **Settings › Workspaces**, or from the CLI:
+
+```sh
+spaceman workspaces launch 2 com.tinyspeck.slackmacgap
+spaceman workspaces launch 2 --clear
+```
+
+Named workspaces are opt-in: reference a letter in a route or `[[workspaces]]` entry (`monitor`
+or `launch`) to enable it.
 They default to `main`. An enabled letter registers `Option+letter` to switch and
 `Option+Shift+letter` to move the focused window there. The named workspace shortcut takes
 precedence over a built-in letter shortcut when they overlap. A named workspace still referenced by
@@ -791,7 +809,7 @@ normal recovery data.
 ## Applying Changes
 
 Edits saved in Spaceman Settings or in an external editor take effect automatically: rule changes,
-workspace display assignments, `settings.hud`, `settings.hud_style`,
+workspace display assignments and `launch` apps, `settings.hud`, `settings.hud_style`,
 `settings.hud_position`, `settings.mouse_follows_focus`, `settings.trackpad_swipe`,
 `settings.trackpad_swipe_threshold`, `settings.trackpad_swipe_suppress_scroll`, `settings.workspace_order`, `settings.gaps`, `settings.single_window_max_width`, and
 `settings.single_window_max_height` reload without restarting (Settings › Layout retiles at once; an

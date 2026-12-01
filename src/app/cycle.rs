@@ -345,6 +345,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.record_window_memory(server_frames, &observation);
         self.prune_float_frames();
+        self.settle_pending_launches();
         // Creation can wake the worker before CG orders the window on screen.
         // Only a recent create/activation on the main thread enables retries.
         let missing_frontmost_window = frontmost.clone().filter(|app| {

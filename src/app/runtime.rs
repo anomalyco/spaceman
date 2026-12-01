@@ -1,4 +1,3 @@
-use super::switching::RepeatSwitch;
 use super::*;
 
 mod debug;
@@ -93,6 +92,8 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// The setup tour's arrangement: where it sends unowned windows, and how to undo it.
     pub(super) arranging: super::arrange::ArrangeState,
     pub(super) space_transition: space_transition::SpaceTransitionState,
+    /// Workspace-switch launches awaiting their initial window or debounce expiry.
+    pub(super) pending_launches: HashMap<String, switching::PendingLaunch>,
 }
 
 impl WorkspaceRuntime<MacWorkspaceBackend> {
@@ -258,15 +259,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 Ok(status)
             }
             WorkerAction::SwitchWorkspace(workspace) => {
-                let status = self.switch_with(
-                    workspace,
-                    outputs.clone(),
-                    cancelled,
-                    RepeatSwitch::CycleFocus,
-                    origin,
-                )?;
-                self.note_workspace_choice(workspace, &outputs);
-                Ok(status)
+                self.switch_workspace(workspace, outputs, cancelled, origin)
             }
             // A menu-bar or HUD click on the workspace already up re-focuses it;
             // clicking it again must not jump to another window.
@@ -419,6 +412,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             last_tab_detach_handoff: None,
             arranging: super::arrange::ArrangeState::default(),
             space_transition: space_transition::SpaceTransitionState::default(),
+            pending_launches: HashMap::new(),
         }
     }
 

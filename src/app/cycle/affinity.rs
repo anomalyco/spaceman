@@ -171,7 +171,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // non-resizable (an attached window-modal sheet), and a tile rule tiles it
                 // whatever it looks like: user rule ⊕ built-in default ⊕ window traits.
                 let tiled = self.workspaces.workspace_of(&window.id).is_some();
-                let rules = self.config.patch(&app.bundle_id, window);
+                let launch_patch = self.pending_launch_workspace(&app.bundle_id).map_or(
+                    DispositionPatch::NONE,
+                    |target| DispositionPatch {
+                        management: None,
+                        home: Some(target),
+                    },
+                );
+                let rules = self.config.patch(&app.bundle_id, window).over(launch_patch);
                 let patch = rules.over(DispositionPatch::traits(window.resizable, tiled));
                 if patch.is_ignored() {
                     if let Some(owner) = self.workspaces.workspace_of_any(&window.id) {

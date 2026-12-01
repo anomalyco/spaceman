@@ -14,7 +14,7 @@ pub(crate) fn root_usage(executable: &str) -> String {
         "Configuration commands:".into(),
         format!("  {executable} config <path|show|get|set|reset|check> ..."),
         format!("  {executable} rules <list|add|remove> ..."),
-        format!("  {executable} workspaces <list|assign|clear> ..."),
+        format!("  {executable} workspaces <list|assign|launch|clear> ..."),
         format!("  {executable} config-check <config.toml>"),
     ];
     #[cfg(target_os = "macos")]
@@ -58,7 +58,7 @@ pub(crate) fn root(executable: &str) -> String {
         "Configuration:".into(),
         "  config <subcommand>        Inspect, validate, and edit config.toml atomically".into(),
         "  rules <subcommand>         List, add, and remove ordered window rules".into(),
-        "  workspaces <subcommand>    List, assign, and clear workspace monitor routes".into(),
+        "  workspaces <subcommand>    List, assign, launch, and clear workspace settings".into(),
         "  config-check <path>        Validate a config.toml file".into(),
     ];
     #[cfg(target_os = "macos")]
@@ -243,18 +243,20 @@ pub(crate) fn rules_help(executable: &str) -> String {
 
 pub(crate) fn workspaces_help(executable: &str) -> String {
     [
-        "Manage workspace-to-display monitor assignments in config.toml.",
+        "Manage workspace monitor assignments and launch apps in config.toml.",
         "",
         "Usage:",
         &format!("  {executable} workspaces list [--json]"),
         &format!(
             "  {executable} workspaces assign <ws> <main|secondary|display-name-or-uuid> [--json]"
         ),
+        &format!("  {executable} workspaces launch <ws> (<bundle-id> | --clear) [--json]"),
         &format!("  {executable} workspaces clear <ws> [--json]"),
         "",
         "Notes:",
         "  - Workspaces 1-5 default to 'main'; workspaces 6-10 default to 'secondary'.",
         "  - Named workspaces A-Z are opt-in and default to 'main'.",
+        "  - 'launch' opens <bundle-id> when switching to <ws> if the app has no open windows.",
         "  - Use 'spaceman displays' to inspect display names and UUIDs.",
     ]
     .join("\n")

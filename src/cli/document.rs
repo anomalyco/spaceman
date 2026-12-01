@@ -398,7 +398,10 @@ pub(crate) struct RuleDoc {
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceDoc {
     pub workspace: WorkspaceId,
-    pub monitor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -621,7 +624,14 @@ impl ConfigDoc {
         self.workspaces
             .iter()
             .find(|entry| entry.workspace == workspace)
-            .map(|entry| entry.monitor.as_str())
+            .and_then(|entry| entry.monitor.as_deref())
+    }
+
+    pub(crate) fn workspace_launch(&self, workspace: WorkspaceId) -> Option<&str> {
+        self.workspaces
+            .iter()
+            .find(|entry| entry.workspace == workspace)
+            .and_then(|entry| entry.launch.as_deref())
     }
 
     pub(crate) fn active_workspaces(&self) -> Vec<WorkspaceId> {

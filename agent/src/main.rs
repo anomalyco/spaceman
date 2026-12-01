@@ -49,6 +49,8 @@ pub enum Menu {
     Rule(usize, PointerPress),
     /// A built-in float's choices, by its place in `spaceman::defaults::FLOATING_BUNDLES`.
     Default(usize),
+    /// Pick an app to launch when switching to this workspace.
+    Launch(spaceman::WorkspaceId),
 }
 
 pub struct Ui {
@@ -405,6 +407,11 @@ impl Ui {
         for rule in self.doc.rules() {
             if let Some(bundle_id) = &rule.bundle_id {
                 self.apps.get(bundle_id);
+            }
+        }
+        for workspace in spaceman::WorkspaceId::all() {
+            if let Some(bundle_id) = self.doc.launch(workspace) {
+                self.apps.get(&bundle_id);
             }
         }
         for bundle_id in &self.default_floats {

@@ -104,11 +104,17 @@ bundle_id = "ai.opencode.desktop"
 action = "route"
 workspace = "D"
 
-# Workspace assignments are optional. monitor accepts "main", "secondary", a
-# display UUID, or an exact display name from `spaceman displays`.
+# Workspace entries are optional and set monitor, launch, or both.
+# monitor accepts "main", "secondary", a display UUID, or an exact display name
+# from `spaceman displays`. launch accepts a macOS bundle ID: switching to that
+# workspace focuses its window there or opens the app when it has no windows.
 [[workspaces]]
 workspace = 9
 monitor = "main"
+
+[[workspaces]]
+workspace = 2
+launch = "com.tinyspeck.slackmacgap"
 
 [[workspaces]]
 workspace = "D"

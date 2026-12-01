@@ -161,6 +161,10 @@ pub(super) trait WorkspaceBackend {
     }
     /// Presses the app's "Move Tab to New Window" for its focused `window`.
     fn detach_tab(&mut self, window: &crate::PhysicalWindowId) -> macos::TabDetachResult;
+    /// Launches or reopens the macOS application with `bundle_id` without blocking.
+    fn launch_application(&mut self, _bundle_id: &str) -> bool {
+        false
+    }
     fn pointer_location(&mut self) -> Option<(i32, i32)> {
         None
     }
@@ -394,6 +398,10 @@ impl WorkspaceBackend for MacWorkspaceBackend {
 
     fn detach_tab(&mut self, window: &crate::PhysicalWindowId) -> macos::TabDetachResult {
         macos::detach_tab(window)
+    }
+
+    fn launch_application(&mut self, bundle_id: &str) -> bool {
+        macos::launch_application(bundle_id)
     }
 
     fn pointer_location(&mut self) -> Option<(i32, i32)> {

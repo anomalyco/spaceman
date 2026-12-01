@@ -436,7 +436,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .is_some_and(|started| now.saturating_duration_since(started) < RECALL_WINDOW);
         let returning = self.memory.memory.returns(&app.bundle_id);
         let restoring = self.restores_arrangement(&app.bundle_id, presented);
-        if !(startup || returning || restoring || self.relaunched(app)) {
+        if !(startup || returning || restoring || self.relaunched(app))
+            || self.pending_launch_workspace(&app.bundle_id).is_some()
+        {
             return;
         }
         if self.workspaces.app_owns_windows(&app.id) {

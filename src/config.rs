@@ -64,6 +64,7 @@ pub struct Config {
     labs: LabsConfig,
     rules: Vec<WindowRule>,
     workspace_monitors: Vec<(WorkspaceId, DisplaySelector)>,
+    workspace_launches: Vec<(WorkspaceId, String)>,
     workspace_order: Vec<WorkspaceId>,
     shortcuts: Shortcuts,
 }
@@ -249,7 +250,33 @@ struct RawWindowRule {
 #[serde(deny_unknown_fields)]
 struct RawWorkspace {
     workspace: WorkspaceId,
-    monitor: String,
+    monitor: Option<String>,
+    launch: Option<String>,
+}
+
+/// Checks that `bundle_id` is a safe reverse-DNS macOS bundle identifier.
+pub fn validate_bundle_id(bundle_id: &str) -> Result<(), String> {
+    if bundle_id.trim().is_empty() {
+        return Err("cannot be empty".into());
+    }
+    let valid = bundle_id.len() <= 255
+        && bundle_id
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric())
+        && bundle_id.contains('.')
+        && bundle_id.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        });
+    if !valid {
+        return Err(format!(
+            "must be a valid bundle identifier (for example \"com.apple.mail\"), got {bundle_id:?}"
+        ));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -301,19 +328,28 @@ impl Config {
                 every_window: rule.windows == Some(RouteWindows::All),
             });
         }
+        let mut seen_workspaces = HashSet::with_capacity(raw.workspaces.len());
         let mut workspace_monitors = Vec::with_capacity(raw.workspaces.len());
+        let mut workspace_launches = Vec::new();
         for workspace in raw.workspaces {
             let id = workspace.workspace;
-            if workspace.monitor.trim().is_empty() {
-                return Err(format!("workspace {id} monitor cannot be empty"));
+            if !seen_workspaces.insert(id) {
+                return Err(format!("workspace {id} is configured more than once"));
             }
-            if workspace_monitors
-                .iter()
-                .any(|(existing, _)| *existing == id)
-            {
-                return Err(format!("workspace {} is configured more than once", id));
+            if workspace.monitor.is_none() && workspace.launch.is_none() {
+                return Err(format!("workspace {id} must specify monitor or launch"));
             }
-            workspace_monitors.push((id, DisplaySelector::parse(&workspace.monitor)));
+            if let Some(monitor) = workspace.monitor {
+                if monitor.trim().is_empty() {
+                    return Err(format!("workspace {id} monitor cannot be empty"));
+                }
+                workspace_monitors.push((id, DisplaySelector::parse(&monitor)));
+            }
+            if let Some(launch) = workspace.launch {
+                validate_bundle_id(&launch)
+                    .map_err(|reason| format!("workspace {id} launch {reason}"))?;
+                workspace_launches.push((id, launch));
+            }
         }
         for (index, workspace) in raw.settings.workspace_order.iter().enumerate() {
             if raw.settings.workspace_order[..index].contains(workspace) {
@@ -343,6 +379,7 @@ impl Config {
             labs: raw.labs,
             rules,
             workspace_monitors,
+            workspace_launches,
             workspace_order: raw.settings.workspace_order,
             shortcuts,
         })
@@ -565,9 +602,21 @@ impl Config {
         }
     }
 
+    /// The macOS application bundle identifier configured to launch when switching to
+    /// `workspace` while it has no open windows (`[[workspaces]] launch = "..."`).
+    #[must_use]
+    pub fn workspace_launch(&self, workspace: WorkspaceId) -> Option<&str> {
+        self.workspace_launches
+            .iter()
+            .find(|(existing, _)| *existing == workspace)
+            .map(|(_, bundle_id)| bundle_id.as_str())
+    }
+
     pub fn set_workspace_monitor(&mut self, workspace: WorkspaceId, selector: DisplaySelector) {
         let should_clear = selector == Workspaces::default_assignment(workspace)
-            && (workspace.number().is_some() || self.has_workspace_route(workspace));
+            && (workspace.number().is_some()
+                || self.has_workspace_route(workspace)
+                || self.workspace_launch(workspace).is_some());
         if should_clear {
             self.workspace_monitors
                 .retain(|(existing, _)| *existing != workspace);
@@ -594,6 +643,17 @@ impl Config {
         self.workspace_monitors
             .iter()
             .map(|(workspace, _)| *workspace)
+            .chain(
+                self.workspace_launches
+                    .iter()
+                    .map(|(workspace, _)| *workspace)
+                    .filter(|workspace| {
+                        !self
+                            .workspace_monitors
+                            .iter()
+                            .any(|(existing, _)| existing == workspace)
+                    }),
+            )
             .chain(self.rules.iter().filter_map(|rule| match rule.action {
                 WindowDisposition::Route(workspace) => Some(workspace),
                 _ => None,

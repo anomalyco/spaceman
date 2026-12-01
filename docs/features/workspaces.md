@@ -30,7 +30,14 @@ Switch workspace                                           // ws.switch
     │   frame in Fullscreen Layout
     ├── Focus on another display's workspace -> only brings focus back; the press after that cycles.
     │   The workspace it left stays on screen and remembers its focused window (tile or float)
-    └── Menu bar or HUD click on the active workspace -> never cycles, keeps the current focus
+    ├── Menu bar or HUD click on the active workspace -> never cycles, keeps the current focus
+    └── [[workspaces]] launch = "<bundle_id>" (Settings › Workspaces / spaceman workspaces launch)
+        -> on Option+<ws>, a `switch` chord, or `ctl switch <ws>`, focuses that app's live window
+           on the target workspace (repeat presses on that workspace still cycle tiles); when the
+           app has 0 live windows anywhere, opens it via Launch Services (`open -b`, no shell),
+           debounces repeats for 1.5 s, and routes its arriving initial window (15 s) to that
+           workspace ahead of recall even without a `route` rule; when open on another workspace,
+           stays on the target workspace without launching (#823)
 
 Swipe                                                      // ws.swipe
 ├── Three-finger swipe left/right -> next/previous workspace in the menu section of the display
@@ -662,7 +669,14 @@ on the same letter.
   (`numbered_move_stale_report.rs`, issue 397); no follow after closing all of the frontmost
   app's windows (`close_all_frontmost.rs`,
   `frontmost_app_whose_windows_all_closed_does_not_pull_a_switch`, issue 516); and pointer
-  follow for `move-tab --follow` (issue 417), an accepted frame (issue 418) and a held right button (issue 422). Unit,
+  follow for `move-tab --follow` (issue 417), an accepted frame (issue 418) and a held right button (issue 422).
+- Workspace launch on switch (#823): Unit (FakeBackend), `src/app/tests/launch_switch.rs`:
+  `switch_launches_closed_app_debounces_repeats_and_routes_arriving_window`,
+  `switch_focuses_live_app_on_target_workspace_without_launching_and_still_cycles_on_repeat`,
+  `switch_does_not_launch_or_steal_when_app_is_already_open_on_another_workspace`, and
+  `named_workspace_enabled_solely_by_launch_switches_relaunches_after_debounce_and_beats_recall`;
+  config, `src/config/tests/launch.rs`; CLI, `src/cli/tests/workspaces.rs`; Settings,
+  `agent/src/rules/tests.rs` and `agent/src/panes/workspaces/tests.rs`. Unit,
   `src/workspace/display_map.rs` and `src/app/focus/tests.rs`: the display records and the
   focus automaton on their own.
 - Unit (FakeBackend), `src/app/tests/reconnect_unsettled.rs`: a tile whose display disconnects

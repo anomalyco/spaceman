@@ -115,7 +115,7 @@ impl Pane {
             Pane::General => general::pane(ui, p),
             Pane::Layout => layout::pane(ui, p),
             Pane::Rules => map::pane(ui, p, layer),
-            Pane::Workspaces => workspaces::pane(ui, p),
+            Pane::Workspaces => workspaces::pane(ui, p, layer),
             Pane::Shortcuts => shortcuts::pane(ui, p),
             Pane::Activity => activity::pane(ui, p),
             Pane::Labs => labs::pane(ui, p),
@@ -254,6 +254,17 @@ pub(crate) const SCENES: &[Scene] = &[
         });
     }),
     ("workspaces", |ui| reset_fixture(ui, Pane::Workspaces)),
+    ("workspaces-launch", |ui| {
+        reset_fixture(ui, Pane::Workspaces);
+        ui.edit(|doc| {
+            doc.set_launch(spaceman::WorkspaceId::ONE, Some("com.brave.Browser"));
+            doc.set_launch(
+                spaceman::WorkspaceId::TWO,
+                Some("com.tinyspeck.slackmacgap"),
+            );
+        });
+        ui.open_launch_menu(spaceman::WorkspaceId::FOUR);
+    }),
     // A third monitor: workspace 9 assigned to it, its segment in every row's picker.
     ("workspaces-three-displays", |ui| {
         reset_fixture(ui, Pane::Workspaces);
