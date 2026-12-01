@@ -876,3 +876,68 @@ fn undo_arrangement_and_hand_slot_to_clear_departed_snapshots() {
     swipe_back_all(&mut rig, true);
     assert_eq!(rig.rt.backend.frames[&rig.a1], FULL_LEFT);
 }
+
+#[test]
+fn returning_windows_seen_mid_swipe_beside_departing_tile_keep_saved_layout() {
+    // #842: a cycle runs before the return swipe's hold starts, while the
+    // returning windows are already on screen and the departing desktop's
+    // tile is still there. The saved layout must survive to the settled pass.
+    let mut rig = setup_826();
+    let displays = builtin_display();
+    let cancelled = AtomicBool::new(false);
+    let initial_layout = rig.rt.workspaces.engine(WorkspaceId::ONE).layout().clone();
+    let initial_slots = rig
+        .rt
+        .workspaces
+        .engine(WorkspaceId::ONE)
+        .model()
+        .workspace
+        .slots
+        .clone();
+
+    swipe_to_c1(&mut rig, true);
+    for _ in 0..3 {
+        rig.rt.backend.advance(Duration::from_secs(1));
+        rig.rt.cycle(displays.clone(), &cancelled).unwrap();
+    }
+
+    let (a1_f, a2_f, b1_f, c1_f) = (
+        rig.rt.backend.frames[&rig.a1],
+        rig.rt.backend.frames[&rig.a2],
+        rig.rt.backend.frames[&rig.b1],
+        rig.rt.backend.frames[&rig.c1],
+    );
+    for win in [&rig.a1, &rig.a2, &rig.b1] {
+        rig.rt.backend.ordered_out.remove(&win.window_id);
+    }
+    rig.rt.backend.observation = Some(observe(vec![
+        app_obs("com.example.AppB", &rig.b1.app, None, &[(&rig.b1, b1_f)]),
+        app_obs(
+            "com.example.AppA",
+            &rig.a1.app,
+            None,
+            &[(&rig.a2, a2_f), (&rig.a1, a1_f)],
+        ),
+        app_obs(
+            "com.example.AppC",
+            &rig.c1.app,
+            Some(&rig.c1),
+            &[(&rig.c1, c1_f)],
+        ),
+    ]));
+    let mid_swipe = rig.rt.cycle(displays.clone(), &cancelled).unwrap();
+    assert!(mid_swipe.space_hold_until.is_none());
+
+    swipe_back_all(&mut rig, true);
+    for _ in 0..5 {
+        rig.rt.backend.advance(Duration::from_secs(1));
+        rig.rt.cycle(displays.clone(), &cancelled).unwrap();
+    }
+
+    assert_eq!(rig.rt.backend.frames[&rig.a1], UPPER_LEFT);
+    assert_eq!(rig.rt.backend.frames[&rig.a2], LOWER_LEFT);
+    assert_eq!(rig.rt.backend.frames[&rig.b1], FULL_RIGHT);
+    let engine = rig.rt.workspaces.engine(WorkspaceId::ONE);
+    assert_eq!(engine.layout(), &initial_layout);
+    assert_eq!(engine.model().workspace.slots, initial_slots);
+}

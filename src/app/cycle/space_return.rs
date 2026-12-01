@@ -266,6 +266,37 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(None);
         }
         let workspace = resolved.workspace;
+        // A desktop swipe shows the returning windows before the tiles of the
+        // desktop being left go off screen, and a cycle can run then before
+        // the swipe's hold starts. That mix is not a changed window set: keep
+        // the saved layout for the settled pass instead of discarding it and
+        // tiling the returning windows afresh in observation order (#842).
+        let departing_on_screen = self
+            .workspaces
+            .engine(workspace)
+            .model()
+            .workspace
+            .slots
+            .iter()
+            .any(|slot| {
+                let existing = slot.identity_window();
+                !matching
+                    .iter()
+                    .any(|snapshot| snapshot.windows.contains(existing))
+                    && !self.parked.contains_key(existing)
+                    && (observed_here.contains(existing)
+                        || onscreen_frames
+                            .is_some_and(|onscreen| onscreen.contains_key(&existing.window_id)))
+            });
+        if departing_on_screen {
+            self.space_transition
+                .departed_layouts
+                .by_target
+                .entry(key)
+                .or_default()
+                .extend(matching);
+            return Ok(None);
+        }
         let slide_settled = self.space_slide_just_settled();
         let Ok([snapshot]) = <[DepartedSpaceSnapshot; 1]>::try_from(matching) else {
             log_event!(
