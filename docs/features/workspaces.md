@@ -341,8 +341,9 @@ Where a new window goes (first match wins)                 // ws.adoption
 │   -> remembered workspace, matched by AXDocument, title, frame, size, then creation order
 │   (a tiled placement restores its split position and weight next to remembered neighbors when
 │   present, #785, #825; floating if matched by a float rule, dialog/non-resizable without a tile
-│   rule, or remembered as floating, moving to its remembered position and size clamped onto that
-│   workspace's display); a claimed window whose first park to a hidden workspace fails keeps its
+│   rule, or remembered as floating, moving to its remembered position — and saved size when
+│   resizable, keeping its own size when fixed-size — clamped onto that workspace's display); a
+│   claimed window whose first park to a hidden workspace fails keeps its
 │   claim and is parked there again next cycle, a float at its remembered frame (#689)
 ├── float / pin rule, built-in float, dialog / non-resizable (no tile rule) -> floating on the
 │   active workspace under the window's center (unless a route rule above sends it

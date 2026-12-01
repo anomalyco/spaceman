@@ -1,10 +1,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
+    config::DispositionPatch,
     journal::{CORRECTION_WINDOW, PlacementSource},
     window_memory::{
-        MAX_DOCUMENT_LEN, MAX_TITLE_LEN, RememberedWindow, WindowCandidate, WindowMemory,
-        same_placement_list, same_window_list,
+        MAX_BUNDLE_ID_LEN, MAX_DOCUMENT_LEN, MAX_TITLE_LEN, RememberedWindow, WindowCandidate,
+        WindowMemory, same_placement_list, same_window_list,
     },
 };
 
@@ -173,7 +174,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         };
         let mut app_has_window =
             self.workspaces.app_owns_windows(&app.id) || !recall.claimed.is_empty();
+        let mut app_has_tiled = self.workspaces.app_holds_route(&app.id)
+            || recall.claimed.values().any(|claimed| !claimed.floating);
         let mut required_workspace = HashMap::new();
+        let mut fixed_size_floats = HashSet::new();
         let mut candidates = Vec::new();
         for window in windows {
             if recall.claimed.contains_key(&window.id)
@@ -193,16 +197,29 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if !on_managed_display {
                 continue;
             }
-            let patch = self.config.patch(&app.bundle_id, window);
+            let rules = self.config.patch(&app.bundle_id, window);
+            let patch = rules.over(DispositionPatch::traits(window.resizable, false));
             if patch.is_ignored() {
                 continue;
             }
-            if let Some(target) = patch.home
-                && (!app_has_window || self.config.routes_every_window(&app.bundle_id, window))
-            {
+            let fixed_size_float = !rules.floats() && patch.floats();
+            if fixed_size_float {
+                fixed_size_floats.insert(window.id.clone());
+            }
+            let floats = patch.floats();
+            let routes_all = self.config.routes_every_window(&app.bundle_id, window);
+            let routed = if floats {
+                !app_has_window || routes_all
+            } else {
+                !app_has_tiled || routes_all
+            };
+            if let Some(target) = patch.home.filter(|_| routed) {
                 required_workspace.insert(window.id.clone(), target);
             }
             app_has_window = true;
+            if !floats {
+                app_has_tiled = true;
+            }
             candidates.push(WindowCandidate {
                 id: window.id.clone(),
                 frame: window.frame,
@@ -215,9 +232,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let assignments =
             crate::window_memory::assign_with(&recall.remaining, &candidates, |cand, entry| {
-                required_workspace
-                    .get(&cand.id)
-                    .is_none_or(|&target| entry.workspace == target)
+                (!fixed_size_floats.contains(&cand.id) || entry.floating)
+                    && required_workspace
+                        .get(&cand.id)
+                        .is_none_or(|&target| entry.workspace == target)
             });
         let mut claimed_windows = HashSet::new();
         let mut claimed_indices = Vec::new();
@@ -253,7 +271,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         // Each window routed by a rule to a different workspace than memory held
         // displaces one remembered placement, so the rule override does not leave
-        // the recall open to expire as an anomaly.
+        // the recall open to expire as an anomaly. A fixed-size splash never
+        // displaces a tiled placement.
         for cand in &candidates {
             if claimed_windows.contains(&cand.id) {
                 continue;
@@ -261,8 +280,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let Some(&routed) = required_workspace.get(&cand.id) else {
                 continue;
             };
+            let is_fixed_splash = fixed_size_floats.contains(&cand.id);
             if let Some(displaced) = (0..recall.remaining.len()).find(|idx| {
-                !claimed_indices.contains(idx) && recall.remaining[*idx].workspace != routed
+                !claimed_indices.contains(idx)
+                    && recall.remaining[*idx].workspace != routed
+                    && (!is_fixed_splash || recall.remaining[*idx].floating)
             }) {
                 claimed_indices.push(displaced);
             }
@@ -702,5 +724,5 @@ fn normalize_arc(raw: Option<&Arc<str>>, max_chars: usize) -> Option<Arc<str>> {
 /// Pooling them under one placement-memory key would make unrelated programs recall
 /// each other's workspaces as relaunches.
 fn is_rememberable_bundle_id(bundle_id: &str) -> bool {
-    !bundle_id.is_empty() && bundle_id != "unknown"
+    !bundle_id.is_empty() && bundle_id.len() <= MAX_BUNDLE_ID_LEN && bundle_id != "unknown"
 }

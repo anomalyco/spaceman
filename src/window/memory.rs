@@ -49,7 +49,8 @@ use fuzzy::{
 pub const MAX_APPS: usize = 128;
 /// Windows remembered per application.
 pub const MAX_WINDOWS_PER_APP: usize = 32;
-const MAX_BUNDLE_ID_LEN: usize = 255;
+/// Maximum UTF-8 byte length stored for an application bundle identifier.
+pub const MAX_BUNDLE_ID_LEN: usize = 255;
 /// Maximum length (in Unicode scalar values) stored for a window's `AXDocument`.
 pub const MAX_DOCUMENT_LEN: usize = 1024;
 /// Maximum length (in Unicode scalar values) stored for a window's title.
@@ -186,7 +187,12 @@ impl RememberedWindow {
     }
 
     fn normalize(&mut self) {
-        if self.floating {
+        if self.floating
+            || self
+                .tile
+                .as_ref()
+                .is_some_and(|tile| tile.validate("normalized").is_err())
+        {
             self.tile = None;
         }
         self.document = self.document.as_deref().and_then(normalize_document);

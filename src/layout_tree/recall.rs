@@ -7,8 +7,8 @@ use super::{Child, LayoutTree, Node, collect_slots};
 use crate::{
     Axis, SlotId,
     window_memory::{
-        MAX_BRANCH_BUNDLES, MAX_SPLIT_DEPTH, MAX_SPLIT_SIBLINGS, RememberedBranch, RememberedSplit,
-        RememberedTile, SHARE_BPS_TOTAL,
+        MAX_BRANCH_BUNDLES, MAX_BUNDLE_ID_LEN, MAX_SPLIT_DEPTH, MAX_SPLIT_SIBLINGS,
+        RememberedBranch, RememberedSplit, RememberedTile, SHARE_BPS_TOTAL,
     },
 };
 
@@ -124,7 +124,7 @@ fn bundles_in_node(node: &Node, slot_bundles: &HashMap<SlotId, &str>) -> Vec<Str
         let Some(&bundle) = slot_bundles.get(&leaf) else {
             continue;
         };
-        if bundle.is_empty() || bundle == "unknown" {
+        if bundle.is_empty() || bundle.len() > MAX_BUNDLE_ID_LEN || bundle == "unknown" {
             continue;
         }
         if !bundles.iter().any(|existing| existing == bundle) {
@@ -375,14 +375,12 @@ fn classify_children(
         .filter(|(_, is_matched)| **is_matched)
         .map(|(branch, _)| u32::from(branch.share_bps))
         .sum();
-    let s_matched =
-        (s_before + s_after).max(u32::from(SHARE_BPS_TOTAL.saturating_sub(step.share_bps)).max(1));
-    let s_exact = if s_before + s_after > 0 {
+    let s_matched = if s_before + s_after > 0 {
         s_before + s_after
     } else {
-        s_matched
+        u32::from(SHARE_BPS_TOTAL.saturating_sub(step.share_bps)).max(1)
     };
-    (insert_at, w_matched.max(1), s_exact)
+    (insert_at, w_matched.max(1), s_matched)
 }
 
 fn side_for_subtree(
@@ -402,21 +400,16 @@ fn side_for_subtree(
         .filter(|branch| node_matches_branch(subtree, branch, slot_bundles))
         .map(|branch| u32::from(branch.share_bps))
         .sum();
-    if after_bps > 0 && before_bps == 0 {
+    if after_bps > before_bps {
         (true, after_bps)
-    } else if before_bps > 0 && after_bps == 0 {
+    } else if before_bps > 0 {
         (false, before_bps)
-    } else if after_bps > before_bps {
-        (true, after_bps)
     } else {
-        let fallback = step
-            .before
-            .first()
-            .or_else(|| step.after.first())
-            .map_or(u32::from(SHARE_BPS_TOTAL - step.share_bps), |b| {
-                u32::from(b.share_bps)
-            });
-        (false, before_bps.max(fallback).max(1))
+        let fallback = step.before.first().or_else(|| step.after.first()).map_or(
+            u32::from(SHARE_BPS_TOTAL.saturating_sub(step.share_bps)),
+            |b| u32::from(b.share_bps),
+        );
+        (false, fallback.max(1))
     }
 }
 

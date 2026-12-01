@@ -26,7 +26,8 @@ pub(super) struct FloatHome {
     pub(super) window: crate::PhysicalWindowId,
     pub(super) workspace: WorkspaceId,
     pub(super) observed: crate::Rect,
-    /// Where a recalled placement had it.
+    pub(super) resizable: bool,
+    /// Where a recalled floating placement had it.
     pub(super) remembered: Option<crate::Rect>,
 }
 
@@ -216,6 +217,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         window: window.id.clone(),
                         workspace: target,
                         observed: window.frame,
+                        resizable: window.resizable,
                         remembered: frame,
                     });
                     FrozenWindowAffinity::Floating
@@ -291,7 +293,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         PlacementSource::Recall
                     };
                     self.note_placement(&window.id, source, placement.workspace);
-                    float_home(self, placement.workspace, Some(placement.frame))
+                    float_home(
+                        self,
+                        placement.workspace,
+                        placement.floating.then_some(placement.frame),
+                    )
                 } else if floating {
                     // Routed only from a managed display holding its center, like a tiled
                     // route: a window centered between displays stays unmanaged (#730).

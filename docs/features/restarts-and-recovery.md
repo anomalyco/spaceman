@@ -64,8 +64,9 @@ Placement recall (reboot, fresh start, or app relaunch)     // recover.memory
 │   ├── exact AXDocument, then exact title, then fuzzy title, then frame (8 px), then size (8 px), then creation order
 │   ├── a tiled placement returns next to its remembered neighbors with its saved split direction
 │   │   and weight when any neighbor is on that workspace, or splits the focused tile when none remain (#785, #825)
-│   ├── a placement saved floating floats again at its remembered position and size, clamped onto
-│   │   its workspace's display (a hidden workspace reveals it there too), until Toggle Float tiles it (#560, #785, #825)
+│   ├── a placement saved floating floats again at its remembered position (and saved size when
+│   │   resizable; fixed-size floats keep their window size), clamped onto its workspace's display
+│   │   (a hidden workspace reveals it there too), until Toggle Float tiles it (#560, #785, #825)
 │   ├── ignore rules skip recall; a route rule picks the workspace while a remembered placement on
 │   │   that same workspace restores its tile position/weight or floating frame there; disabled/unmanaged workspaces skipped
 │   └── apps launched after the startup window open on the active workspace

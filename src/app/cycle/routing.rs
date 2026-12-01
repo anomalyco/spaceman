@@ -189,7 +189,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             } else {
                 frame
             };
-            crate::geometry::clamp_to(placed, to)
+            if home.resizable {
+                crate::geometry::clamp_to(placed, to)
+            } else {
+                let sized = crate::Rect {
+                    width: home.observed.width,
+                    height: home.observed.height,
+                    ..placed
+                };
+                crate::geometry::onto_displays(sized, &[], to)
+            }
         });
         if !visible.contains(&home.workspace) {
             let outcome = match remembered {
@@ -202,12 +211,28 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             );
         }
         match remembered {
-            Some(frame) => {
+            Some(frame) if home.resizable => {
                 self.float_frames.insert(home.window.clone(), frame);
                 if frame.approximately_equals(home.observed, 1) {
                     return true;
                 }
                 let outcome = self.backend.set_float_frame(&home.window, frame);
+                log_event!(
+                    "float home: {:?} to {:?} ({:?})",
+                    home.window,
+                    frame,
+                    outcome
+                );
+                matches!(
+                    outcome,
+                    macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
+                )
+            }
+            Some(frame) => {
+                if frame.position_approximately_equals(home.observed, 1) {
+                    return true;
+                }
+                let outcome = self.backend.set_position(&home.window, frame);
                 log_event!(
                     "float home: {:?} to {:?} ({:?})",
                     home.window,

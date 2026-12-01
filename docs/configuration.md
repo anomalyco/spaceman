@@ -703,7 +703,8 @@ reopened somewhere else), then the remaining windows in creation order. A
 claimed window joins its remembered workspace (hidden if that workspace is not visible): a tiled
 window returns next to its remembered neighbors at its saved split direction and weight (or splits
 the focused tile when none of those neighbors remain on the workspace), and a floating window floats
-again at its remembered position and size, clamped onto its workspace's display. Windows beyond the
+again at its remembered position (restoring its saved size when resizable and keeping its own fixed
+size otherwise), clamped onto its workspace's display. Windows beyond the
 remembered count, windows opened after the
 recall window closes, and placements on workspaces that are no longer enabled or managed are adopted
 on the active workspace.

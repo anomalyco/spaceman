@@ -57,7 +57,7 @@ fn multi_app_observation(
                 },
                 focused: (focused == Some(win)).then(|| win.clone()),
                 windows: vec![crate::ObservedWindow {
-                    id: win.id_owned(),
+                    id: win.clone(),
                     frame: win_frame,
                     resizable: true,
                     document: None,
@@ -70,16 +70,6 @@ fn multi_app_observation(
         cycle: 0,
         mouse_down: false,
         applications,
-    }
-}
-
-trait IdOwned {
-    fn id_owned(&self) -> crate::PhysicalWindowId;
-}
-
-impl IdOwned for crate::PhysicalWindowId {
-    fn id_owned(&self) -> crate::PhysicalWindowId {
-        self.clone()
     }
 }
 
@@ -734,4 +724,226 @@ fn recalled_floating_window_restores_both_size_and_position_and_clamps_to_displa
     clamp_rt.cycle(displays, &cancelled).unwrap();
 
     assert_eq!(clamp_rt.backend.frames[&giant], rect(0, 0, 1000, 800));
+}
+
+#[test]
+fn fixed_size_startup_splash_does_not_steal_tiled_recall_or_route() {
+    let displays = outputs(); // main: 1000x800
+    let cancelled = AtomicBool::new(false);
+    let ws2 = WorkspaceId::TWO;
+
+    // Settle a 70/30 [Editor, Sidebar] layout on workspace 2, routed there by bundle rule.
+    let config = Config::parse(
+        "version = 1
+         [[rules]]
+bundle_id = 'com.example.Editor'
+action = 'route'
+workspace = 2
+         [[rules]]
+bundle_id = 'com.example.Sidebar'
+action = 'route'
+workspace = 2",
+    )
+    .unwrap();
+    let editor_v1 = app_window(10, 1, 100);
+    let sidebar = app_window(20, 1, 200);
+    let mut rt = runtime_with_config(FakeBackend::default(), config);
+    rt.restore_window_memory(WindowMemory::default());
+    rt.memory.started_at = Some(rt.backend.now() - crate::app::memory::RECALL_WINDOW);
+    rt.switch(ws2, displays.clone(), &cancelled).unwrap();
+
+    rt.backend
+        .frames
+        .insert(editor_v1.clone(), rect(0, 0, 500, 800));
+    rt.backend
+        .frames
+        .insert(sidebar.clone(), rect(500, 0, 500, 800));
+    let pair = [
+        ("com.example.Editor", &editor_v1),
+        ("com.example.Sidebar", &sidebar),
+    ];
+    rt.backend.focused = Some(editor_v1.clone());
+    rt.backend.observation = Some(multi_app_observation(
+        &pair,
+        &rt.backend.frames,
+        Some(&editor_v1),
+    ));
+    rt.cycle(displays.clone(), &cancelled).unwrap();
+    rt.resize_focused_to(Axis::Horizontal, 700, displays.clone(), &cancelled)
+        .unwrap();
+    sync_and_settle(&mut rt, &pair, &editor_v1, &displays);
+
+    // Switch to workspace 1; Editor quits and relaunches opening a fixed-size splash (400)
+    // first, followed by its resizable main window (401).
+    rt.switch(WorkspaceId::ONE, displays.clone(), &cancelled)
+        .unwrap();
+    rt.backend.frames.remove(&editor_v1);
+    rt.backend.running_apps = Some(HashSet::from([sidebar.app.clone()]));
+    rt.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: Vec::new(),
+    });
+    rt.cycle(displays.clone(), &cancelled).unwrap();
+
+    rt.backend.advance(Duration::from_secs(3));
+    let splash = app_window(11, 2, 400);
+    let editor_v2 = app_window(11, 2, 401);
+    let splash_frame = rect(300, 250, 320, 200);
+    let main_frame = rect(100, 80, 600, 500);
+    rt.backend.frames.insert(splash.clone(), splash_frame);
+    rt.backend.frames.insert(editor_v2.clone(), main_frame);
+    rt.backend.running_apps = Some(HashSet::from([sidebar.app.clone(), editor_v2.app.clone()]));
+    rt.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: editor_v2.app.clone(),
+                bundle_id: "com.example.Editor".into(),
+            },
+            focused: Some(editor_v2.clone()),
+            windows: vec![
+                crate::ObservedWindow {
+                    id: splash.clone(),
+                    frame: splash_frame,
+                    resizable: false,
+                    document: None,
+                    title: None,
+                },
+                crate::ObservedWindow {
+                    id: editor_v2.clone(),
+                    frame: main_frame,
+                    resizable: true,
+                    document: None,
+                    title: None,
+                },
+            ],
+        }],
+    });
+    rt.cycle(displays.clone(), &cancelled).unwrap();
+
+    // Splash floated (routed to ws2 as first window), while editor_v2 STILL routed to ws2
+    // as first tiled window AND claimed the tiled 70/30 memory entry!
+    assert_eq!(rt.workspaces.floating_workspace_of(&splash), Some(ws2));
+    assert_eq!(rt.workspaces.workspace_of(&editor_v2), Some(ws2));
+
+    rt.switch(ws2, displays.clone(), &cancelled).unwrap();
+    assert_eq!(rt.backend.frames[&editor_v2], rect(0, 0, 700, 800));
+    assert_eq!(rt.backend.frames[&sidebar], rect(700, 0, 300, 800));
+}
+
+#[test]
+fn newly_rule_floated_window_keeps_its_launch_size_instead_of_saved_tiled_frame() {
+    let displays = outputs(); // main: (0, 0, 1000, 800)
+    let cancelled = AtomicBool::new(false);
+    let ws3 = WorkspaceId::new(3).unwrap();
+
+    // Saved memory was tiled (floating: false) at fullscreen (0, 0, 1000, 800) on workspace 3.
+    let mut mem = WindowMemory::default();
+    assert!(mem.record(
+        "com.example.App",
+        vec![RememberedWindow {
+            workspace: ws3,
+            frame: rect(0, 0, 1000, 800),
+            floating: false,
+            tile: None,
+            document: None,
+            title: None,
+        }],
+        1,
+    ));
+
+    // User added a float rule before relaunching; reopened window opens at (120, 90, 480, 360).
+    let config = Config::parse(
+        "version = 1
+[[rules]]
+bundle_id = 'com.example.App'
+action = 'float'",
+    )
+    .unwrap();
+    let reopened = app_window(10, 1, 100);
+    let launch_frame = rect(120, 90, 480, 360);
+    let mut rt = runtime_with_config(
+        FakeBackend {
+            frames: HashMap::from([(reopened.clone(), launch_frame)]),
+            observation: Some(observation_for("com.example.App", &reopened, launch_frame)),
+            ..FakeBackend::default()
+        },
+        config,
+    );
+    rt.restore_window_memory(mem);
+    rt.cycle(displays.clone(), &cancelled).unwrap();
+
+    assert_eq!(rt.workspaces.floating_workspace_of(&reopened), Some(ws3));
+    assert!(rt.parked.contains_key(&reopened));
+
+    rt.switch(ws3, displays, &cancelled).unwrap();
+    assert_eq!(rt.backend.frames[&reopened], launch_frame);
+}
+
+#[test]
+fn non_resizable_float_preserves_its_fixed_dimensions_when_clamped_onto_display() {
+    let displays = outputs(); // main: (0, 0, 1000, 800)
+    let cancelled = AtomicBool::new(false);
+
+    // Saved at (820, 650, 500, 420); reopens fixed-size at (50, 50, 340, 260).
+    // Clamped onto 1000x800 keeping 340x260 -> x = min(820, 1000 - 340) = 660, y = min(650, 800 - 260) = 540.
+    let mut mem = WindowMemory::default();
+    assert!(mem.record(
+        "com.example.Dialog",
+        vec![RememberedWindow {
+            workspace: WorkspaceId::ONE,
+            frame: rect(820, 650, 500, 420),
+            floating: true,
+            tile: None,
+            document: None,
+            title: None,
+        }],
+        1,
+    ));
+    let dialog = app_window(10, 1, 100);
+    let fixed_open = rect(50, 50, 340, 260);
+    let mut obs = observation_for("com.example.Dialog", &dialog, fixed_open);
+    if let crate::AppObservation::Complete { windows, .. } = &mut obs.applications[0] {
+        windows[0].resizable = false;
+    }
+    let mut rt = runtime(FakeBackend {
+        frames: HashMap::from([(dialog.clone(), fixed_open)]),
+        observation: Some(obs),
+        ..FakeBackend::default()
+    });
+    rt.restore_window_memory(mem);
+    rt.cycle(displays, &cancelled).unwrap();
+
+    assert_eq!(rt.backend.frames[&dialog], rect(660, 540, 340, 260));
+    assert!(!rt.float_frames.contains_key(&dialog));
+}
+
+#[test]
+fn overlong_neighbor_bundle_id_is_ignored_so_window_memory_stays_valid() {
+    let displays = outputs();
+    let valid = app_window(10, 1, 100);
+    let overlong_win = app_window(20, 1, 200);
+    let overlong_bundle = format!("com.example.{}", "x".repeat(260));
+
+    let mut rt = runtime(FakeBackend {
+        frames: HashMap::from([
+            (valid.clone(), rect(0, 0, 500, 800)),
+            (overlong_win.clone(), rect(500, 0, 500, 800)),
+        ]),
+        focused: Some(valid.clone()),
+        ..FakeBackend::default()
+    });
+    rt.restore_window_memory(WindowMemory::default());
+    let apps = [
+        ("com.example.Valid", &valid),
+        (overlong_bundle.as_str(), &overlong_win),
+    ];
+    sync_and_settle(&mut rt, &apps, &valid, &displays);
+
+    rt.memory.memory.validate().unwrap();
+    assert!(rt.memory.memory.get(&overlong_bundle).is_none());
+    let entry = &rt.memory.memory.get("com.example.Valid").unwrap().windows[0];
+    assert!(entry.tile.is_none());
 }
