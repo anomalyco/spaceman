@@ -58,8 +58,8 @@ impl MainThreadAgent {
             status_item::set_status(&error);
             return;
         }
-        self.listen_for_input();
         self.automatic = true;
+        self.listen_for_input();
         self.sync_option_click_guard();
         self.cancelled.store(false, Ordering::Release);
         self.events.invalidate();

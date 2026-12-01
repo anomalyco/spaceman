@@ -33,6 +33,7 @@ struct AppSettings {
     mouse_follows_focus: MouseFollowsFocus,
     trackpad_swipe: bool,
     trackpad_swipe_threshold: SwipeThreshold,
+    trackpad_swipe_suppress_scroll: bool,
     menu_bar_icon: MenuBarIcon,
     pause_on_builtin_display: bool,
     spacing: Spacing,
@@ -49,6 +50,7 @@ impl Default for AppSettings {
             mouse_follows_focus: MouseFollowsFocus::default(),
             trackpad_swipe: true,
             trackpad_swipe_threshold: SwipeThreshold::default(),
+            trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
             spacing: Spacing::default(),
@@ -133,6 +135,8 @@ struct RawSettings {
     trackpad_swipe: bool,
     #[serde(default)]
     trackpad_swipe_threshold: Option<i64>,
+    #[serde(default = "default_trackpad_swipe_suppress_scroll")]
+    trackpad_swipe_suppress_scroll: bool,
     #[serde(default)]
     menu_bar_icon: MenuBarIcon,
     #[serde(default)]
@@ -158,6 +162,7 @@ impl Default for RawSettings {
             mouse_follows_focus: MouseFollowsFocus::default(),
             trackpad_swipe: true,
             trackpad_swipe_threshold: None,
+            trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
             single_window_max_width: 0,
@@ -222,6 +227,10 @@ const fn default_hud() -> bool {
 }
 
 const fn default_trackpad_swipe() -> bool {
+    true
+}
+
+const fn default_trackpad_swipe_suppress_scroll() -> bool {
     true
 }
 
@@ -326,6 +335,7 @@ impl Config {
                 mouse_follows_focus: raw.settings.mouse_follows_focus,
                 trackpad_swipe: raw.settings.trackpad_swipe,
                 trackpad_swipe_threshold: raw.settings.swipe_threshold()?,
+                trackpad_swipe_suppress_scroll: raw.settings.trackpad_swipe_suppress_scroll,
                 menu_bar_icon: raw.settings.menu_bar_icon,
                 pause_on_builtin_display: raw.settings.pause_on_builtin_display,
                 spacing: raw.settings.spacing()?,
@@ -394,6 +404,14 @@ impl Config {
     #[must_use]
     pub const fn trackpad_swipe_threshold(&self) -> SwipeThreshold {
         self.settings.trackpad_swipe_threshold
+    }
+
+    /// Whether Spaceman drops application `ScrollWheel` events (including inertial
+    /// momentum) belonging to recognized workspace swipes while tiling:
+    /// `settings.trackpad_swipe_suppress_scroll` (default: `true`).
+    #[must_use]
+    pub const fn trackpad_swipe_suppress_scroll(&self) -> bool {
+        self.settings.trackpad_swipe_suppress_scroll
     }
 
     /// How the menu bar icon looks: always [`MenuBarIcon::Full`] unless

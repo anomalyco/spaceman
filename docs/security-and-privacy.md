@@ -6,8 +6,10 @@ Spaceman needs macOS Accessibility permission to enumerate eligible application 
 role, state, title, `AXDocument` URL/path, position, and size, determine focus, and focus, move,
 or resize them. It also reads
 the on-screen Core Graphics window list, display topology, keyboard input source, pointer position,
-and mouse-button state needed for tiling and gestures. Two listen-only event taps watch three- and
-four-finger trackpad swipes and Option key presses. The key tap reads only the virtual key code and
+and mouse-button state needed for tiling and gestures. While tiling runs, a session event tap watches three- and four-finger trackpad swipes (dropping
+application `ScrollWheel` and momentum events belonging to recognized workspace swipes unless
+`trackpad_swipe_suppress_scroll = false` or `trackpad_swipe = false`, and uninstalled while paused),
+and a listen-only event tap watches Option key presses. The key tap reads only the virtual key code and
 modifier flags of presses with Option held, never characters, to notice a Spaceman shortcut macOS
 did not deliver, and the moment Option goes down, to say so when Secure Input keeps a shortcut
 from running; other presses are ignored and nothing is stored. To name the app holding Secure

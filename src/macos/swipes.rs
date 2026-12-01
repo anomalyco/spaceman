@@ -10,13 +10,14 @@ use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
+    CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType, CGMouseButton,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSUserDefaults};
 
 use crate::swipe::{
-    Fingers, SpaceSlide, Swipe, SwipeThreshold, SwipeTracker, TouchFilter, TouchReport,
+    Fingers, MomentumPhase, ScrollEvent, ScrollPhase, ScrollSuppressor, SpaceSlide, Swipe,
+    SwipeThreshold, SwipeTracker, TouchFilter, TouchReport,
 };
 
 /// A gap this long between gesture frames means the lift was missed (matches
@@ -27,8 +28,10 @@ const STALE_SECONDS: f64 = 0.5;
 /// cancellations while still keeping long held slides covered).
 const SPACE_GESTURE_REFRESH_SECONDS: f64 = 0.5;
 
-/// Gates [`SwipeTracker`] so a pointer drag (including macOS Accessibility
-/// "Three Finger Drag") never triggers a workspace swipe.
+/// Gates [`SwipeTracker`] and [`ScrollSuppressor`] so pointer drags (including
+/// macOS Accessibility "Three Finger Drag") never trigger workspace swipes or
+/// scroll suppression, while recognized workspace swipes drop their scroll and
+/// post-lift momentum stream.
 ///
 /// Any mouse button press or drag event while fingers are touching suppresses
 /// the current touch sequence until every finger lifts (or the gesture goes
@@ -39,6 +42,7 @@ struct SwipeGate {
     touches: TouchFilter,
     tracker: SwipeTracker,
     space_slide: SpaceSlide,
+    scroll: ScrollSuppressor,
     touching: bool,
     suppressed: bool,
     sliding_spaces: bool,
@@ -48,9 +52,10 @@ struct SwipeGate {
 }
 
 impl SwipeGate {
-    fn new(threshold: SwipeThreshold) -> Self {
+    fn new(fingers: Fingers, threshold: SwipeThreshold) -> Self {
         Self {
             tracker: SwipeTracker::new(threshold),
+            scroll: ScrollSuppressor::new(fingers),
             ..Self::default()
         }
     }
@@ -59,9 +64,22 @@ impl SwipeGate {
         self.tracker.set_threshold(threshold);
     }
 
+    fn set_fingers(&mut self, fingers: Fingers) {
+        self.scroll.set_fingers(fingers);
+    }
+
+    const fn is_scroll_armed(&self) -> bool {
+        self.scroll.is_armed()
+    }
+
+    fn should_suppress_scroll(&mut self, at: f64, event: ScrollEvent) -> bool {
+        self.scroll.should_suppress_scroll(at, event)
+    }
+
     fn reset(&mut self) {
         self.touches.reset();
         self.tracker.reset();
+        self.scroll.reset();
         self.touching = false;
         self.suppressed = false;
         self.sliding_spaces = false;
@@ -72,6 +90,7 @@ impl SwipeGate {
     }
 
     fn pointer_pressed(&mut self) {
+        self.scroll.pointer_pressed();
         if self.touching {
             self.suppressed = true;
             self.sliding_spaces = false;
@@ -92,10 +111,12 @@ impl SwipeGate {
         report: TouchReport<'_>,
         pointer_down: bool,
     ) -> Option<(Swipe, Fingers)> {
+        self.scroll.note_raw_report(report);
         let Some(accepted) = self.touches.report(at, report) else {
             // Keep the stale timers in step: a skipped report is not a gap.
             self.last_frame = Some(at);
             self.tracker.hold(at);
+            self.scroll.hold(at);
             if self.sliding_spaces {
                 self.space_gesture_note_due = true;
             }
@@ -116,12 +137,13 @@ impl SwipeGate {
     ) -> Option<(Swipe, Fingers)> {
         if self
             .last_frame
-            .is_some_and(|last| at - last > STALE_SECONDS)
+            .is_some_and(|last| !(at >= last && at - last <= STALE_SECONDS))
         {
             self.suppressed = false;
             self.touching = false;
             self.sliding_spaces = false;
             self.space_slide.reset();
+            self.scroll.reset();
             self.last_space_note = None;
             self.space_gesture_note_due = false;
         }
@@ -136,6 +158,7 @@ impl SwipeGate {
             if was_sliding {
                 self.space_gesture_note_due = true;
             }
+            self.scroll.on_frame(at, touches, false);
             return self.tracker.frame(at, touches);
         }
         self.touching = true;
@@ -143,15 +166,19 @@ impl SwipeGate {
             self.suppressed = true;
             self.sliding_spaces = false;
             self.space_slide.reset();
+            self.scroll.pointer_pressed();
             self.last_space_note = None;
             self.space_gesture_note_due = false;
             self.tracker.reset();
             return None;
         }
         if self.suppressed {
+            self.scroll.pointer_pressed();
             return None;
         }
         let swipe = self.tracker.frame(at, touches);
+        let matching_swipe_fired = swipe.is_some_and(|(_, count)| count == self.scroll.fingers());
+        self.scroll.on_frame(at, touches, matching_swipe_fired);
         // Tracked apart from the workspace swipe, which a finger-count change
         // spends while macOS goes on sliding between desktops (#677).
         let slid = self.space_slide.frame(touches);
@@ -186,6 +213,56 @@ impl SwipeGate {
     }
 }
 
+/// Extracts timestamp (in seconds) and pure [`ScrollEvent`] fields from a `CGEvent`.
+fn scroll_event_from_cg(cg_event: &CGEvent, raw_timestamp: u64) -> (f64, ScrollEvent) {
+    let at = raw_timestamp as f64 * 1e-9;
+    let is_continuous =
+        CGEvent::integer_value_field(Some(cg_event), CGEventField::ScrollWheelEventIsContinuous)
+            != 0;
+    let phase = ScrollPhase::from_raw(
+        u32::try_from(CGEvent::integer_value_field(
+            Some(cg_event),
+            CGEventField::ScrollWheelEventScrollPhase,
+        ))
+        .unwrap_or(0),
+    );
+    let momentum = MomentumPhase::from_raw(
+        u32::try_from(CGEvent::integer_value_field(
+            Some(cg_event),
+            CGEventField::ScrollWheelEventMomentumPhase,
+        ))
+        .unwrap_or(0),
+    );
+    let mut delta_x = CGEvent::double_value_field(
+        Some(cg_event),
+        CGEventField::ScrollWheelEventPointDeltaAxis2,
+    );
+    let mut delta_y = CGEvent::double_value_field(
+        Some(cg_event),
+        CGEventField::ScrollWheelEventPointDeltaAxis1,
+    );
+    if delta_x == 0.0 && delta_y == 0.0 {
+        delta_x = CGEvent::double_value_field(
+            Some(cg_event),
+            CGEventField::ScrollWheelEventFixedPtDeltaAxis2,
+        );
+        delta_y = CGEvent::double_value_field(
+            Some(cg_event),
+            CGEventField::ScrollWheelEventFixedPtDeltaAxis1,
+        );
+    }
+    (
+        at,
+        ScrollEvent {
+            is_continuous,
+            phase,
+            momentum,
+            delta_x,
+            delta_y,
+        },
+    )
+}
+
 /// Whether any pointer button is down in the login session, including synthetic
 /// left-button drags generated by macOS Accessibility "Three Finger Drag".
 fn pointer_button_down() -> bool {
@@ -208,12 +285,14 @@ fn natural_scrolling() -> bool {
         .is_none_or(|_| defaults.boolForKey(&key))
 }
 
-/// Listens for three- and four-finger trackpad swipes and reports each with the pointer's
-/// position. The tap only listens, so touches still reach every app, and it needs
-/// only Accessibility.
+/// Watches three- and four-finger trackpad swipes while automatic tiling runs and
+/// reports each with the pointer's position. When `suppress_scroll` is on, the tap
+/// also drops `ScrollWheel` events belonging to recognized workspace swipes and
+/// their bounded inertial momentum tail; otherwise it runs `ListenOnly`.
 pub struct SwipeMonitor {
     tap: CFRetained<CFMachPort>,
     source: CFRetained<CFRunLoopSource>,
+    suppress_scroll: bool,
     context: Box<Context>,
 }
 
@@ -225,33 +304,47 @@ struct Context {
     report: SwipeReporter,
     gate: RefCell<SwipeGate>,
     left_button_down: Cell<bool>,
+    suppress_scroll: bool,
+    active: Cell<bool>,
     tap: RefCell<Option<CFRetained<CFMachPort>>>,
 }
 
 impl SwipeMonitor {
     /// Installs on the main run loop. Fails without Accessibility.
     pub fn install(
+        fingers: Fingers,
         threshold: SwipeThreshold,
+        suppress_scroll: bool,
         report: impl Fn(Swipe, Fingers, (i32, i32)) + 'static,
     ) -> Result<Self, String> {
         let context = Box::new(Context {
             report: Box::new(report),
-            gate: RefCell::new(SwipeGate::new(threshold)),
+            gate: RefCell::new(SwipeGate::new(fingers, threshold)),
             left_button_down: Cell::new(false),
+            suppress_scroll,
+            active: Cell::new(true),
             tap: RefCell::default(),
         });
         let gesture = NSEventType::Gesture.0 as u32;
-        let mask = (1u64 << gesture)
+        let mut mask = (1u64 << gesture)
             | (1u64 << CGEventType::LeftMouseDown.0)
             | (1u64 << CGEventType::LeftMouseDragged.0)
             | (1u64 << CGEventType::LeftMouseUp.0);
+        let options = if suppress_scroll {
+            mask |= (1u64 << CGEventType::RightMouseDown.0)
+                | (1u64 << CGEventType::OtherMouseDown.0)
+                | (1u64 << CGEventType::ScrollWheel.0);
+            CGEventTapOptions::Default
+        } else {
+            CGEventTapOptions::ListenOnly
+        };
         // SAFETY: `tap_callback` matches `CGEventTapCallBack`, and `context` stays
         // heap-pinned in the monitor until `Drop` invalidates the tap.
         let tap = unsafe {
             CGEvent::tap_create(
                 CGEventTapLocation::SessionEventTap,
                 CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::ListenOnly,
+                options,
                 mask,
                 Some(tap_callback),
                 (&raw const *context).cast_mut().cast(),
@@ -268,8 +361,22 @@ impl SwipeMonitor {
         Ok(Self {
             tap,
             source,
+            suppress_scroll,
             context,
         })
+    }
+
+    /// Whether this monitor filters workspace-swipe `ScrollWheel` events.
+    #[must_use]
+    pub const fn suppresses_scroll(&self) -> bool {
+        self.suppress_scroll
+    }
+
+    /// Updates the configured workspace-swipe finger count live without reinstalling.
+    pub fn set_fingers(&self, fingers: Fingers) {
+        if let Ok(mut gate) = self.context.gate.try_borrow_mut() {
+            gate.set_fingers(fingers);
+        }
     }
 
     /// Updates the horizontal travel threshold live without reinstalling the tap.
@@ -282,6 +389,8 @@ impl SwipeMonitor {
 
 impl Drop for SwipeMonitor {
     fn drop(&mut self) {
+        self.context.active.set(false);
+        CGEvent::tap_enable(&self.tap, false);
         if let Some(main) = CFRunLoop::main() {
             // SAFETY: `kCFRunLoopCommonModes` is a static Core Foundation mode constant.
             main.remove_source(Some(&self.source), unsafe { kCFRunLoopCommonModes });
@@ -303,27 +412,69 @@ unsafe extern "C-unwind" fn tap_callback(
     let cg_event = unsafe { event.as_ref() };
     match event_type {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
+            if !context.active.get() {
+                return event.as_ptr();
+            }
             context.left_button_down.set(false);
-            context.gate.borrow_mut().reset();
-            if let Some(tap) = context.tap.borrow().as_ref() {
+            if let Ok(mut gate) = context.gate.try_borrow_mut() {
+                gate.reset();
+            }
+            if let Ok(tap) = context.tap.try_borrow()
+                && let Some(tap) = tap.as_ref()
+            {
                 CGEvent::tap_enable(tap, true);
             }
             return event.as_ptr();
         }
         CGEventType::LeftMouseDown | CGEventType::LeftMouseDragged => {
             context.left_button_down.set(true);
-            context.gate.borrow_mut().pointer_pressed();
+            if let Ok(mut gate) = context.gate.try_borrow_mut() {
+                gate.pointer_pressed();
+            }
             return event.as_ptr();
         }
         CGEventType::LeftMouseUp => {
             context.left_button_down.set(false);
             return event.as_ptr();
         }
+        CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
+            if let Ok(mut gate) = context.gate.try_borrow_mut() {
+                gate.pointer_pressed();
+            }
+            return event.as_ptr();
+        }
+        CGEventType::ScrollWheel => {
+            if !context.suppress_scroll || !context.active.get() {
+                return event.as_ptr();
+            }
+            let Ok(mut gate) = context.gate.try_borrow_mut() else {
+                return event.as_ptr();
+            };
+            if !gate.is_scroll_armed() {
+                return event.as_ptr();
+            }
+            let raw_timestamp = CGEvent::timestamp(Some(cg_event));
+            if raw_timestamp == 0 {
+                return event.as_ptr();
+            }
+            let (at, scroll) = scroll_event_from_cg(cg_event, raw_timestamp);
+            return if gate.should_suppress_scroll(at, scroll) {
+                std::ptr::null_mut()
+            } else {
+                event.as_ptr()
+            };
+        }
         _ => {}
     }
     autoreleasepool(|_| {
         let Some(ns_event) = NSEvent::eventWithCGEvent(cg_event) else {
             return;
+        };
+        let raw_timestamp = CGEvent::timestamp(Some(cg_event));
+        let at = if raw_timestamp != 0 {
+            raw_timestamp as f64 * 1e-9
+        } else {
+            ns_event.timestamp()
         };
         let mut touching = Vec::new();
         let mut identities = Vec::new();
@@ -357,14 +508,16 @@ unsafe extern "C-unwind" fn tap_callback(
             context.left_button_down.set(false);
         }
         let button_down = context.left_button_down.get() || live_button_down;
-        let mut gate = context.gate.borrow_mut();
+        let Ok(mut gate) = context.gate.try_borrow_mut() else {
+            return;
+        };
         let report = TouchReport {
             touching: &touching,
             began,
             lifted,
             identities: &identities,
         };
-        let swipe = gate.report(ns_event.timestamp(), report, button_down);
+        let swipe = gate.report(at, report, button_down);
         let note_space_gesture = gate.take_space_gesture_note();
         drop(gate);
         if note_space_gesture {
@@ -385,6 +538,8 @@ unsafe extern "C-unwind" fn tap_callback(
 
 #[cfg(test)]
 mod tests {
+    use objc2_core_graphics::{CGMomentumScrollPhase, CGScrollEventUnit, CGScrollPhase};
+
     use super::*;
 
     fn fingers(x: f64, y: f64, count: usize) -> Vec<(f64, f64)> {
@@ -421,12 +576,14 @@ mod tests {
         // LeftMouseDown / LeftMouseDragged once horizontal motion begins.
         let swipes = sweep(&mut gate, 0.0, (0.2, 0.5), (0.6, 0.5), |step| step >= 2);
         assert!(swipes.is_empty());
+        assert!(!gate.is_scroll_armed());
 
         // Lifting during macOS's drag-lock window, then continuing the drag,
         // still suppresses workspace swipes.
         assert_eq!(gate.frame(0.25, &[], true), None);
         let continued = sweep(&mut gate, 0.30, (0.2, 0.5), (0.6, 0.5), |_| true);
         assert!(continued.is_empty());
+        assert!(!gate.is_scroll_armed());
 
         // Once the drag ends and fingers lift, normal three-finger swipes work.
         assert_eq!(gate.frame(0.55, &[], false), None);
@@ -441,9 +598,11 @@ mod tests {
         let mut gate = SwipeGate::default();
         assert_eq!(gate.frame(0.0, &fingers(0.2, 0.5, 3), false), None);
         gate.pointer_pressed();
+        assert!(!gate.is_scroll_armed());
         // Button released while the same three fingers keep sliding.
         let swipes = sweep(&mut gate, 0.02, (0.25, 0.5), (0.7, 0.5), |_| false);
         assert!(swipes.is_empty());
+        assert!(!gate.is_scroll_armed());
 
         // Lifting all fingers re-arms the next normal swipe.
         assert_eq!(gate.frame(0.3, &[], false), None);
@@ -594,7 +753,7 @@ mod tests {
 
     #[test]
     fn custom_threshold_survives_drag_suppression_tap_reset_and_live_reload() {
-        let mut gate = SwipeGate::new(SwipeThreshold::MIN);
+        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::MIN);
 
         // At 3%, pointer drags remain suppressed throughout the touch sequence.
         assert!(
@@ -623,5 +782,160 @@ mod tests {
             sweep(&mut gate, 1.35, (0.6, 0.5), (0.3, 0.5), |_| false),
             [(Swipe::Left, Fingers::Three)]
         );
+    }
+
+    #[test]
+    fn cg_scroll_event_fields_and_phase_constants_map_accurately() {
+        assert_eq!(ScrollPhase::from_raw(0), ScrollPhase::None);
+        assert_eq!(
+            ScrollPhase::from_raw(CGScrollPhase::Began.0),
+            ScrollPhase::Began
+        );
+        assert_eq!(
+            ScrollPhase::from_raw(CGScrollPhase::Changed.0),
+            ScrollPhase::Changed
+        );
+        assert_eq!(
+            ScrollPhase::from_raw(CGScrollPhase::Ended.0),
+            ScrollPhase::Ended
+        );
+        assert_eq!(
+            ScrollPhase::from_raw(CGScrollPhase::Cancelled.0),
+            ScrollPhase::Cancelled
+        );
+        assert_eq!(
+            ScrollPhase::from_raw(CGScrollPhase::MayBegin.0),
+            ScrollPhase::MayBegin
+        );
+
+        assert_eq!(
+            MomentumPhase::from_raw(CGMomentumScrollPhase::None.0),
+            MomentumPhase::None
+        );
+        assert_eq!(
+            MomentumPhase::from_raw(CGMomentumScrollPhase::Begin.0),
+            MomentumPhase::Begin
+        );
+        assert_eq!(
+            MomentumPhase::from_raw(CGMomentumScrollPhase::Continue.0),
+            MomentumPhase::Continue
+        );
+        assert_eq!(
+            MomentumPhase::from_raw(CGMomentumScrollPhase::End.0),
+            MomentumPhase::End
+        );
+
+        let pixel = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, 10, -24, 0)
+            .unwrap();
+        CGEvent::set_integer_value_field(
+            Some(&pixel),
+            CGEventField::ScrollWheelEventScrollPhase,
+            i64::from(CGScrollPhase::Changed.0),
+        );
+        CGEvent::set_integer_value_field(
+            Some(&pixel),
+            CGEventField::ScrollWheelEventMomentumPhase,
+            i64::from(CGMomentumScrollPhase::Begin.0),
+        );
+        let (at, extracted) = scroll_event_from_cg(&pixel, 2_500_000_000);
+        assert!((at - 2.5).abs() < 1e-9);
+        assert_eq!(
+            extracted,
+            ScrollEvent {
+                is_continuous: true,
+                phase: ScrollPhase::Changed,
+                momentum: MomentumPhase::Begin,
+                delta_x: -24.0,
+                delta_y: 10.0,
+            }
+        );
+
+        let discrete =
+            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, -3, 0, 0).unwrap();
+        let (_, discrete_event) = scroll_event_from_cg(&discrete, 3_000_000_000);
+        assert!(!discrete_event.is_continuous);
+    }
+
+    #[test]
+    fn swipe_gate_suppresses_filtered_swipe_and_momentum_and_respects_live_finger_switch() {
+        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::NORMAL);
+        assert!(!gate.is_scroll_armed());
+
+        let landed = fingers(0.6, 0.5, 3);
+        assert_eq!(gate.report(0.0, touching(&landed, 3), false), None);
+        let partial_slide = fingers(0.56, 0.5, 3);
+        assert_eq!(gate.report(0.01, touching(&partial_slide, 0), false), None);
+        assert!(gate.should_suppress_scroll(
+            0.012,
+            ScrollEvent {
+                is_continuous: true,
+                phase: ScrollPhase::Began,
+                momentum: MomentumPhase::None,
+                delta_x: -14.0,
+                delta_y: 1.0,
+            }
+        ));
+
+        // Partial empty report mid-swipe (#781) preserves scroll suppression!
+        assert_eq!(gate.report(0.02, touching(&[], 0), false), None);
+        assert!(gate.should_suppress_scroll(
+            0.025,
+            ScrollEvent {
+                is_continuous: true,
+                phase: ScrollPhase::Changed,
+                momentum: MomentumPhase::None,
+                delta_x: -18.0,
+                delta_y: 2.0,
+            }
+        ));
+
+        // Crossing 15% fires swipe, lifting arms momentum, and MomentumPhase::End clears it.
+        let crossed = fingers(0.42, 0.5, 3);
+        assert_eq!(
+            gate.report(0.04, touching(&crossed, 0), false),
+            Some((Swipe::Left, Fingers::Three))
+        );
+        assert_eq!(
+            gate.report(
+                0.06,
+                TouchReport {
+                    touching: &[],
+                    began: 0,
+                    lifted: true,
+                    identities: &[],
+                },
+                false,
+            ),
+            None
+        );
+        assert!(gate.should_suppress_scroll(
+            0.10,
+            ScrollEvent {
+                is_continuous: true,
+                phase: ScrollPhase::None,
+                momentum: MomentumPhase::Continue,
+                delta_x: -9.0,
+                delta_y: 0.0,
+            }
+        ));
+        assert!(gate.should_suppress_scroll(
+            0.30,
+            ScrollEvent {
+                is_continuous: true,
+                phase: ScrollPhase::None,
+                momentum: MomentumPhase::End,
+                delta_x: 0.0,
+                delta_y: 0.0,
+            }
+        ));
+        assert!(!gate.is_scroll_armed());
+
+        // Switching live to four-finger mode disarms three-finger scroll suppression.
+        gate.set_fingers(Fingers::Four);
+        assert_eq!(
+            sweep(&mut gate, 1.0, (0.6, 0.5), (0.3, 0.5), |_| false),
+            [(Swipe::Left, Fingers::Three)]
+        );
+        assert!(!gate.is_scroll_armed());
     }
 }

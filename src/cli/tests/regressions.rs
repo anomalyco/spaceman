@@ -547,6 +547,51 @@ fn config_gets_sets_shows_and_resets_trackpad_swipe() {
 }
 
 #[test]
+fn config_gets_sets_shows_and_resets_trackpad_swipe_suppress_scroll() {
+    let temp = TempConfig::new("config-trackpad-swipe-suppress-scroll");
+    temp.write("version = 1\n");
+    assert_eq!(
+        temp.run(&["config", "get", "trackpad_swipe_suppress_scroll"])
+            .stdout
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        temp.run(&["config", "get", "settings.trackpad_swipe_suppress_scroll"])
+            .stdout
+            .as_deref(),
+        Some("true")
+    );
+
+    let bad = temp.run(&["config", "set", "trackpad_swipe_suppress_scroll", "off"]);
+    assert_eq!(bad.exit_code, 1);
+    assert!(bad.stderr.unwrap().contains("expected 'true' or 'false'"));
+
+    let set = temp.run(&["config", "set", "trackpad_swipe_suppress_scroll", "false"]);
+    assert_eq!(set.exit_code, 0, "{:?}", set.stderr);
+    assert_eq!(
+        set.stdout.as_deref(),
+        Some("set trackpad_swipe_suppress_scroll = false")
+    );
+    assert!(
+        !Config::parse(&temp.read())
+            .unwrap()
+            .trackpad_swipe_suppress_scroll()
+    );
+    let shown = temp.run(&["config", "show", "--json"]).stdout.unwrap();
+    let show: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(show["settings"]["trackpad_swipe_suppress_scroll"], false);
+
+    let reset = temp.run(&["config", "reset", "trackpad_swipe_suppress_scroll"]);
+    assert_eq!(reset.exit_code, 0, "{:?}", reset.stderr);
+    assert_eq!(
+        reset.stdout.as_deref(),
+        Some("reset trackpad_swipe_suppress_scroll = true")
+    );
+    assert!(!temp.read().contains("trackpad_swipe_suppress_scroll"));
+}
+
+#[test]
 fn config_edits_keep_every_comment_they_do_not_remove() {
     const BEFORE: &str = r#"# My Spaceman config.
 version = 1

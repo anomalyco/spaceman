@@ -24,6 +24,9 @@ update_channel = "stable"
 # How far a horizontal workspace swipe must travel across the trackpad, as a whole percentage
 # of its width from 3 to 40 (default: 15). Covers both three- and four-finger swipes.
 # trackpad_swipe_threshold = 15
+# Suppress application scrolling and post-swipe momentum during recognized workspace swipes
+# while tiling (default: true). Set to false to let swipes also scroll the window underneath.
+# trackpad_swipe_suppress_scroll = true
 # How the menu bar icon looks: "full" (default) draws a glyph for each display, "compact"
 # one glyph for the focused workspace, and "off" hides it (open Spaceman again for Settings).
 # Read only with [labs] menu_bar_icon_style = true.

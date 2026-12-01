@@ -30,10 +30,14 @@ pub(super) struct Probe {
     pub(super) hud: Option<bool>,
     /// `[shortcuts]` read for `config_stamp`, when that config loaded.
     pub(super) shortcuts: Option<Shortcuts>,
+    /// `Config::trackpad_swipe` read for `config_stamp`, when that config loaded.
+    pub(super) trackpad_swipe: Option<bool>,
     /// The workspace swipe's finger count read for `config_stamp`, when that config loaded.
     pub(super) swipe_fingers: Option<Fingers>,
     /// `Config::trackpad_swipe_threshold` read for `config_stamp`, when that config loaded.
     pub(super) swipe_threshold: Option<SwipeThreshold>,
+    /// `Config::trackpad_swipe_suppress_scroll` read for `config_stamp`, when that config loaded.
+    pub(super) trackpad_swipe_suppress_scroll: Option<bool>,
     /// `Config::menu_bar_icon` read for `config_stamp`, when that config loaded.
     pub(super) menu_bar_icon: Option<MenuBarIcon>,
     /// `[labs] focus_follows_mouse` read for `config_stamp`, when that config loaded.
@@ -51,8 +55,10 @@ pub(super) struct Probe {
 pub(super) struct ConfigRead {
     pub(super) hud: bool,
     pub(super) shortcuts: Shortcuts,
+    pub(super) trackpad_swipe: bool,
     pub(super) swipe_fingers: Fingers,
     pub(super) swipe_threshold: SwipeThreshold,
+    pub(super) trackpad_swipe_suppress_scroll: bool,
     pub(super) menu_bar_icon: MenuBarIcon,
     pub(super) focus_follows_mouse: bool,
     pub(super) window_overlay: bool,
@@ -65,8 +71,10 @@ impl ConfigRead {
         Config::load().ok().map(|config| Self {
             hud: config.hud(),
             shortcuts: config.shortcuts().clone(),
+            trackpad_swipe: config.trackpad_swipe(),
             swipe_fingers: config.swipe_fingers(),
             swipe_threshold: config.trackpad_swipe_threshold(),
+            trackpad_swipe_suppress_scroll: config.trackpad_swipe_suppress_scroll(),
             menu_bar_icon: config.menu_bar_icon(),
             focus_follows_mouse: config.labs().focus_follows_mouse,
             window_overlay: config.labs().window_overlay,
@@ -114,8 +122,12 @@ impl ProbeState {
         };
         let hud = read.as_ref().map(|read| read.hud);
         let shortcuts = read.as_ref().map(|read| read.shortcuts.clone());
+        let trackpad_swipe = read.as_ref().map(|read| read.trackpad_swipe);
         let swipe_fingers = read.as_ref().map(|read| read.swipe_fingers);
         let swipe_threshold = read.as_ref().map(|read| read.swipe_threshold);
+        let trackpad_swipe_suppress_scroll = read
+            .as_ref()
+            .map(|read| read.trackpad_swipe_suppress_scroll);
         let menu_bar_icon = read.as_ref().map(|read| read.menu_bar_icon);
         let focus_follows_mouse = read.as_ref().map(|read| read.focus_follows_mouse);
         let window_overlay = read.as_ref().map(|read| read.window_overlay);
@@ -140,8 +152,10 @@ impl ProbeState {
             config_stamp,
             hud,
             shortcuts,
+            trackpad_swipe,
             swipe_fingers,
             swipe_threshold,
+            trackpad_swipe_suppress_scroll,
             menu_bar_icon,
             focus_follows_mouse,
             window_overlay,
@@ -285,8 +299,10 @@ mod tests {
         assert_eq!(probe.launch_at_login, None);
         assert_eq!(probe.hud, Some(false));
         assert_eq!(probe.shortcuts, Some(Shortcuts::default()));
+        assert_eq!(probe.trackpad_swipe, Some(true));
         assert_eq!(probe.swipe_fingers, Some(Fingers::Three));
         assert_eq!(probe.swipe_threshold, Some(SwipeThreshold::SHORT));
+        assert_eq!(probe.trackpad_swipe_suppress_scroll, Some(true));
         assert_eq!(probe.menu_bar_icon, Some(MenuBarIcon::Full));
         assert_eq!(probe.focus_follows_mouse, Some(false));
         assert_eq!(probe.window_overlay, Some(false));
@@ -298,12 +314,14 @@ mod tests {
         ConfigRead {
             hud,
             shortcuts: Shortcuts::default(),
+            trackpad_swipe: true,
             swipe_fingers: Fingers::Three,
             swipe_threshold: if hud {
                 SwipeThreshold::NORMAL
             } else {
                 SwipeThreshold::SHORT
             },
+            trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::Full,
             focus_follows_mouse: false,
             window_overlay: false,

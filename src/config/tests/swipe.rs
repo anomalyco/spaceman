@@ -103,3 +103,27 @@ fn saving_a_workspace_monitor_keeps_trackpad_swipe_threshold() {
     );
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[test]
+fn trackpad_swipe_suppress_scroll_defaults_true_and_parses_explicit_bool() {
+    assert!(Config::default().trackpad_swipe_suppress_scroll());
+    assert!(
+        Config::parse("version = 1")
+            .unwrap()
+            .trackpad_swipe_suppress_scroll()
+    );
+    assert!(
+        Config::parse("version = 1\n[settings]\ntrackpad_swipe_suppress_scroll = true\n")
+            .unwrap()
+            .trackpad_swipe_suppress_scroll()
+    );
+    assert!(
+        !Config::parse("version = 1\n[settings]\ntrackpad_swipe_suppress_scroll = false\n")
+            .unwrap()
+            .trackpad_swipe_suppress_scroll()
+    );
+    assert!(
+        Config::parse("version = 1\n[settings]\ntrackpad_swipe_suppress_scroll = \"no\"\n")
+            .is_err()
+    );
+}

@@ -31,9 +31,10 @@ swiping left goes to the next one; with it off, swiping right does. The setting 
 swipe, so changing it needs no restart. **Swipe distance** in Settings › Shortcuts picks **Short**
 (`6%`), **Normal** (`15%`, default) or **Long** (`25%`), or set `settings.trackpad_swipe_threshold`
 (`3`–`40%`) in `config.toml`; see [Configuration › Trackpad Swipe](configuration.md#trackpad-swipe).
-Spaceman only listens to the trackpad, so macOS still acts on the
-same swipe: set "Swipe between full-screen applications" to four fingers or off in Trackpad
-settings. Four-finger swipes (unless the Four-finger swipe Lab below is on) and vertical swipes are
+Spaceman suppresses application scrolling and momentum during recognized workspace swipes while
+tiling (unless `settings.trackpad_swipe_suppress_scroll = false`), while macOS's own Spaces gesture
+still sees raw trackpad touches: set "Swipe between full-screen applications" to four fingers or off
+in Trackpad settings. Four-finger swipes (unless the Four-finger swipe Lab below is on) and vertical swipes are
 left to macOS. To keep the macOS gesture and drop Spaceman's instead, turn on **Swipe switch** in
 Settings › Labs (`[labs] swipe_switch = true`), then turn off **Swipe to switch workspace** in
 Settings › Shortcuts (`trackpad_swipe = false`); see [Configuration › Trackpad

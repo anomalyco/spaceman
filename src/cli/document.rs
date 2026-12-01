@@ -194,6 +194,8 @@ pub(crate) struct SettingsDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trackpad_swipe_threshold: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad_swipe_suppress_scroll: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_bar_icon: Option<MenuBarIcon>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_on_builtin_display: Option<bool>,
@@ -246,6 +248,7 @@ impl SettingsDoc {
             && self.mouse_follows_focus.is_none()
             && self.trackpad_swipe.is_none()
             && self.trackpad_swipe_threshold.is_none()
+            && self.trackpad_swipe_suppress_scroll.is_none()
             && self.menu_bar_icon.is_none()
             && self.pause_on_builtin_display.is_none()
             && self.single_window_max_width.is_none()
@@ -359,6 +362,10 @@ impl SettingsDoc {
             .percent()
     }
 
+    pub(crate) fn effective_trackpad_swipe_suppress_scroll(&self) -> bool {
+        self.trackpad_swipe_suppress_scroll.unwrap_or(true)
+    }
+
     /// The file's `menu_bar_icon`, `full` while unset. The menu bar follows it only with
     /// `[labs] menu_bar_icon_style` on; `config get` and `config show` report the file's value.
     pub(crate) fn effective_menu_bar_icon(&self) -> MenuBarIcon {
@@ -404,6 +411,7 @@ pub(crate) struct EffectiveSettings {
     pub mouse_follows_focus: &'static str,
     pub trackpad_swipe: bool,
     pub trackpad_swipe_threshold: u8,
+    pub trackpad_swipe_suppress_scroll: bool,
     pub menu_bar_icon: &'static str,
     pub pause_on_builtin_display: bool,
     pub single_window_max_width: i32,
@@ -503,6 +511,9 @@ impl ConfigDoc {
             mouse_follows_focus: self.settings.effective_mouse_follows_focus().as_str(),
             trackpad_swipe: self.settings.effective_trackpad_swipe(),
             trackpad_swipe_threshold: self.settings.effective_trackpad_swipe_threshold(),
+            trackpad_swipe_suppress_scroll: self
+                .settings
+                .effective_trackpad_swipe_suppress_scroll(),
             menu_bar_icon: self.settings.effective_menu_bar_icon().as_str(),
             pause_on_builtin_display: self.settings.effective_pause_on_builtin_display(),
             single_window_max_width: spacing.single_window_max_width,

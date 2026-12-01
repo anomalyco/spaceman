@@ -50,6 +50,7 @@ update_channel = "stable"             # optional (default: "stable"); or "dev", 
 mouse_follows_focus = "off"           # optional (default: "off"); or "display", "window"
 trackpad_swipe = true                 # optional (default: true); read only with [labs] swipe_switch
 trackpad_swipe_threshold = 15         # optional (default: 15); 3 through 40% of trackpad width
+trackpad_swipe_suppress_scroll = true # optional (default: true); drop app scroll/momentum on workspace swipes
 menu_bar_icon = "full"                # optional (default: "full"); or "compact", "off"; read only with [labs] menu_bar_icon_style
 pause_on_builtin_display = false      # optional (default: false); auto-pause on built-in display, resume on external
 single_window_max_width = 0           # optional (default: 0, off); or 320 through 16384 points
@@ -195,12 +196,27 @@ offering **Short** (`6%`), **Normal** (`15%`, the default), and **Long** (`25%`)
 sets another percentage in `3..=40`, none of the three segments is selected and the row notes the
 custom percentage until you pick a preset.
 
+While automatic tiling and workspace swipes are active, Spaceman suppresses application
+`ScrollWheel` scrolling and post-swipe momentum belonging to recognized three- or four-finger
+workspace swipes so the window under the pointer does not scroll or zoom mid-switch. Ordinary
+two-finger scrolling, discrete mouse wheels, vertical gestures, and pointer drags pass through
+untouched, and the tap is removed whenever tiling pauses. Set
+`settings.trackpad_swipe_suppress_scroll = false` (default `true`, reloads live) if you ever want
+the listen-only behavior where workspace swipes also scroll the app underneath:
+
+```sh
+spaceman config set trackpad_swipe_suppress_scroll false
+spaceman config get trackpad_swipe_suppress_scroll
+spaceman config reset trackpad_swipe_suppress_scroll
+```
+
 `settings.trackpad_swipe` is read only while the `swipe_switch` Lab is on (see [Labs](#labs)); with
 the Lab off, the three-finger swipe always steps through workspaces, whatever the key says. With the
 Lab on, `trackpad_swipe = true` (the default) keeps the swipe, and `trackpad_swipe = false` stops it
-from ever changing Spaceman's workspace, so macOS handles it as it would without Spaceman (for
-example, moving between macOS desktops). Spaceman only ever listens to the trackpad, so it never
-stops macOS from acting on the gesture.
+from ever changing Spaceman's workspace (and keeps the trackpad tap listen-only), so macOS handles
+it as it would without Spaceman (for example, moving between macOS desktops). System-level macOS
+Spaces gestures sit above session event taps, so set "Swipe between full-screen applications" to
+four fingers or off in Trackpad settings when you want only Spaceman to switch.
 
 ```sh
 spaceman config set labs.swipe_switch true
@@ -772,7 +788,7 @@ normal recovery data.
 Edits saved in Spaceman Settings or in an external editor take effect automatically: rule changes,
 workspace display assignments, `settings.hud`, `settings.hud_style`,
 `settings.hud_position`, `settings.mouse_follows_focus`, `settings.trackpad_swipe`,
-`settings.trackpad_swipe_threshold`, `settings.workspace_order`, `settings.gaps`, `settings.single_window_max_width`, and
+`settings.trackpad_swipe_threshold`, `settings.trackpad_swipe_suppress_scroll`, `settings.workspace_order`, `settings.gaps`, `settings.single_window_max_width`, and
 `settings.single_window_max_height` reload without restarting (Settings › Layout retiles at once; an
 external edit applies on the next retile; a workspace given another display brings its floats
 back on that display, same size and place, when it next shows, whether it was hidden or shown when

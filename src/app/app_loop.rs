@@ -16,6 +16,7 @@ mod probe;
 mod restart;
 mod setup;
 mod status_text;
+mod swipes;
 mod window_overlay;
 
 #[cfg(test)]
@@ -46,10 +47,14 @@ pub(super) struct AppLoopInit {
     /// `[shortcuts]` as loaded at startup; later changes apply live (`live_shortcuts`).
     pub(super) shortcuts: crate::shortcuts::Shortcuts,
     pub(super) hud: bool,
+    /// `Config::trackpad_swipe` as loaded at startup; the config probe keeps it current.
+    pub(super) trackpad_swipe: bool,
     /// `Config::swipe_fingers` as loaded at startup; the config probe keeps it current.
     pub(super) swipe_fingers: Fingers,
     /// `Config::trackpad_swipe_threshold` as loaded at startup; the config probe keeps it current.
     pub(super) swipe_threshold: SwipeThreshold,
+    /// `Config::trackpad_swipe_suppress_scroll` as loaded at startup; the config probe keeps it current.
+    pub(super) trackpad_swipe_suppress_scroll: bool,
     /// `[labs] focus_follows_mouse` as loaded at startup; the config probe keeps it current.
     pub(super) focus_follows_mouse: bool,
     /// `[labs] window_overlay` as loaded at startup; the config probe keeps it current.
@@ -86,10 +91,14 @@ pub struct MainThreadAgent {
     accessibility: bool,
     automatic: bool,
     hud: bool,
+    /// Whether workspace swipes are enabled (`Config::trackpad_swipe`).
+    trackpad_swipe: bool,
     /// The only finger count whose swipes are queued for the worker.
     swipe_fingers: Fingers,
     /// Horizontal travel threshold applied to `swipes` live on config reload.
     swipe_threshold: SwipeThreshold,
+    /// Whether active workspace swipes suppress application `ScrollWheel` events.
+    trackpad_swipe_suppress_scroll: bool,
     /// The Focus follows mouse Lab: hover focuses tiles, timed by `hover`.
     focus_follows_mouse: bool,
     hover: hover::HoverTracker,
@@ -135,7 +144,7 @@ pub struct MainThreadAgent {
     mouse_was_down: bool,
     frontmost_application: Option<AppInstanceId>,
     activation_refresh_at: Option<Instant>,
-    /// Installed the first time tiling starts; swipes queue nothing while paused.
+    /// Active only while automatic tiling runs; dropped whenever paused or exiting.
     swipes: Option<macos::SwipeMonitor>,
     /// Active event tap keeping the current app visible on cross-app Option-clicks.
     option_click_guard: Option<macos::OptionClickGuard>,
@@ -218,8 +227,10 @@ impl MainThreadAgent {
             accessibility: trusted,
             automatic,
             hud: init.hud,
+            trackpad_swipe: init.trackpad_swipe,
             swipe_fingers: init.swipe_fingers,
             swipe_threshold: init.swipe_threshold,
+            trackpad_swipe_suppress_scroll: init.trackpad_swipe_suppress_scroll,
             focus_follows_mouse: init.focus_follows_mouse,
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
@@ -284,27 +295,8 @@ impl MainThreadAgent {
         self.callbacks = callbacks;
     }
 
-    pub(super) fn set_swipe_threshold(&mut self, threshold: SwipeThreshold) {
-        self.swipe_threshold = threshold;
-        if let Some(swipes) = &self.swipes {
-            swipes.set_threshold(threshold);
-        }
-    }
-
     fn listen_for_input(&mut self) {
-        if self.swipes.is_none() {
-            let sender = self.actions_sender.clone();
-            match macos::SwipeMonitor::install(
-                self.swipe_threshold,
-                move |swipe, fingers, point| {
-                    let swipe = WorkerAction::Swipe(swipe, fingers, point);
-                    drop(sender.send(Action::Worker(swipe)));
-                },
-            ) {
-                Ok(monitor) => self.swipes = Some(monitor),
-                Err(error) => log_event!("trackpad swipes unavailable: {error}"),
-            }
-        }
+        self.sync_swipe_monitor();
         self.input.listen();
     }
 
@@ -335,6 +327,7 @@ impl MainThreadAgent {
                     self.builtin_display.clear_auto_pause();
                     status_item::set_automatic(false);
                     self.automatic = false;
+                    self.sync_swipe_monitor();
                     self.sync_option_click_guard();
                     self.worker.reset_disconnected();
                     self.pending_restart = None;
@@ -562,6 +555,7 @@ impl MainThreadAgent {
     fn stop_automatic_and_restore(&mut self, kind: RestoreKind) {
         clear_window_operations_failed_error(&mut self.last_error);
         self.automatic = false;
+        self.sync_swipe_monitor();
         self.sync_option_click_guard();
         self.pending_automatic_start = false;
         self.builtin_display.clear_auto_pause();
@@ -651,12 +645,19 @@ impl MainThreadAgent {
                     if let Some(shortcuts) = probe.shortcuts {
                         self.apply_shortcuts(shortcuts);
                     }
+                    if let Some(on) = probe.trackpad_swipe {
+                        self.trackpad_swipe = on;
+                    }
                     if let Some(fingers) = probe.swipe_fingers {
-                        self.swipe_fingers = fingers;
+                        self.set_swipe_fingers(fingers);
                     }
                     if let Some(threshold) = probe.swipe_threshold {
                         self.set_swipe_threshold(threshold);
                     }
+                    if let Some(on) = probe.trackpad_swipe_suppress_scroll {
+                        self.trackpad_swipe_suppress_scroll = on;
+                    }
+                    self.sync_swipe_monitor();
                     if let Some(icon) = probe.menu_bar_icon {
                         status_item::set_visible(icon != crate::config::MenuBarIcon::Off);
                     }

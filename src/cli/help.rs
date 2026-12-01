@@ -170,6 +170,7 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  trackpad_swipe  true | false      Three-finger swipe switches workspaces (default: true);",
         "                                    read only with labs.swipe_switch on; get/show print the file's value",
         "  trackpad_swipe_threshold  3-40    Horizontal swipe travel as % of trackpad width (default: 15)",
+        "  trackpad_swipe_suppress_scroll  true | false  Suppress app scrolling during workspace swipes (default: true)",
         "  menu_bar_icon   full | compact | off  Menu bar icon: a glyph per display, one glyph, or none",
         "                                    (default: full); read only with labs.menu_bar_icon_style on",
         "  pause_on_builtin_display  true | false  Auto-pause on built-in display, resume on external (default: false)",

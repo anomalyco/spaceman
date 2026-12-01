@@ -37,6 +37,11 @@ Swipe                                                      // ws.swipe
 │   under the pointer (visible + occupied, in workspace order), stops at either end
 ├── Natural scrolling off (Trackpad settings) -> the directions flip, as with macOS Spaces: swipe
 │   right -> next, left -> previous. Read on every swipe
+├── Suppresses application ScrollWheel scrolling and post-lift momentum (<= 600 ms, clearing on
+│   MomentumPhase::End, fresh two-finger scroll, pointer press, or timeout) during recognized
+│   workspace swipes while tiling ([settings] trackpad_swipe_suppress_scroll = true by default,
+│   TOML/CLI escape hatch reloads live; uninstalled while paused, listen-only when false or when
+│   trackpad_swipe is off)
 ├── Suppressed while a pointer button is down or a window drag is active (including macOS
 │   Accessibility "Three Finger Drag")
 ├── An empty or partial trackpad report mid-swipe (fingers still down) no longer restarts the
@@ -719,7 +724,9 @@ on the same letter.
   `src/macos/swipes.rs` and `src/app/input.rs` (issue 151), configurable travel threshold and live
   reload in `src/swipe.rs`, `src/macos/swipes.rs`, `src/config/tests/swipe.rs`,
   `src/app/app_loop/probe.rs`, `src/cli/tests/config.rs`, and `agent/src/panes/shortcuts/tests.rs`
-  (issue 822), the Lab-gated off switch in
+  (issue 822), scroll and post-lift momentum suppression during recognized workspace swipes in
+  `src/swipe/suppress.rs`, `src/macos/swipes.rs`, `src/app/app_loop/swipes.rs`,
+  `src/config/tests/swipe.rs`, and `src/cli/tests/regressions.rs` (issue 832), the Lab-gated off switch in
   `trackpad_swipe_off_stops_swipes_only_with_its_lab_on_and_reloads_live`
   (`src/app/tests/workspace_order.rs`, issue 333), the four-finger Lab in
   `four_finger_swipe_lab_moves_the_swipe_to_four_fingers_and_reloads_live` (same file, issue 464;

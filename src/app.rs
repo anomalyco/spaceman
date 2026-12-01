@@ -545,8 +545,10 @@ pub struct PreparedAgent {
     hotkey_workspaces: Vec<WorkspaceId>,
     shortcuts: crate::shortcuts::Shortcuts,
     hud: bool,
+    trackpad_swipe: bool,
     swipe_fingers: Fingers,
     swipe_threshold: SwipeThreshold,
+    trackpad_swipe_suppress_scroll: bool,
     menu_bar_icon: crate::config::MenuBarIcon,
     focus_follows_mouse: bool,
     window_overlay: bool,
@@ -578,8 +580,10 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let (config, workspace_state) =
         recover_startup_metadata(Config::load(), load_workspace_state());
     let hud = config.hud();
+    let trackpad_swipe = config.trackpad_swipe();
     let swipe_fingers = config.swipe_fingers();
     let swipe_threshold = config.trackpad_swipe_threshold();
+    let trackpad_swipe_suppress_scroll = config.trackpad_swipe_suppress_scroll();
     let menu_bar_icon = config.menu_bar_icon();
     let focus_follows_mouse = config.labs().focus_follows_mouse;
     let window_overlay = config.labs().window_overlay;
@@ -639,8 +643,10 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             hotkey_workspaces,
             shortcuts,
             hud,
+            trackpad_swipe,
             swipe_fingers,
             swipe_threshold,
+            trackpad_swipe_suppress_scroll,
             menu_bar_icon,
             focus_follows_mouse,
             window_overlay,
@@ -711,8 +717,10 @@ impl PreparedAgent {
                 hotkey_workspaces: self.hotkey_workspaces,
                 shortcuts: self.shortcuts,
                 hud: self.hud,
+                trackpad_swipe: self.trackpad_swipe,
                 swipe_fingers: self.swipe_fingers,
                 swipe_threshold: self.swipe_threshold,
+                trackpad_swipe_suppress_scroll: self.trackpad_swipe_suppress_scroll,
                 focus_follows_mouse: self.focus_follows_mouse,
                 window_overlay: self.window_overlay,
                 command_tab: self.command_tab,
