@@ -7,6 +7,9 @@
 //!
 //! #850: an unrelated app's unavailable observation during the first mixed
 //! cycle must not skip that save.
+//!
+//! #851: the early cycle can instead see the departing tiles already off
+//! screen, their apps not yet reported, before macOS reports the Space change.
 
 use super::*;
 
@@ -37,18 +40,26 @@ fn departing_split_survives_mixed_cycles_on_either_side_of_settle_window() {
 fn departing_split_survives_unrelated_unavailable_app_in_first_mixed_cycle() {
     // #850: the first mixed cycle also reports an app with no tile on either
     // desktop as unavailable, alone and followed by a complete mixed cycle.
-    check_departing_split_with(3, 1, true);
-    check_departing_split_with(3, 2, true);
+    check_departing_split_with(3, 1, true, true);
+    check_departing_split_with(3, 2, true, true);
+}
+
+#[test]
+fn departing_split_survives_early_cycle_after_its_tiles_left_screen() {
+    // #851: the early cycle sees only the arriving windows; the departing
+    // tiles are already ordered out and their apps are not observed.
+    check_departing_split_with(3, 1, false, false);
 }
 
 fn check_departing_split(seconds_before_swipe: u64, mixed_cycles: usize) {
-    check_departing_split_with(seconds_before_swipe, mixed_cycles, false);
+    check_departing_split_with(seconds_before_swipe, mixed_cycles, false, true);
 }
 
 fn check_departing_split_with(
     seconds_before_swipe: u64,
     mixed_cycles: usize,
     first_unavailable: bool,
+    departing_seen: bool,
 ) {
     let mut rig = setup_826();
     let displays = builtin_display();
@@ -102,7 +113,17 @@ fn check_departing_split_with(
         for win in [&rig.a1, &rig.a2, &rig.b1] {
             rig.rt.backend.ordered_out.remove(&win.window_id);
         }
-        mid_swipe_cycle(&mut rig, &c2, split, first_unavailable && cycle == 0);
+        if !departing_seen {
+            rig.rt.backend.ordered_out.insert(rig.c1.window_id);
+            rig.rt.backend.ordered_out.insert(c2.window_id);
+        }
+        mid_swipe_cycle(
+            &mut rig,
+            &c2,
+            split,
+            first_unavailable && cycle == 0,
+            departing_seen,
+        );
     }
 
     let frames = &rig.rt.backend.frames;
@@ -145,6 +166,7 @@ fn mid_swipe_cycle(
     c2: &crate::PhysicalWindowId,
     split: (crate::Rect, crate::Rect),
     unrelated_unavailable: bool,
+    departing_seen: bool,
 ) {
     let displays = builtin_display();
     let cancelled = AtomicBool::new(false);
@@ -162,14 +184,18 @@ fn mid_swipe_cycle(
             None,
             &[(&rig.b1, frames[&rig.b1])],
         ),
-        app_obs(
-            "com.example.AppC",
-            &rig.c1.app,
-            Some(&rig.c1),
-            &[(&rig.c1, split.0)],
-        ),
-        app_obs("com.example.AppD", &c2.app, None, &[(c2, split.1)]),
     ];
+    if departing_seen {
+        applications.extend([
+            app_obs(
+                "com.example.AppC",
+                &rig.c1.app,
+                Some(&rig.c1),
+                &[(&rig.c1, split.0)],
+            ),
+            app_obs("com.example.AppD", &c2.app, None, &[(c2, split.1)]),
+        ]);
+    }
     if unrelated_unavailable {
         applications.push(crate::AppObservation::Unavailable {
             app: app_win(5, 501).app,

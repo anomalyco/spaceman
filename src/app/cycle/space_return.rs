@@ -22,7 +22,8 @@
 //! the settled pass commits it when its own capture cannot (#845). Later
 //! mid-swipe cycles that still see the departing tiles keep that save rather
 //! than dropping it (#848), and an unrelated app's unavailable observation
-//! does not skip it (#850).
+//! does not skip it (#850). A cycle that already sees the departing tiles off
+//! screen, with their apps not yet reported, saves the same way (#851).
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
@@ -406,7 +407,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // It does rule out restoring here, so keep the saved layout for a
         // complete pass.
         if departing_on_screen || has_unavailable {
-            if departing_on_screen {
+            // The departing tiles can also already be off screen, their apps
+            // unavailable until the Space change is reported; this cycle still
+            // tiles the returning windows beside them (#851).
+            if departing_on_screen
+                || self.departing_tiles_left(workspace, &matching, &observed_here, onscreen_frames)
+            {
                 self.save_provisional_departure(resolved, &matching, settings);
             }
             self.space_transition
@@ -503,6 +509,32 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .departed_layouts
             .provisional
             .insert((workspace, resolved.display_id.clone()), snapshot);
+    }
+
+    /// Whether every tile of `workspace` outside the `returning` layouts is
+    /// neither observed nor on screen.
+    fn departing_tiles_left(
+        &self,
+        workspace: WorkspaceId,
+        returning: &[DepartedSpaceSnapshot],
+        observed_here: &HashSet<crate::PhysicalWindowId>,
+        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
+    ) -> bool {
+        let Some(onscreen_frames) = onscreen_frames else {
+            return false;
+        };
+        self.workspaces
+            .engine(workspace)
+            .bound_windows()
+            .iter()
+            .filter(|window| {
+                !returning
+                    .iter()
+                    .any(|snapshot| snapshot.windows.contains(*window))
+            })
+            .all(|window| {
+                !observed_here.contains(window) && !onscreen_frames.contains_key(&window.window_id)
+            })
     }
 
     pub(super) fn commit_departing_space(&mut self, departing: Option<PendingSpaceDeparture>) {
