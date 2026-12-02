@@ -78,21 +78,18 @@ fn focused_marker(
     workspace: WorkspaceId,
     portrait: bool,
 ) -> Option<[f32; 4]> {
-    let screen_w = screen_w(portrait);
-    let (rests, _) = rest(entries, Some(workspace), portrait);
-    entries
+    let idx = entries
         .iter()
-        .zip(&rests)
-        .find(|(entry, _)| entry.workspace == workspace)
-        .map(|(_, &(x, _))| {
-            let height = SCREEN_H + 2.0 * PAD;
-            [
-                x - PAD,
-                (INNER - height) / 2.0,
-                screen_w + 2.0 * PAD,
-                height,
-            ]
-        })
+        .position(|entry| entry.workspace == workspace)?;
+    let screen_w = screen_w(portrait);
+    let x = EDGE + idx as f32 * (screen_w * SMALL + GAP);
+    let height = SCREEN_H + 2.0 * PAD;
+    Some([
+        x - PAD,
+        (INNER - height) / 2.0,
+        screen_w + 2.0 * PAD,
+        height,
+    ])
 }
 
 /// The row; `portrait` draws every screen tall, for a portrait display's row.

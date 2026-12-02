@@ -253,6 +253,27 @@ impl ScrollSuppressor {
         }
     }
 
+    /// Arms the bounded peel-off grace or post-lift momentum tail when an interactive
+    /// scrub commits on release after a motionless pause longer than `STALE_SECONDS`.
+    pub fn note_scrub_committed(&mut self, at: f64, touches: &[(f64, f64)]) {
+        if touches.is_empty() {
+            self.touch = TouchState::Idle;
+            self.momentum_window = Some((at, at + MOMENTUM_DEADLINE_SECONDS));
+        } else {
+            let (x, y) = centroid(touches);
+            self.touch = TouchState::Active {
+                start_x: x,
+                start_y: y,
+                last_at: at,
+                horizontal: true,
+                vertical: false,
+                fired: true,
+                peeling_since: Some(at),
+                saw_scroll_began: false,
+            };
+        }
+    }
+
     /// Feeds one accepted touch frame at `at` (seconds), with `swipe_fired` true
     /// when `SwipeTracker` fired a workspace step for `self.fingers` on this frame.
     pub fn on_frame(&mut self, at: f64, touches: &[(f64, f64)], swipe_fired: bool) {

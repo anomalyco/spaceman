@@ -226,7 +226,8 @@ fn scrub_holds_hud_open_until_commit_or_cancel_and_works_when_passive_hud_is_off
     assert_eq!(flow.tick(8_000 + HOLD_MS + LEAVE_MS), HudTick::Gone);
 
     // With passive HUD disabled, scrub still shows while fingers are down and dismisses
-    // cleanly after SCRUB_DISMISS_MS on cancel.
+    // cleanly after SCRUB_DISMISS_MS on cancel and commit — even when redundant
+    // set_enabled(false, ...) snapshot refreshes arrive during the snap hold.
     let mut off = HudFlow::new(false);
     assert_eq!(
         off.scrub_update(sample_row(1), 0.2, ws(1), 10_000),
@@ -235,8 +236,21 @@ fn scrub_holds_hud_open_until_commit_or_cancel_and_works_when_passive_hud_is_off
     assert!(off.view(false).unwrap().shown);
     assert!(off.scrub_cancel(10_500));
     assert!(!off.is_scrubbing());
+    assert!(!off.set_enabled(false, 10_510));
     assert_eq!(off.tick(10_500 + SCRUB_DISMISS_MS - 1), HudTick::Idle);
     assert_eq!(off.tick(10_500 + SCRUB_DISMISS_MS), HudTick::Leave);
+
+    let mut off_commit = HudFlow::new(false);
+    off_commit.scrub_update(sample_row(1), 0.65, ws(2), 15_000);
+    off_commit.mark_drawn();
+    assert!(off_commit.scrub_commit(ws(2), 15_200));
+    assert!(!off_commit.set_enabled(false, 15_220));
+    assert!(off_commit.view(false).unwrap().shown);
+    assert_eq!(
+        off_commit.tick(15_200 + SCRUB_DISMISS_MS - 1),
+        HudTick::Idle
+    );
+    assert_eq!(off_commit.tick(15_200 + SCRUB_DISMISS_MS), HudTick::Leave);
 
     // With passive HUD enabled, cancel holds for RESUME_HOLD_MS before fading out.
     let mut on = HudFlow::new(true);
@@ -262,6 +276,18 @@ fn scrub_preserves_visited_empty_workspace_without_wobbling_capsule_width() {
     assert_eq!(
         entries.iter().map(|e| e.workspace).collect::<Vec<_>>(),
         vec![ws(1), ws(2), ws(3), ws(4)]
+    );
+
+    // Starting a new scrub while the HUD is still shown prunes stale ghost empty cells
+    // (workspace 4 is no longer in sample_row(2)) so drawn entries stay 1:1 with the scrub row.
+    flow.scrub_update(sample_row(2), 1.0, ws(2), 1_300);
+    let scrubbed_entries = flow.view(false).unwrap().entries();
+    assert_eq!(
+        scrubbed_entries
+            .iter()
+            .map(|e| e.workspace)
+            .collect::<Vec<_>>(),
+        vec![ws(1), ws(2), ws(3)]
     );
 }
 

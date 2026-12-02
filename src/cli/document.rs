@@ -73,7 +73,6 @@ pub(crate) struct LabsDoc {
     pub route_all_windows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_bar_icon_style: Option<bool>,
-
 }
 
 impl LabsDoc {

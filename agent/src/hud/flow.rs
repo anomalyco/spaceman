@@ -307,8 +307,16 @@ impl HudFlow {
             self.hovered = false;
             self.menu_open = false;
             self.visited_empty.clear();
-        } else if self.fresh && self.drawn.get() {
-            self.fresh = false;
+        } else {
+            if self.fresh && self.drawn.get() {
+                self.fresh = false;
+            }
+            if self.scrub.is_none() {
+                // Starting a scrub while the HUD is already up: prune any stale ghost empty
+                // cells from a prior switch so drawn entries stay 1:1 with `row.workspaces`.
+                self.visited_empty
+                    .retain(|ws| row.workspaces.iter().any(|entry| entry.workspace == *ws));
+            }
         }
         if let Some(visible) = row.visible {
             let is_empty = row
@@ -452,6 +460,9 @@ impl HudFlow {
     /// Updates `enabled`; returns `true` if a shown workspace HUD starts to leave now.
     /// An active status toast keeps showing until its hold expires.
     pub fn set_enabled(&mut self, enabled: bool, now_ms: u64) -> bool {
+        if self.enabled == enabled {
+            return false;
+        }
         self.enabled = enabled;
         if !enabled
             && self.scrub.is_none()

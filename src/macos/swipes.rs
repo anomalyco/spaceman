@@ -16,8 +16,9 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSUserDefaults};
 
 use crate::swipe::{
-    Fingers, MomentumPhase, ScrollEvent, ScrollPhase, ScrollSuppressor, ScrubEvent, ScrubTracker,
-    SpaceSlide, Swipe, SwipeThreshold, SwipeTracker, TouchFilter, TouchReport,
+    Fingers, MomentumPhase, SCRUB_HOLD_STALE_SECONDS, ScrollEvent, ScrollPhase, ScrollSuppressor,
+    ScrubEvent, ScrubTracker, SpaceSlide, Swipe, SwipeThreshold, SwipeTracker, TouchFilter,
+    TouchReport,
 };
 
 /// A gap this long between gesture frames means the lift was missed (matches
@@ -138,6 +139,29 @@ impl SwipeGate {
     ) -> Option<GateOutput> {
         let all_new = self.touches.are_all_new(report.identities);
         self.scroll.note_raw_report(report, all_new);
+        let count = report.touching.len();
+        // A fresh multi-finger gesture at a non-configured finger count (e.g. a brand-new
+        // two-finger scroll after a lost scrub lift) must cancel the scrub immediately and
+        // fail scroll open instead of being held as a partial report or committing as peel-off.
+        if self.scrub_mode
+            && self.scrub.is_scrubbing()
+            && count >= 2
+            && (report.began == count || all_new)
+            && Fingers::of(count) != Some(self.scrub.fingers())
+        {
+            let cancelled = self.scrub.reset();
+            self.touches.reset();
+            self.tracker.reset();
+            self.scroll.reset();
+            self.suppressed = false;
+            self.sliding_spaces = false;
+            self.space_slide.reset();
+            self.last_space_note = None;
+            self.space_gesture_note_due = false;
+            let _ = self.touches.report(at, report);
+            let _ = self.frame_event_with_lift(at, report.touching, pointer_down, report.lifted);
+            return cancelled.map(GateOutput::Scrub);
+        }
         let Some(accepted) = self.touches.report(at, report) else {
             // Keep the stale timers in step: a skipped report is not a gap.
             self.last_frame = Some(at);
@@ -156,21 +180,37 @@ impl SwipeGate {
             if self.scrub_mode {
                 cancelled = self.scrub.reset();
             }
-            let _ = self.frame_event(at, &[], pointer_down);
+            let _ = self.frame_event_with_lift(at, &[], pointer_down, false);
         }
-        self.frame_event(at, &accepted.touches, pointer_down)
+        self.frame_event_with_lift(at, &accepted.touches, pointer_down, report.lifted)
             .or_else(|| cancelled.map(GateOutput::Scrub))
     }
 
+    #[cfg(test)]
     fn frame_event(
         &mut self,
         at: f64,
         touches: &[(f64, f64)],
         pointer_down: bool,
     ) -> Option<GateOutput> {
+        self.frame_event_with_lift(at, touches, pointer_down, false)
+    }
+
+    fn frame_event_with_lift(
+        &mut self,
+        at: f64,
+        touches: &[(f64, f64)],
+        pointer_down: bool,
+        lifted: bool,
+    ) -> Option<GateOutput> {
+        let stale_limit = if self.scrub_mode && self.scrub.is_scrubbing() {
+            SCRUB_HOLD_STALE_SECONDS
+        } else {
+            STALE_SECONDS
+        };
         if self
             .last_frame
-            .is_some_and(|last| !(at >= last && at - last <= STALE_SECONDS))
+            .is_some_and(|last| !(at >= last && at - last <= stale_limit))
         {
             self.suppressed = false;
             self.touching = false;
@@ -191,14 +231,20 @@ impl SwipeGate {
             if was_sliding {
                 self.space_gesture_note_due = true;
             }
-            self.scroll.on_frame(at, touches, false);
-            return if self.scrub_mode {
-                self.scrub.frame(at, touches).map(GateOutput::Scrub)
+            let output = if self.scrub_mode {
+                self.scrub
+                    .frame_with_lift(at, touches, lifted)
+                    .map(GateOutput::Scrub)
             } else {
                 self.tracker
                     .frame(at, touches)
                     .map(|(swipe, fingers)| GateOutput::Step(swipe, fingers))
             };
+            self.scroll.on_frame(at, touches, false);
+            if matches!(output, Some(GateOutput::Scrub(ScrubEvent::Commit { .. }))) {
+                self.scroll.note_scrub_committed(at, touches);
+            }
+            return output;
         }
         self.touching = true;
         if pointer_down {
@@ -216,7 +262,7 @@ impl SwipeGate {
             return None;
         }
         let (output, recognized) = if self.scrub_mode {
-            let event = self.scrub.frame(at, touches);
+            let event = self.scrub.frame_with_lift(at, touches, lifted);
             let active = self.scrub.is_scrubbing();
             (event.map(GateOutput::Scrub), active)
         } else {
@@ -228,6 +274,9 @@ impl SwipeGate {
             )
         };
         self.scroll.on_frame(at, touches, recognized);
+        if matches!(output, Some(GateOutput::Scrub(ScrubEvent::Commit { .. }))) {
+            self.scroll.note_scrub_committed(at, touches);
+        }
         // Tracked apart from the workspace swipe, which a finger-count change
         // spends while macOS goes on sliding between desktops (#677).
         let slid = self.space_slide.frame(touches);
@@ -1293,5 +1342,157 @@ mod tests {
             ),
             Some(GateOutput::Scrub(ScrubEvent::Cancel))
         );
+    }
+
+    #[test]
+    fn scrub_motionless_pause_then_peel_off_commits_while_fresh_two_finger_landing_cancels() {
+        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::NORMAL, true);
+        let horiz = |phase, dx| ScrollEvent {
+            is_continuous: true,
+            phase,
+            momentum: MomentumPhase::None,
+            delta_x: dx,
+            delta_y: 0.0,
+        };
+        let coast = |momentum| ScrollEvent {
+            is_continuous: true,
+            phase: ScrollPhase::None,
+            momentum,
+            delta_x: -4.0,
+            delta_y: 0.0,
+        };
+
+        // (a) Scrub -> 0.8s motionless pause -> natural 3 -> 2 peel-off (lifted: true) commits
+        //     and suppresses the peel-off and post-lift momentum tail!
+        assert_eq!(
+            gate.report_event(
+                0.0,
+                TouchReport {
+                    touching: &fingers(0.75, 0.5, 3),
+                    began: 3,
+                    lifted: false,
+                    identities: &[1, 2, 3],
+                },
+                false,
+            ),
+            None
+        );
+        assert!(matches!(
+            gate.report_event(
+                0.02,
+                TouchReport {
+                    touching: &fingers(0.45, 0.5, 3),
+                    began: 0,
+                    lifted: false,
+                    identities: &[1, 2, 3],
+                },
+                false,
+            ),
+            Some(GateOutput::Scrub(ScrubEvent::Update {
+                target_offset: 1,
+                ..
+            }))
+        ));
+        // 0.8s motionless pause, then ring finger lifts (3 -> 2 with lifted: true).
+        assert_eq!(
+            gate.report_event(
+                0.82,
+                TouchReport {
+                    touching: &fingers(0.45, 0.5, 2),
+                    began: 0,
+                    lifted: true,
+                    identities: &[1, 2],
+                },
+                false,
+            ),
+            Some(GateOutput::Scrub(ScrubEvent::Commit { steps: 1 }))
+        );
+        assert!(gate.is_scroll_armed());
+        assert!(gate.should_suppress_scroll(0.83, horiz(ScrollPhase::Changed, -3.0)));
+        // Final lift to 0 contacts arms post-lift momentum suppression until MomentumPhase::End.
+        assert_eq!(
+            gate.report_event(
+                0.85,
+                TouchReport {
+                    touching: &[],
+                    began: 0,
+                    lifted: true,
+                    identities: &[],
+                },
+                false,
+            ),
+            None
+        );
+        assert!(gate.should_suppress_scroll(0.87, coast(MomentumPhase::Begin)));
+        assert!(gate.should_suppress_scroll(0.90, coast(MomentumPhase::End)));
+        assert!(!gate.is_scroll_armed());
+
+        // (b) Scrub -> missed lift -> fresh 2-finger scroll at both 0.2s and 0.8s later
+        //     (lifted: false, began: 2, all_new) immediately cancels scrub and fails scroll open.
+        for (start, delay) in [(2.0, 0.2), (5.0, 0.8)] {
+            assert_eq!(
+                gate.report_event(
+                    start,
+                    TouchReport {
+                        touching: &fingers(0.75, 0.5, 3),
+                        began: 3,
+                        lifted: false,
+                        identities: &[10, 11, 12],
+                    },
+                    false,
+                ),
+                None
+            );
+            assert!(matches!(
+                gate.report_event(
+                    start + 0.02,
+                    TouchReport {
+                        touching: &fingers(0.45, 0.5, 3),
+                        began: 0,
+                        lifted: false,
+                        identities: &[10, 11, 12],
+                    },
+                    false,
+                ),
+                Some(GateOutput::Scrub(ScrubEvent::Update {
+                    target_offset: 1,
+                    ..
+                }))
+            ));
+            let at = start + 0.02 + delay;
+            assert_eq!(
+                gate.report_event(
+                    at,
+                    TouchReport {
+                        touching: &fingers(0.50, 0.5, 2),
+                        began: 2,
+                        lifted: false,
+                        identities: &[20, 21],
+                    },
+                    false,
+                ),
+                Some(GateOutput::Scrub(ScrubEvent::Cancel)),
+                "delay={delay}"
+            );
+            assert!(
+                !gate.is_scroll_armed(),
+                "delay={delay} must fail scroll open"
+            );
+            assert!(!gate.should_suppress_scroll(at + 0.01, horiz(ScrollPhase::Began, -8.0)));
+            // Clear the 2-finger touch before the next iteration.
+            assert_eq!(
+                gate.report_event(
+                    at + 0.05,
+                    TouchReport {
+                        touching: &[],
+                        began: 0,
+                        lifted: true,
+                        identities: &[],
+                    },
+                    false,
+                ),
+                None
+            );
+        }
     }
 }

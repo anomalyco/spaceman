@@ -71,11 +71,7 @@ enum State {
     /// vertical travel (disqualify for Mission Control / App Exposé).
     Pending { start_x: f64, start_y: f64 },
     /// Horizontal scrub is actively tracking fingers.
-    Scrubbing {
-        start_x: f64,
-        progress: f64,
-        target_offset: isize,
-    },
+    Scrubbing { start_x: f64, target_offset: isize },
     /// Gesture ended or disqualified: ignore remaining touches until all fingers lift.
     Spent,
 }
@@ -192,9 +188,20 @@ impl ScrubTracker {
         }
     }
 
-    /// Feeds one accepted touch frame at `at` (seconds); `touches` are the contacts on
-    /// the trackpad, each `(x, y)` normalized in `0..=1`.
+    /// Feeds one accepted touch frame at `at` (seconds) without an explicit lift signal.
     pub fn frame(&mut self, at: f64, touches: &[(f64, f64)]) -> Option<ScrubEvent> {
+        self.frame_with_lift(at, touches, false)
+    }
+
+    /// Feeds one accepted touch frame at `at` (seconds); `touches` are the contacts on
+    /// the trackpad, each `(x, y)` normalized in `0..=1`, and `lifted` reports whether
+    /// AppKit reported any contact ending or cancelling in this report.
+    pub fn frame_with_lift(
+        &mut self,
+        at: f64,
+        touches: &[(f64, f64)],
+        lifted: bool,
+    ) -> Option<ScrubEvent> {
         let elapsed = self.last_frame.map(|last| at - last);
         let stale_short = elapsed.is_some_and(|dt| !(0.0..=STALE_SECONDS).contains(&dt));
         let stale_scrub = elapsed.is_some_and(|dt| !(0.0..=SCRUB_HOLD_STALE_SECONDS).contains(&dt));
@@ -203,7 +210,6 @@ impl ScrubTracker {
         if let State::Scrubbing {
             start_x,
             target_offset,
-            ..
         } = self.state
         {
             if stale_scrub {
@@ -217,14 +223,16 @@ impl ScrubTracker {
             let expected = self.expected_count();
             if touches.len() < expected {
                 // Finger peel-off on release: commit the last full-count selection at once
-                // without letting the shifting partial centroid jump the marker. If this
-                // lower-count touch arrived after STALE_SECONDS, treat it as a fresh
-                // pointer/scroll gesture after a lost lift and fail safe with Cancel.
+                // without letting the shifting partial centroid jump the marker. If AppKit
+                // explicitly reported a lift (even after a motionless pause > 0.5s, bounded
+                // by SCRUB_HOLD_STALE_SECONDS), commit; if no lift was reported and the gap
+                // exceeded STALE_SECONDS, treat it as a fresh gesture after a lost lift and
+                // fail safe with Cancel.
                 self.state = State::Spent;
-                return Some(if stale_short {
-                    ScrubEvent::Cancel
-                } else {
+                return Some(if lifted || !stale_short {
                     Self::finish(target_offset)
+                } else {
+                    ScrubEvent::Cancel
                 });
             }
             if touches.len() > expected {
@@ -237,7 +245,6 @@ impl ScrubTracker {
             let next_offset = Self::nearest_offset(progress);
             self.state = State::Scrubbing {
                 start_x,
-                progress,
                 target_offset: next_offset,
             };
             return Some(ScrubEvent::Update {
@@ -301,7 +308,6 @@ impl ScrubTracker {
         let target_offset = Self::nearest_offset(progress);
         self.state = State::Scrubbing {
             start_x,
-            progress,
             target_offset,
         };
         Some(ScrubEvent::Update {

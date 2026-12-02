@@ -66,6 +66,7 @@ impl MainThreadAgent {
         }
         // Drop any previous tap before creating the replacement so WindowServer
         // never holds two Spaceman trackpad taps at once.
+        self.cancel_active_scrub();
         self.swipes = None;
         let sender = self.actions_sender.clone();
         let wake = Arc::clone(&self.hotkey_wake);
