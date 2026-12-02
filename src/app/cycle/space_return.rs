@@ -27,6 +27,12 @@
 //! the arriving desktop has no saved layout, an early cycle that sees its
 //! windows arrive from off screen beside the departing tiles saves the same
 //! provisional layout before tiling them together (#857).
+//!
+//! A Control+arrow return brings the exact same windows on screen moments
+//! before macOS reports the Space change, so no hold covers the cycle that
+//! sees them and the previous slide no longer counts as just settled. That
+//! cycle keeps the saved layout for the pass after the report instead of
+//! discarding it, for at most [`PRE_REPORT_HOLD`] (#862).
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
@@ -37,6 +43,10 @@ const MAX_DEPARTED_SPACES_PER_KEY: usize = 16;
 /// How long a provisional save from a cycle that saw arriving windows stays
 /// the one to keep while the slide that brought them finishes (#848, #857).
 const PROVISIONAL_FRESH: Duration = Duration::from_secs(4);
+
+/// How long a saved layout whose exact windows came back on screen before
+/// macOS reported the Space change waits for that report to settle (#862).
+const PRE_REPORT_HOLD: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 pub(in crate::app) struct DepartedSpaces {
@@ -61,6 +71,9 @@ struct DepartedSpaceSnapshot {
     minimum_sizes: HashMap<crate::PhysicalWindowId, (i32, i32)>,
     constrained: HashMap<crate::PhysicalWindowId, (crate::Rect, crate::Rect)>,
     saved_at: Instant,
+    /// When a cycle first saw these exact windows back on screen with no
+    /// slide just settled, keeping the layout for the coming report (#862).
+    awaiting_report_since: Option<Instant>,
 }
 
 impl DepartedSpaces {
@@ -313,6 +326,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             minimum_sizes,
             constrained,
             saved_at: self.backend.now(),
+            awaiting_report_since: None,
         }
     }
 
@@ -444,7 +458,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(None);
         }
         let slide_settled = self.space_slide_just_settled();
-        let Ok([snapshot]) = <[DepartedSpaceSnapshot; 1]>::try_from(matching) else {
+        let Ok([mut snapshot]) = <[DepartedSpaceSnapshot; 1]>::try_from(matching) else {
             log_event!(
                 "space slide: workspace {workspace} on {} discarded departed Space layouts (merged windows)",
                 resolved.display_id
@@ -466,6 +480,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         && onscreen_frames
                             .is_some_and(|onscreen| !onscreen.contains_key(&existing.window_id)))
             });
+        if !slide_settled && snapshot.windows == observed_here && no_slot_conflict {
+            // The exact same windows came back before macOS reported the
+            // Space change (a Control+arrow return): keep the layout for the
+            // pass after the report rather than tiling them afresh (#862).
+            let now = self.backend.now();
+            let since = *snapshot.awaiting_report_since.get_or_insert(now);
+            if now < since + PRE_REPORT_HOLD {
+                log_event!(
+                    "space slide: workspace {workspace} on {} kept departed Space layout until the Space change is reported",
+                    resolved.display_id
+                );
+                self.space_transition
+                    .departed_layouts
+                    .by_target
+                    .entry(key)
+                    .or_default()
+                    .push(snapshot);
+                return Ok(None);
+            }
+        }
         if !slide_settled || snapshot.windows != observed_here || !no_slot_conflict {
             log_event!(
                 "space slide: workspace {workspace} on {} discarded departed Space layout (windows changed)",
