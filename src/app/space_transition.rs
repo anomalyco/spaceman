@@ -39,6 +39,10 @@ pub(super) struct SpaceTransitionState {
     /// In-memory layouts released by a macOS Space departure, keyed by
     /// `(workspace, display_id)` (#826).
     pub(super) departed_layouts: cycle::DepartedSpaces,
+    /// When the running background cycle started. A slow Accessibility
+    /// snapshot must not push that cycle's arrival decisions past
+    /// [`SLIDE_ARRIVAL_WINDOW`] (#860).
+    pub(super) cycle_started_at: Option<Instant>,
 }
 
 impl SpaceTransitionState {
@@ -305,14 +309,35 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.space_transition.settled_offscreen.contains(&window_id)
     }
 
+    /// Runs one background cycle, judging its Space-arrival decisions at the
+    /// time it started rather than after its Accessibility snapshot (#860).
+    pub(super) fn cycle(
+        &mut self,
+        outputs: macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> Result<CycleStatus, String> {
+        let started = Some(self.backend.now());
+        let outer = std::mem::replace(&mut self.space_transition.cycle_started_at, started);
+        let status = self.run_cycle(outputs, cancelled);
+        self.space_transition.cycle_started_at = outer;
+        status
+    }
+
     /// Whether a macOS Space slide settled moments ago. The first cycles after
     /// it see the desktop it brought on screen; a window it ordered out is on
-    /// the desktop it left, not a flaky snapshot (#431).
+    /// the desktop it left, not a flaky snapshot (#431). Inside a cycle this is
+    /// judged at the cycle's start, so one that began within the arrival window
+    /// keeps treating its observation as the arrival however long the
+    /// Accessibility snapshot took (#860).
     pub(super) fn space_slide_just_settled(&mut self) -> bool {
         let Some(settled) = self.space_transition_settled_at() else {
             return false;
         };
-        self.backend.now() < settled + SLIDE_ARRIVAL_WINDOW
+        let at = self
+            .space_transition
+            .cycle_started_at
+            .unwrap_or_else(|| self.backend.now());
+        at < settled + SLIDE_ARRIVAL_WINDOW
     }
 
     /// Whether a parked window of the frontmost app that is back on screen was

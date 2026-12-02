@@ -192,6 +192,8 @@ struct FakeBackend {
     launch_outcome: Option<bool>,
     /// Virtual time: it moves only when a test advances it.
     clock: FakeClock,
+    /// How long each Accessibility snapshot takes on the fake clock (#860).
+    snapshot_delay: Duration,
     /// Bundle ID, title and whether Accessibility resolved it, by window ID, for windows
     /// no observation lists.
     rule_probes: HashMap<u32, (&'static str, Option<&'static str>, bool)>,
@@ -304,6 +306,7 @@ impl WorkspaceBackend for FakeBackend {
         outputs: &macos::DisplayOutputs,
     ) -> Result<crate::NativeObservation, String> {
         self.snapshot_count += 1;
+        self.advance(self.snapshot_delay);
         if let Some(cancelled) = self.cancel_on_snapshot.take() {
             cancelled.store(true, Ordering::Release);
         }

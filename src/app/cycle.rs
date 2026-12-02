@@ -98,7 +98,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
     }
 
-    pub(super) fn cycle(
+    /// One background cycle; see `cycle`, which times it for Space slides.
+    pub(super) fn run_cycle(
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
