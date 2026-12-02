@@ -7,7 +7,7 @@ use spaceman::{
         UpdateChannel, load_path,
     },
     spacing::{self, SpacingKey},
-    swipe::SwipeThreshold,
+    swipe::{Fingers, SwipeThreshold},
 };
 
 use super::{
@@ -63,6 +63,7 @@ enum SettingKey {
     UpdateChannel,
     MouseFollowsFocus,
     TrackpadSwipe,
+    TrackpadSwipeFingers,
     TrackpadSwipeThreshold,
     TrackpadSwipeSuppressScroll,
     MenuBarIcon,
@@ -82,6 +83,7 @@ impl SettingKey {
             "update_channel" => Ok(Self::UpdateChannel),
             "mouse_follows_focus" => Ok(Self::MouseFollowsFocus),
             "trackpad_swipe" => Ok(Self::TrackpadSwipe),
+            "trackpad_swipe_fingers" => Ok(Self::TrackpadSwipeFingers),
             "trackpad_swipe_threshold" => Ok(Self::TrackpadSwipeThreshold),
             "trackpad_swipe_suppress_scroll" => Ok(Self::TrackpadSwipeSuppressScroll),
             "menu_bar_icon" => Ok(Self::MenuBarIcon),
@@ -92,10 +94,10 @@ impl SettingKey {
                 format!(
                     "unknown setting {raw:?}; valid keys: hud, hud_style, hud_position, layout, \
                      update_channel, mouse_follows_focus, trackpad_swipe, \
-                     trackpad_swipe_threshold, trackpad_swipe_suppress_scroll, menu_bar_icon, \
-                     pause_on_builtin_display, per_display_workspaces, gaps.inner, gaps.outer, \
-                     gaps.top, gaps.bottom, gaps.left, gaps.right, single_window_max_width, \
-                     single_window_max_height"
+                     trackpad_swipe_fingers, trackpad_swipe_threshold, \
+                     trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
+                     per_display_workspaces, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
+                     gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
             }),
         }
@@ -110,6 +112,7 @@ impl SettingKey {
             Self::UpdateChannel => "update_channel",
             Self::MouseFollowsFocus => "mouse_follows_focus",
             Self::TrackpadSwipe => "trackpad_swipe",
+            Self::TrackpadSwipeFingers => "trackpad_swipe_fingers",
             Self::TrackpadSwipeThreshold => "trackpad_swipe_threshold",
             Self::TrackpadSwipeSuppressScroll => "trackpad_swipe_suppress_scroll",
             Self::MenuBarIcon => "menu_bar_icon",
@@ -121,7 +124,8 @@ impl SettingKey {
     }
 
     /// What the file asks for, every unset key at its default, as text and as JSON.
-    fn read(self, settings: &SettingsDoc) -> (String, serde_json::Value) {
+    fn read(self, doc: &ConfigDoc) -> (String, serde_json::Value) {
+        let settings = &doc.settings;
         match self {
             Self::Hud => {
                 let hud = settings.effective_hud();
@@ -162,6 +166,10 @@ impl SettingKey {
             Self::TrackpadSwipe => {
                 let on = settings.effective_trackpad_swipe();
                 (on.to_string(), serde_json::Value::Bool(on))
+            }
+            Self::TrackpadSwipeFingers => {
+                let value = doc.effective_trackpad_swipe_fingers();
+                (value.to_string(), serde_json::Value::from(value))
             }
             Self::TrackpadSwipeThreshold => {
                 let value = settings.effective_trackpad_swipe_threshold();
@@ -204,6 +212,7 @@ impl SettingKey {
             Self::UpdateChannel => settings.update_channel.is_some(),
             Self::MouseFollowsFocus => settings.mouse_follows_focus.is_some(),
             Self::TrackpadSwipe => settings.trackpad_swipe.is_some(),
+            Self::TrackpadSwipeFingers => settings.trackpad_swipe_fingers.is_some(),
             Self::TrackpadSwipeThreshold => settings.trackpad_swipe_threshold.is_some(),
             Self::TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll.is_some(),
             Self::MenuBarIcon => settings.menu_bar_icon.is_some(),
@@ -224,6 +233,7 @@ impl SettingKey {
             Self::UpdateChannel => settings.update_channel = None,
             Self::MouseFollowsFocus => settings.mouse_follows_focus = None,
             Self::TrackpadSwipe => settings.trackpad_swipe = None,
+            Self::TrackpadSwipeFingers => settings.trackpad_swipe_fingers = None,
             Self::TrackpadSwipeThreshold => settings.trackpad_swipe_threshold = None,
             Self::TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll = None,
             Self::MenuBarIcon => settings.menu_bar_icon = None,
@@ -262,17 +272,6 @@ impl Key {
             Self::Setting(key) => key.as_str(),
             Self::Lab(LabFeature::Scratchpad) => "labs.scratchpad",
             Self::Lab(LabFeature::Activity) => "labs.activity",
-            Self::Lab(LabFeature::PortraitEdgeRows) => "labs.portrait_edge_rows",
-            Self::Lab(LabFeature::PhysicalDisplays) => "labs.physical_displays",
-            Self::Lab(LabFeature::RecentFocus) => "labs.recent_focus",
-            Self::Lab(LabFeature::SwipeSwitch) => "labs.swipe_switch",
-            Self::Lab(LabFeature::EmptyWorkspaceFocus) => "labs.empty_workspace_focus",
-            Self::Lab(LabFeature::FloatFollowsDisplay) => "labs.float_follows_display",
-            Self::Lab(LabFeature::WorkspaceSteps) => "labs.workspace_steps",
-            Self::Lab(LabFeature::FourFingerSwipe) => "labs.four_finger_swipe",
-            Self::Lab(LabFeature::SingleWindowHeight) => "labs.single_window_height",
-            Self::Lab(LabFeature::RouteAllWindows) => "labs.route_all_windows",
-            Self::Lab(LabFeature::MenuBarIconStyle) => "labs.menu_bar_icon_style",
             Self::Lab(LabFeature::FocusFollowsMouse) => "labs.focus_follows_mouse",
             Self::Lab(LabFeature::WindowOverlay) => "labs.window_overlay",
             Self::Lab(LabFeature::CommandTab) => "labs.command_tab",
@@ -282,7 +281,7 @@ impl Key {
     /// What the file asks for, every unset key at its default, as text and as JSON.
     fn read(self, doc: &ConfigDoc) -> (String, serde_json::Value) {
         match self {
-            Self::Setting(key) => key.read(&doc.settings),
+            Self::Setting(key) => key.read(doc),
             Self::Lab(feature) => {
                 let on = doc.labs.is_some_and(|labs| labs.enabled(feature));
                 (on.to_string(), serde_json::Value::Bool(on))
@@ -372,7 +371,7 @@ fn run_show(args: &[&str], path_override: Option<&Path>) -> Result<String, Strin
             exists,
             version: doc.version,
             settings,
-            labs: doc.labs,
+            labs: doc.labs.and_then(LabsDoc::active),
             rules,
             workspaces: doc.workspaces,
             shortcuts: doc.shortcuts,
@@ -411,6 +410,7 @@ enum SettingValue {
     UpdateChannel(UpdateChannel),
     MouseFollowsFocus(MouseFollowsFocus),
     TrackpadSwipe(bool),
+    TrackpadSwipeFingers(Fingers),
     TrackpadSwipeThreshold(SwipeThreshold),
     TrackpadSwipeSuppressScroll(bool),
     MenuBarIcon(MenuBarIcon),
@@ -462,6 +462,15 @@ impl SettingValue {
                 }),
             SettingKey::TrackpadSwipe => {
                 parse_switch(Key::Setting(key), raw_value).map(Self::TrackpadSwipe)
+            }
+            SettingKey::TrackpadSwipeFingers => {
+                let parsed: i64 = raw_value.parse().map_err(|_| {
+                    format!(
+                        "invalid value for {}: expected 3 or 4, got {raw_value:?}",
+                        key.as_str()
+                    )
+                })?;
+                Fingers::check(parsed).map(Self::TrackpadSwipeFingers)
             }
             SettingKey::TrackpadSwipeThreshold => {
                 let parsed = parse_percent(key, raw_value)?;
@@ -563,6 +572,18 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                     serde_json::Value::Bool(parsed),
                 )
             }
+            SettingValue::TrackpadSwipeFingers(parsed) => {
+                let count = parsed.count();
+                doc.settings.trackpad_swipe_fingers = Some(i64::from(count));
+                if let Some(labs) = &mut doc.labs {
+                    labs.four_finger_swipe = None;
+                }
+                doc.prune_labs();
+                (
+                    format!("set trackpad_swipe_fingers = {count}"),
+                    serde_json::Value::from(count),
+                )
+            }
             SettingValue::TrackpadSwipeThreshold(parsed) => {
                 let percent = parsed.percent();
                 doc.settings.trackpad_swipe_threshold = Some(i64::from(percent));
@@ -644,6 +665,18 @@ fn run_reset(args: &[&str], path_override: Option<&Path>) -> Result<String, Stri
     let path = resolve_config_path(path_override)?;
     let (text, value) = ConfigDoc::edit_locked(&path, |doc| {
         let changed = match key {
+            Key::Setting(SettingKey::TrackpadSwipeFingers) => {
+                let had_setting = doc.settings.trackpad_swipe_fingers.take().is_some();
+                let had_legacy = doc
+                    .labs
+                    .as_mut()
+                    .and_then(|labs| labs.four_finger_swipe.take())
+                    .is_some();
+                if had_legacy {
+                    doc.prune_labs();
+                }
+                had_setting || had_legacy
+            }
             Key::Setting(setting) => {
                 let changed = setting.is_set(&doc.settings);
                 if changed {

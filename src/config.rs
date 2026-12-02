@@ -27,7 +27,7 @@ use crate::{
     DisplaySelector, ObservedWindow, WorkspaceId, Workspaces,
     shortcuts::{RawShortcuts, Shortcuts},
     spacing::{Spacing, SpacingKey, check_outer},
-    swipe::SwipeThreshold,
+    swipe::{Fingers, SwipeThreshold},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +39,7 @@ struct AppSettings {
     update_channel: UpdateChannel,
     mouse_follows_focus: MouseFollowsFocus,
     trackpad_swipe: bool,
+    trackpad_swipe_fingers: Fingers,
     trackpad_swipe_threshold: SwipeThreshold,
     trackpad_swipe_suppress_scroll: bool,
     menu_bar_icon: MenuBarIcon,
@@ -57,6 +58,7 @@ impl Default for AppSettings {
             update_channel: UpdateChannel::default(),
             mouse_follows_focus: MouseFollowsFocus::default(),
             trackpad_swipe: true,
+            trackpad_swipe_fingers: Fingers::default(),
             trackpad_swipe_threshold: SwipeThreshold::default(),
             trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::default(),
@@ -97,8 +99,7 @@ pub enum WindowDisposition {
 struct WindowRule {
     matcher: WindowMatcher,
     action: WindowDisposition,
-    /// `windows = "all"`: a `route` rule that routes every new window of its app, read only
-    /// with `[labs] route_all_windows` on.
+    /// `windows = "all"`: a `route` rule that routes every new window of its app.
     every_window: bool,
 }
 
@@ -144,6 +145,8 @@ struct RawSettings {
     #[serde(default = "default_trackpad_swipe")]
     trackpad_swipe: bool,
     #[serde(default)]
+    trackpad_swipe_fingers: Option<i64>,
+    #[serde(default)]
     trackpad_swipe_threshold: Option<i64>,
     #[serde(default = "default_trackpad_swipe_suppress_scroll")]
     trackpad_swipe_suppress_scroll: bool,
@@ -173,6 +176,7 @@ impl Default for RawSettings {
             update_channel: UpdateChannel::default(),
             mouse_follows_focus: MouseFollowsFocus::default(),
             trackpad_swipe: true,
+            trackpad_swipe_fingers: None,
             trackpad_swipe_threshold: None,
             trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::default(),
@@ -225,6 +229,14 @@ impl RawSettings {
             key.set(&mut spacing, value);
         }
         Ok(spacing)
+    }
+
+    fn swipe_fingers(&self, legacy_four_finger_swipe: bool) -> Result<Fingers, String> {
+        match self.trackpad_swipe_fingers {
+            Some(value) => Fingers::check(value),
+            None if legacy_four_finger_swipe => Ok(Fingers::Four),
+            None => Ok(Fingers::Three),
+        }
     }
 
     fn swipe_threshold(&self) -> Result<SwipeThreshold, String> {
@@ -372,7 +384,6 @@ impl Config {
         }
         let mut shortcuts = raw.shortcuts.parse()?;
         shortcuts.scratchpad = raw.labs.scratchpad;
-        shortcuts.workspace_steps = raw.labs.workspace_steps;
         Ok(Self {
             settings: AppSettings {
                 hud: raw.settings.hud,
@@ -382,6 +393,7 @@ impl Config {
                 update_channel: raw.settings.update_channel,
                 mouse_follows_focus: raw.settings.mouse_follows_focus,
                 trackpad_swipe: raw.settings.trackpad_swipe,
+                trackpad_swipe_fingers: raw.settings.swipe_fingers(raw.labs.four_finger_swipe)?,
                 trackpad_swipe_threshold: raw.settings.swipe_threshold()?,
                 trackpad_swipe_suppress_scroll: raw.settings.trackpad_swipe_suppress_scroll,
                 menu_bar_icon: raw.settings.menu_bar_icon,
@@ -440,12 +452,11 @@ impl Config {
         self.settings.mouse_follows_focus
     }
 
-    /// Whether a three-finger horizontal swipe steps through workspaces. Always on unless
-    /// `[labs] swipe_switch` is on, which hands the choice to `settings.trackpad_swipe`
-    /// (default: on); off leaves the gesture to macOS alone.
+    /// Whether a horizontal trackpad swipe steps through workspaces: `settings.trackpad_swipe`
+    /// (default: `true`); off leaves the gesture to macOS alone.
     #[must_use]
     pub const fn trackpad_swipe(&self) -> bool {
-        !self.labs.swipe_switch || self.settings.trackpad_swipe
+        self.settings.trackpad_swipe
     }
 
     /// How far a horizontal workspace swipe must travel across the trackpad (`3..=40%`,
@@ -464,15 +475,10 @@ impl Config {
         self.settings.trackpad_swipe_suppress_scroll
     }
 
-    /// How the menu bar icon looks: always [`MenuBarIcon::Full`] unless
-    /// `[labs] menu_bar_icon_style` is on, which hands the choice to `settings.menu_bar_icon`.
+    /// How the menu bar icon looks: `settings.menu_bar_icon` (default: [`MenuBarIcon::Full`]).
     #[must_use]
     pub const fn menu_bar_icon(&self) -> MenuBarIcon {
-        if self.labs.menu_bar_icon_style {
-            self.settings.menu_bar_icon
-        } else {
-            MenuBarIcon::Full
-        }
+        self.settings.menu_bar_icon
     }
 
     #[must_use]
@@ -497,15 +503,12 @@ impl Config {
             .map(|(_, selector)| selector)
     }
 
-    /// How many fingers the workspace swipe takes: three, or four with
-    /// `[labs] four_finger_swipe` on. Swipes with the other count are left to macOS.
+    /// How many fingers the workspace swipe takes: `settings.trackpad_swipe_fingers`
+    /// (default: three; legacy `[labs] four_finger_swipe = true` still resolves to four
+    /// when `trackpad_swipe_fingers` is unset). Swipes with the other count are left to macOS.
     #[must_use]
-    pub const fn swipe_fingers(&self) -> crate::swipe::Fingers {
-        if self.labs.four_finger_swipe {
-            crate::swipe::Fingers::Four
-        } else {
-            crate::swipe::Fingers::Three
-        }
+    pub const fn swipe_fingers(&self) -> Fingers {
+        self.settings.trackpad_swipe_fingers
     }
 
     /// `settings.workspace_order`: workspaces the HUD, menu bar and swipes list first, in order.
@@ -523,15 +526,10 @@ impl Config {
             .chain(WorkspaceId::all().filter(|workspace| !self.workspace_order.contains(workspace)))
     }
 
-    /// Gaps between tiles, outer screen padding and the lone-window caps. The height cap
-    /// counts only with `[labs] single_window_height` on; with it off it reads as `0` (off).
+    /// Gaps between tiles, outer screen padding and the lone-window width/height caps.
     #[must_use]
     pub const fn spacing(&self) -> Spacing {
-        let mut spacing = self.settings.spacing;
-        if !self.labs.single_window_height {
-            spacing.single_window_max_height = 0;
-        }
-        spacing
+        self.settings.spacing
     }
 
     pub fn load() -> Result<Self, String> {
@@ -571,15 +569,13 @@ impl Config {
     }
 
     /// Whether the `route` rule matching `window` routes it even when its app already has a
-    /// window: a title-matched route, or one with `windows = "all"` while
-    /// `[labs] route_all_windows` is on. A bundle-level route otherwise takes only an app's
-    /// first window.
+    /// window: a title-matched route, or one with `windows = "all"`. A bundle-level route
+    /// otherwise takes only an app's first window.
     #[must_use]
     pub fn routes_every_window(&self, bundle_id: &str, window: &ObservedWindow) -> bool {
         self.matching_rule(bundle_id, window).is_some_and(|rule| {
             matches!(rule.action, WindowDisposition::Route(_))
-                && (rule.matcher.matches_titles()
-                    || (rule.every_window && self.labs.route_all_windows))
+                && (rule.matcher.matches_titles() || rule.every_window)
         })
     }
 

@@ -440,7 +440,7 @@ fn a_reopened_window_its_title_rule_ignores_stays_at_the_parking_spot() {
         ..FakeBackend::default()
     };
     let config = Config::parse(&format!(
-        "version = 1\n[labs]\nroute_all_windows = true\n\
+        "version = 1\n\
          [[rules]]\nbundle_id = '{CORNER}'\ntitle = 'C1 Quiet'\naction = 'ignore'\n\
          [[rules]]\nbundle_id = '{CORNER}'\naction = 'route'\nworkspace = 5\nwindows = 'all'"
     ))

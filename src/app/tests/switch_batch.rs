@@ -350,7 +350,9 @@ fn leaving_a_workspace_with_an_unreachable_parked_float_keeps_it_there() {
     let cancelled = AtomicBool::new(false);
 
     runtime.switch(target(), outputs(), &cancelled).unwrap();
-    runtime.switch(WorkspaceId::ONE, outputs(), &cancelled).unwrap();
+    runtime
+        .switch(WorkspaceId::ONE, outputs(), &cancelled)
+        .unwrap();
 
     assert_eq!(
         runtime.workspaces.active_for(&DisplaySelector::Main),

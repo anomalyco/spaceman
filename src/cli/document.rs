@@ -12,7 +12,7 @@ use spaceman::{
         RouteWindows, UpdateChannel, config_path, lock_config, write_config_atomic,
     },
     spacing::{Spacing, SpacingKey, check_outer},
-    swipe::SwipeThreshold,
+    swipe::{Fingers, SwipeThreshold},
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -41,6 +41,15 @@ pub(crate) struct LabsDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_follows_mouse: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_overlay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_tab: Option<bool>,
+
+    // Retired Labs kept deserializable so legacy config.toml files parse and unrelated CLI
+    // edits preserve untouched keys (notably legacy `four_finger_swipe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portrait_edge_rows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_displays: Option<bool>,
@@ -62,18 +71,15 @@ pub(crate) struct LabsDoc {
     pub route_all_windows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_bar_icon_style: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_follows_mouse: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_overlay: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_tab: Option<bool>,
 }
 
 impl LabsDoc {
     fn is_empty(&self) -> bool {
         self.scratchpad.is_none()
             && self.activity.is_none()
+            && self.focus_follows_mouse.is_none()
+            && self.window_overlay.is_none()
+            && self.command_tab.is_none()
             && self.portrait_edge_rows.is_none()
             && self.physical_displays.is_none()
             && self.recent_focus.is_none()
@@ -85,9 +91,19 @@ impl LabsDoc {
             && self.single_window_height.is_none()
             && self.route_all_windows.is_none()
             && self.menu_bar_icon_style.is_none()
-            && self.focus_follows_mouse.is_none()
-            && self.window_overlay.is_none()
-            && self.command_tab.is_none()
+    }
+
+    /// Only the active Lab switches set in the file, for `config show`.
+    pub(crate) fn active(self) -> Option<Self> {
+        let active = Self {
+            scratchpad: self.scratchpad,
+            activity: self.activity,
+            focus_follows_mouse: self.focus_follows_mouse,
+            window_overlay: self.window_overlay,
+            command_tab: self.command_tab,
+            ..Self::default()
+        };
+        (!active.is_empty()).then_some(active)
     }
 
     /// The switch as the file asks for it: off while unset.
@@ -109,17 +125,6 @@ impl LabsDoc {
         match feature {
             LabFeature::Scratchpad => self.scratchpad,
             LabFeature::Activity => self.activity,
-            LabFeature::PortraitEdgeRows => self.portrait_edge_rows,
-            LabFeature::PhysicalDisplays => self.physical_displays,
-            LabFeature::RecentFocus => self.recent_focus,
-            LabFeature::SwipeSwitch => self.swipe_switch,
-            LabFeature::EmptyWorkspaceFocus => self.empty_workspace_focus,
-            LabFeature::FloatFollowsDisplay => self.float_follows_display,
-            LabFeature::WorkspaceSteps => self.workspace_steps,
-            LabFeature::FourFingerSwipe => self.four_finger_swipe,
-            LabFeature::SingleWindowHeight => self.single_window_height,
-            LabFeature::RouteAllWindows => self.route_all_windows,
-            LabFeature::MenuBarIconStyle => self.menu_bar_icon_style,
             LabFeature::FocusFollowsMouse => self.focus_follows_mouse,
             LabFeature::WindowOverlay => self.window_overlay,
             LabFeature::CommandTab => self.command_tab,
@@ -130,17 +135,6 @@ impl LabsDoc {
         match feature {
             LabFeature::Scratchpad => &mut self.scratchpad,
             LabFeature::Activity => &mut self.activity,
-            LabFeature::PortraitEdgeRows => &mut self.portrait_edge_rows,
-            LabFeature::PhysicalDisplays => &mut self.physical_displays,
-            LabFeature::RecentFocus => &mut self.recent_focus,
-            LabFeature::SwipeSwitch => &mut self.swipe_switch,
-            LabFeature::EmptyWorkspaceFocus => &mut self.empty_workspace_focus,
-            LabFeature::FloatFollowsDisplay => &mut self.float_follows_display,
-            LabFeature::WorkspaceSteps => &mut self.workspace_steps,
-            LabFeature::FourFingerSwipe => &mut self.four_finger_swipe,
-            LabFeature::SingleWindowHeight => &mut self.single_window_height,
-            LabFeature::RouteAllWindows => &mut self.route_all_windows,
-            LabFeature::MenuBarIconStyle => &mut self.menu_bar_icon_style,
             LabFeature::FocusFollowsMouse => &mut self.focus_follows_mouse,
             LabFeature::WindowOverlay => &mut self.window_overlay,
             LabFeature::CommandTab => &mut self.command_tab,
@@ -191,6 +185,8 @@ pub(crate) struct SettingsDoc {
     pub mouse_follows_focus: Option<MouseFollowsFocus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trackpad_swipe: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad_swipe_fingers: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trackpad_swipe_threshold: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +245,7 @@ impl SettingsDoc {
             && self.update_channel.is_none()
             && self.mouse_follows_focus.is_none()
             && self.trackpad_swipe.is_none()
+            && self.trackpad_swipe_fingers.is_none()
             && self.trackpad_swipe_threshold.is_none()
             && self.trackpad_swipe_suppress_scroll.is_none()
             && self.menu_bar_icon.is_none()
@@ -352,8 +349,7 @@ impl SettingsDoc {
         self.mouse_follows_focus.unwrap_or_default()
     }
 
-    /// The file's `trackpad_swipe`, `true` while unset. Swipes follow it only with
-    /// `[labs] swipe_switch` on; `config get` and `config show` report the file's value either way.
+    /// The file's `trackpad_swipe`, `true` while unset.
     pub(crate) fn effective_trackpad_swipe(&self) -> bool {
         self.trackpad_swipe.unwrap_or(true)
     }
@@ -369,8 +365,7 @@ impl SettingsDoc {
         self.trackpad_swipe_suppress_scroll.unwrap_or(true)
     }
 
-    /// The file's `menu_bar_icon`, `full` while unset. The menu bar follows it only with
-    /// `[labs] menu_bar_icon_style` on; `config get` and `config show` report the file's value.
+    /// The file's `menu_bar_icon`, `full` while unset.
     pub(crate) fn effective_menu_bar_icon(&self) -> MenuBarIcon {
         self.menu_bar_icon.unwrap_or_default()
     }
@@ -420,6 +415,7 @@ pub(crate) struct EffectiveSettings {
     pub update_channel: &'static str,
     pub mouse_follows_focus: &'static str,
     pub trackpad_swipe: bool,
+    pub trackpad_swipe_fingers: u8,
     pub trackpad_swipe_threshold: u8,
     pub trackpad_swipe_suppress_scroll: bool,
     pub menu_bar_icon: &'static str,
@@ -511,6 +507,24 @@ impl ConfigDoc {
         toml::from_str(source).map_err(|error| format!("{}: {error}", path.display()))
     }
 
+    /// Effective finger count for workspace swipes: `settings.trackpad_swipe_fingers`, or `4`
+    /// when legacy `[labs] four_finger_swipe = true` is set without it, otherwise `3`.
+    pub(crate) fn effective_trackpad_swipe_fingers(&self) -> u8 {
+        if let Some(value) = self.settings.trackpad_swipe_fingers
+            && let Ok(fingers) = Fingers::check(value)
+        {
+            return fingers.count();
+        }
+        if self
+            .labs
+            .is_some_and(|labs| labs.four_finger_swipe == Some(true))
+        {
+            Fingers::Four.count()
+        } else {
+            Fingers::Three.count()
+        }
+    }
+
     pub(crate) fn effective_settings(&self) -> EffectiveSettings {
         let spacing = self.settings.effective_spacing();
         EffectiveSettings {
@@ -521,6 +535,7 @@ impl ConfigDoc {
             update_channel: self.settings.effective_update_channel().as_str(),
             mouse_follows_focus: self.settings.effective_mouse_follows_focus().as_str(),
             trackpad_swipe: self.settings.effective_trackpad_swipe(),
+            trackpad_swipe_fingers: self.effective_trackpad_swipe_fingers(),
             trackpad_swipe_threshold: self.settings.effective_trackpad_swipe_threshold(),
             trackpad_swipe_suppress_scroll: self
                 .settings
@@ -553,7 +568,7 @@ impl ConfigDoc {
         let view = EffectiveConfigToml {
             version: self.version,
             settings: self.effective_settings(),
-            labs: self.labs,
+            labs: self.labs.and_then(LabsDoc::active),
             rules: &self.rules,
             workspaces: &self.workspaces,
             shortcuts: self.shortcuts.as_ref(),

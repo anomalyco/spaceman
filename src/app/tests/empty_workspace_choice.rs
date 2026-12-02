@@ -1,4 +1,4 @@
-//! #360, `[labs] empty_workspace_focus`: an empty workspace chosen on another
+//! #360: an empty workspace chosen on another
 //! display is the focused one for commands until another window takes focus.
 use super::*;
 
@@ -24,11 +24,11 @@ fn act(
 
 /// Workspace 1 on Main holds two windows, the first focused; workspace 6 on
 /// Secondary holds one. Then empty workspace 7 is chosen on Secondary with a key.
-fn chosen(lab: bool) -> WorkspaceRuntime<FakeBackend> {
-    chosen_with(lab, WorkerAction::SwitchWorkspace(ws(7)))
+fn chosen(_lab: bool) -> WorkspaceRuntime<FakeBackend> {
+    chosen_with(true, WorkerAction::SwitchWorkspace(ws(7)))
 }
 
-fn chosen_with(lab: bool, choose: WorkerAction) -> WorkspaceRuntime<FakeBackend> {
+fn chosen_with(_lab: bool, choose: WorkerAction) -> WorkspaceRuntime<FakeBackend> {
     let (focused, other, secondary) = (window(MAIN_WINDOW), window(OTHER_MAIN_WINDOW), window(60));
     let mut backend = FakeBackend {
         focused: Some(focused.clone()),
@@ -38,8 +38,7 @@ fn chosen_with(lab: bool, choose: WorkerAction) -> WorkspaceRuntime<FakeBackend>
     backend.frames.insert(focused.clone(), frame(50));
     backend.frames.insert(other.clone(), frame(500));
     backend.frames.insert(secondary.clone(), frame(1050));
-    let text = format!("version = 1\n[labs]\nempty_workspace_focus = {lab}\n");
-    let mut rt = runtime_with_config(backend, Config::parse(&text).unwrap());
+    let mut rt = runtime_with_config(backend, Config::default());
     bind(&mut rt, ws(1), &focused);
     bind(&mut rt, ws(1), &other);
     bind(&mut rt, ws(6), &secondary);
@@ -72,13 +71,6 @@ fn choosing_it_from_the_menu_or_hud_counts_too() {
     let mut rt = chosen_with(true, WorkerAction::SelectWorkspace(ws(7)));
     assert!(rt.focus.empty_choice().is_some());
     assert_eq!(moved(&mut rt), Some(ws(7)));
-}
-
-#[test]
-fn with_the_lab_off_the_window_left_focused_still_decides() {
-    let mut rt = chosen(false);
-    assert!(rt.focus.empty_choice().is_none());
-    assert_eq!(moved(&mut rt), Some(ws(1)));
 }
 
 #[test]
@@ -190,7 +182,7 @@ fn an_unmanaged_window_keeping_focus_counts_by_its_display() {
     backend.frames.insert(unmanaged.clone(), frame(300));
     backend.frames.insert(tile.clone(), frame(50));
     backend.frames.insert(secondary.clone(), frame(1050));
-    let config = Config::parse("version = 1\n[labs]\nempty_workspace_focus = true\n").unwrap();
+    let config = Config::default();
     let mut rt = runtime_with_config(backend, config);
     bind(&mut rt, ws(1), &tile);
     bind(&mut rt, ws(6), &secondary);

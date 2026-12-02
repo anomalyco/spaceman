@@ -80,14 +80,36 @@ pub(super) fn centroid(touches: &[(f64, f64)]) -> (f64, f64) {
 }
 
 /// How many fingers made a swipe. Spaceman steps workspaces on the count
-/// `Config::swipe_fingers` picks and leaves the other to macOS.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// `Config::swipe_fingers` picks (`settings.trackpad_swipe_fingers`, default 3)
+/// and leaves the other to macOS.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Fingers {
+    #[default]
     Three,
     Four,
 }
 
 impl Fingers {
+    /// Validates a `settings.trackpad_swipe_fingers` count (`3` or `4`).
+    pub fn check(value: i64) -> Result<Self, String> {
+        match value {
+            3 => Ok(Self::Three),
+            4 => Ok(Self::Four),
+            _ => Err(format!(
+                "settings.trackpad_swipe_fingers must be 3 or 4, got {value}"
+            )),
+        }
+    }
+
+    /// The finger count as `3` or `4`.
+    #[must_use]
+    pub const fn count(self) -> u8 {
+        match self {
+            Self::Three => 3,
+            Self::Four => 4,
+        }
+    }
+
     pub(super) const fn of(count: usize) -> Option<Self> {
         match count {
             3 => Some(Self::Three),

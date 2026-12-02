@@ -16,7 +16,7 @@ fails after the old registrations are released, it pauses and reports `Hotkeys u
 | `Option+Shift+Tab` | Move the focused workspace to the next display (wrapping left-to-right) |
 | Option-backtick | Focus the next window on the workspace: tiles in stable order, then floating windows, wrapping |
 | Option-Shift-backtick | Focus the previous window in that same order |
-| `Option+H/J/K/L` | Focus the nearest tile left/down/up/right, including across displays (with `[labs] recent_focus`, the most recently focused of several bordering tiles) |
+| `Option+H/J/K/L` | Focus the nearest tile left/down/up/right, including across displays (preferring the most recently focused of several bordering tiles) |
 | `Option+Shift+H/J/K/L` | Move the focused tile in that direction |
 | `Option+/` | Toggle the active workspace layout's root horizontal/vertical axis |
 | `Option+-` / `Option+=` | Shrink/grow the focused tile by 50 pixels at its immediate split |
@@ -34,16 +34,12 @@ swipe, so changing it needs no restart. **Swipe distance** in Settings › Short
 Spaceman suppresses application scrolling and momentum during recognized workspace swipes while
 tiling (unless `settings.trackpad_swipe_suppress_scroll = false`), while macOS's own Spaces gesture
 still sees raw trackpad touches: set "Swipe between full-screen applications" to four fingers or off
-in Trackpad settings. Four-finger swipes (unless the Four-finger swipe Lab below is on) and vertical swipes are
-left to macOS. To keep the macOS gesture and drop Spaceman's instead, turn on **Swipe switch** in
-Settings › Labs (`[labs] swipe_switch = true`), then turn off **Swipe to switch workspace** in
-Settings › Shortcuts (`trackpad_swipe = false`); see [Configuration › Trackpad
-Swipe](configuration.md#trackpad-swipe). The switch exists only with that Lab on.
-
-With **Four-finger swipe** on in Settings › Labs (`[labs] four_finger_swipe = true`), the swipe
-takes four fingers instead, and three-finger swipes are left to macOS. That suits Accessibility's
-"Three Finger Drag", which already moves macOS's own swipes to four fingers: set "Swipe between
-full-screen applications" off in Trackpad settings so only Spaceman moves.
+in Trackpad settings. Swipes with the other finger count and vertical swipes are left to macOS.
+**Workspace swipe** in Settings › Shortcuts picks **Off** (`trackpad_swipe = false`, leaving the
+gesture to macOS), **3 fingers** (default, `trackpad_swipe_fingers = 3`), or **4 fingers**
+(`trackpad_swipe_fingers = 4`, leaving three-finger gestures such as Accessibility's "Three Finger
+Drag" to macOS; set "Swipe between full-screen applications" off in Trackpad settings so only
+Spaceman moves). See [Configuration › Trackpad Swipe](configuration.md#trackpad-swipe).
 
 Every shortcut above can be rebound, unbound, or replaced in the config file's `[shortcuts]` table;
 see [Configuration › Shortcuts](configuration.md#shortcuts). The table lists the built-in defaults
@@ -76,8 +72,8 @@ stays set aside, and focus goes to the workspace's remembered tile instead. Clic
 already-active workspace in the menu bar or HUD preserves current focus.
 
 Fullscreen Layout is a workspace mode: every tiled window receives the full display frame (less any
-`settings.gaps` edge padding, and centered at `settings.single_window_max_width` when set, and at
-`settings.single_window_max_height` with the `single_window_height` Lab), and the
+`settings.gaps` edge padding, and centered at `settings.single_window_max_width` and
+`settings.single_window_max_height` when set), and the
 focused window is raised above the others. Its menu-bar workspace glyph is filled while the mode is
 active. Option-backtick focuses the next window and wraps
 through the workspace's stable tile order, then its floating windows; it provides the same ordering in split layouts. In
@@ -105,11 +101,9 @@ agent restart, and comes back floating after the window is minimized or its app 
 when the window closes.
 In a native tab group, selecting another tab keeps the group floating where it was.
 A floating window moves, resizes, and moves between workspaces like any other window. Dragging a
-floating window to another display leaves it with its workspace unless
-the `Dragged floats follow their display` Lab is on (Settings › Labs, or `[labs]
-float_follows_display`; see [Configuration › Labs](configuration.md#labs)): then a drag that ends
-with the window's center on another display gives it to the workspace showing there, at the frame
-it was dropped at and still floating. Press `Option+Shift+Space` again to put it back on the tiles,
+floating window so its center lands on another display gives it to the workspace showing there, at
+the frame it was dropped at and still floating. Press `Option+Shift+Space` again to put it back on
+the tiles,
 where it joins them in stable order. Windows that a `float` rule keeps floating, or that their
 application will not let Spaceman resize, stay floating; toggle them after removing the rule
 instead.
@@ -118,8 +112,8 @@ Dragging a managed tile over a sibling swaps it. Dropping near a tile edge creat
 dropping inside a band along the display's left or right edge (including any outer gap, once the
 pointer has been outside that band since the drag began) docks the window into a full-height,
 half-width column on that side and keeps the remaining tiles' arrangement in the other half.
-With `[labs] portrait_edge_rows = true` (see [Configuration › Labs](configuration.md#labs)), a display
-whose tiled area is taller than it is wide also has bands along its top and bottom edges, by the same
+A display whose tiled area is taller than it is wide also has bands along its top and bottom edges,
+by the same
 rules: dropping there docks the window into a full-width, half-height row on that edge. These bands
 also cover the menu bar and any Dock strip above or below the tiled area. Where a side band and a top
 or bottom band meet, the side band wins, even before the pointer has left it, and that includes
@@ -308,18 +302,16 @@ crashes; `spaceman ctl restore-command-tab` brings it back by hand, and `spacema
 
 ## Menu
 
-The menu-bar control shows active workspace/layout glyphs and runtime errors. With
-`[labs] menu_bar_icon_style = true` (Settings › Labs › `Menu bar icon style`), `Settings > General >
+The menu-bar control shows active workspace/layout glyphs and runtime errors. `Settings > General >
 Menu bar icon` picks `Full` (a glyph per display, the default), `Compact` (one glyph, the focused
-workspace's) or `Off` (no icon; open Spaceman again for Settings), `[settings] menu_bar_icon`
-(see [Configuration › Labs](configuration.md#labs)). Its actions are:
+workspace's) or `Off` (no icon; open Spaceman again for Settings), via `[settings] menu_bar_icon`.
+Its actions are:
 
 - `Setup Tour…`, shown while Accessibility permission is missing;
 - while tiling, the workspaces of each display (under the display's name when there are several):
   the visible one checked, plus every workspace holding windows, each with its apps' icons (names on
-  hover) and its `Option` shortcut. Choosing one switches to it. With `[labs] physical_displays = true`
-  (Settings › Labs › `Physical display order`) the glyphs and sections go left to right, portrait displays' glyphs are tall, and same-named
-  displays are told apart by position (see [Configuration › Labs](configuration.md#labs));
+  hover) and its `Option` shortcut. Choosing one switches to it. Glyphs and sections go left to
+  right, portrait displays' glyphs are tall, and same-named displays are told apart by position;
 - `Pause Tiling`, or `Resume Tiling` while paused;
 - `Workspace HUD`, checked while the non-activating workspace capsule (`[settings] hud = true`) is enabled;
   `Settings > General > Workspace HUD` picks `Off`, `Icons`, or `Layouts` (`[settings] hud` and `hud_style`, default `Icons`),
@@ -418,11 +410,11 @@ Directions are `left`, `down`, `up`, and `right`. `focus next` is Option-backtic
 toggles the focused window's floating, like `Option+Shift+Space`. `pin` floats the focused window
 and shows it on every workspace of its display, or unpins it (no built-in shortcut). `scratchpad toggle` and
 `scratchpad mark` are `Option+\` and `Option+Shift+\`; while `[labs] scratchpad` is off they report
-`Scratchpad is off`. `switch next|prev` and `move next|prev [--follow]` need
-`[labs] workspace_steps = true` and have no built-in shortcut: `switch` steps through the focused
-display's visible and occupied workspaces as a swipe does, and `move` sends the focused window to the
-next or previous enabled workspace of its display, empty ones included; both stop at either end
-(see [Configuration › Labs](configuration.md#labs)). `switch-target WORKSPACE` switches to a workspace and
+`Scratchpad is off`. `switch next|prev` and `move next|prev [--follow]` have no built-in
+shortcut (bind them in Settings › Shortcuts or `[shortcuts.bindings]`): `switch` steps through
+the focused display's visible and occupied workspaces as a swipe does, and `move` sends the focused
+window to the next or previous enabled workspace of its display, empty ones included; both stop at
+either end. `switch-target WORKSPACE` switches to a workspace and
 focuses one exact window on it in the same step, without focusing the workspace's remembered window
 on the way: `--window ID` names a tile or float by the `window_id` `ctl debug` lists, `--slot ID`
 names a tile by its slot; with neither it switches as `switch` does from the menu (no repeat-press
@@ -491,7 +483,7 @@ Spaceman registers the `spaceman://` URL scheme (and clickable web bounce links 
 
 - `spaceman://settings` — open Settings
 - `spaceman://settings/<pane>` — open `general`, `rules`, `workspaces`, `shortcuts`, `labs`, `layout`, `activity`, or `whats-new` (plus optional `/<focus>`); `activity` falls back to `general` while `[labs] activity` is off
-- `spaceman://labs` / `spaceman://labs/<slug>` — open Settings › Labs and highlight `<slug>`, a switch's key with `-` for `_` (`scratchpad`, `activity`, `portrait-edge-rows`, `physical-displays`, `recent-focus`, `swipe-switch`, `empty-workspace-focus`, `float-follows-display`, `workspace-steps`, `four-finger-swipe`, `single-window-height`, `route-all-windows`, `menu-bar-icon-style`, `focus-follows-mouse`, `window-overlay`)
+- `spaceman://labs` / `spaceman://labs/<slug>` — open Settings › Labs and highlight `<slug>`, a switch's key with `-` for `_` (`scratchpad`, `activity`, `focus-follows-mouse`, `window-overlay`, `command-tab`)
 - `spaceman://features/<slug>` — open the Settings pane and highlight for a feature (e.g. `workspaces`, `rules`, `shortcuts`, `gaps`, `hud`, `menu-bar-icon`, `mouse-follows-focus`, `single-window-height`)
 
 Deep links only open Settings and highlight the requested pane or card. They never modify

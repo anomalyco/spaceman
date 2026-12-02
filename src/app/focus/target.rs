@@ -111,14 +111,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let tiles = self.navigation_tiles(outputs);
         let mut candidates = self.empty_display_targets(outputs, &tiles);
         candidates.extend(tiles);
-        let eligible = if self.config.labs().recent_focus {
-            let frames = self.backend.window_server_frames().unwrap_or_default();
+        let frames = self.backend.window_server_frames().unwrap_or_default();
+        let eligible =
             crate::navigation::bordering_accepted(&candidates, focused, direction, |window| {
                 frames.get(&window.window_id).copied()
-            })
-        } else {
-            Vec::new()
-        };
+            });
         let engine = self
             .workspaces
             .workspace_of(focused)

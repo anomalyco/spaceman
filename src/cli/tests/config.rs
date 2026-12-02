@@ -245,7 +245,6 @@ fn config_gets_sets_and_shows_spacing() {
         ("gaps.right", "12"),
         ("single_window_max_width", "1600"),
         ("single_window_max_height", "1050"),
-        ("labs.single_window_height", "true"),
     ] {
         let set = temp.run(&["config", "set", key, value]);
         assert_eq!(set.exit_code, 0, "{:?}", set.stderr);

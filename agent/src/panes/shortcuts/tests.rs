@@ -1,50 +1,64 @@
-//! The three-finger swipe's row: the fixed tray while `[labs] swipe_switch` is off, a switch
-//! for `settings.trackpad_swipe` only with it on.
+//! Workspace swipe picker (`Off · 3 fingers · 4 fingers`) and `Swipe distance` visibility.
 
 use spaceman::{
-    config::{Config, LabFeature},
-    swipe::SwipeThreshold,
+    config::Config,
+    swipe::{Fingers, SwipeThreshold},
 };
 
 use super::{
     SecureInputBadge,
     swipe::{
-        SWIPE_PRESETS, SwipeRow, rows as swipe_rows, set_swipe_threshold,
+        SWIPE_PRESETS, SwipeMode, rows as swipe_rows, set_swipe_mode, set_swipe_threshold,
         swipe_distance_description, swipe_preset_index,
     },
 };
 use crate::{controls::Paint, rules::Doc};
 
 #[test]
-fn the_swipe_row_stays_fixed_until_its_lab_is_on() {
-    let plain = Doc::parse("version = 1\n");
-    assert_eq!(SwipeRow::of(&plain), SwipeRow::Fixed);
-    // The setting alone changes nothing while the Lab is off.
-    let off = Doc::parse("version = 1\n[settings]\ntrackpad_swipe = false\n");
-    assert_eq!(SwipeRow::of(&off), SwipeRow::Fixed);
+fn workspace_swipe_picker_switches_modes_and_clears_legacy_four_finger_lab() {
+    let mut ui = crate::playground::blank_fixture();
+    ui.doc = Doc::parse("version = 1\n");
+    assert_eq!(SwipeMode::of(&ui.doc), SwipeMode::Three);
 
-    let mut doc = Doc::parse("version = 1\n[labs]\nswipe_switch = true\n");
-    assert_eq!(SwipeRow::of(&doc), SwipeRow::Switch { on: true });
-    doc.set_trackpad_swipe(false);
-    assert_eq!(SwipeRow::of(&doc), SwipeRow::Switch { on: false });
-    assert!(!Config::parse(&doc.source()).unwrap().trackpad_swipe());
+    set_swipe_mode(&mut ui, SwipeMode::Four);
+    assert_eq!(SwipeMode::of(&ui.doc), SwipeMode::Four);
+    let parsed = Config::parse(&ui.doc.source()).unwrap();
+    assert!(parsed.trackpad_swipe());
+    assert_eq!(parsed.swipe_fingers(), Fingers::Four);
 
-    // Turning the Lab back off brings the fixed row back, and swipes switch again.
-    doc.set_lab(LabFeature::SwipeSwitch, false);
-    assert_eq!(SwipeRow::of(&doc), SwipeRow::Fixed);
-    assert!(Config::parse(&doc.source()).unwrap().trackpad_swipe());
+    set_swipe_mode(&mut ui, SwipeMode::Off);
+    assert_eq!(SwipeMode::of(&ui.doc), SwipeMode::Off);
+    assert!(!Config::parse(&ui.doc.source()).unwrap().trackpad_swipe());
+
+    set_swipe_mode(&mut ui, SwipeMode::Three);
+    assert_eq!(SwipeMode::of(&ui.doc), SwipeMode::Three);
+    let parsed = Config::parse(&ui.doc.source()).unwrap();
+    assert!(parsed.trackpad_swipe());
+    assert_eq!(parsed.swipe_fingers(), Fingers::Three);
+    assert!(!ui.doc.source().contains("trackpad_swipe"));
+
+    // Legacy [labs] four_finger_swipe = true reads as 4 fingers and clears when changed in Settings.
+    ui.doc = Doc::parse("version = 1\n[labs]\nfour_finger_swipe = true\n");
+    assert_eq!(SwipeMode::of(&ui.doc), SwipeMode::Four);
+    set_swipe_mode(&mut ui, SwipeMode::Three);
+    assert_eq!(SwipeMode::of(&ui.doc), SwipeMode::Three);
+    assert!(!ui.doc.source().contains("four_finger_swipe"));
+    assert_eq!(
+        Config::parse(&ui.doc.source()).unwrap().swipe_fingers(),
+        Fingers::Three
+    );
 }
 
 #[test]
-fn the_shortcuts_pane_draws_with_the_swipe_lab_off_and_on() {
+fn the_shortcuts_pane_hides_swipe_distance_only_when_swipe_is_off() {
     let p = Paint::new(true, 2.0);
     let mut ui = crate::playground::blank_fixture();
     assert_eq!(swipe_rows(&ui, p).len(), 2, "swipe row + swipe distance");
     let _ = super::pane(&ui, p);
-    ui.doc.set_lab(LabFeature::SwipeSwitch, true);
+    set_swipe_mode(&mut ui, SwipeMode::Four);
     assert_eq!(swipe_rows(&ui, p).len(), 2);
     let _ = super::pane(&ui, p);
-    ui.doc.set_trackpad_swipe(false);
+    set_swipe_mode(&mut ui, SwipeMode::Off);
     assert_eq!(
         swipe_rows(&ui, p).len(),
         1,

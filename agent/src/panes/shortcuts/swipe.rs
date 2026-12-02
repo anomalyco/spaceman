@@ -1,13 +1,17 @@
-//! Workspace trackpad swipe rows in Settings › Shortcuts: the finger-count badge (or Lab switch)
-//! and the 3-step `Swipe distance` picker (`Short` · `Normal` · `Long`).
+//! Workspace trackpad swipe rows in Settings › Shortcuts: the 3-choice `Workspace swipe`
+//! picker (`Off` · `3 fingers` · `4 fingers`) and, while enabled, the 3-step `Swipe distance`
+//! picker (`Short` · `Normal` · `Long`).
 
 use rune::{El, Tx};
 use rune_kit::SegmentedControl;
-use spaceman::{app::UiAction, config::LabFeature, swipe::SwipeThreshold};
+use spaceman::{
+    app::UiAction,
+    swipe::{Fingers, SwipeThreshold},
+};
 
 use crate::{
     Ui,
-    controls::{self, Paint, tray},
+    controls::{self, Paint},
     rules::Doc,
 };
 
@@ -42,69 +46,94 @@ pub(super) fn set_swipe_threshold(ui: &mut Ui, threshold: SwipeThreshold) {
     }
 }
 
-/// What the workspace swipe's row shows.
+/// The three choices for the `Workspace swipe` segmented control.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SwipeRow {
-    /// The fixed keycap tray, as always while `[labs] swipe_switch` is off.
-    Fixed,
-    /// With the Lab on, a switch for `settings.trackpad_swipe`.
-    Switch { on: bool },
+pub(super) enum SwipeMode {
+    Off,
+    Three,
+    Four,
 }
 
-impl SwipeRow {
+pub(super) const SWIPE_MODES: [(&str, SwipeMode, &str); 3] = [
+    ("Off", SwipeMode::Off, "Swipes stay with macOS"),
+    (
+        "3 fingers",
+        SwipeMode::Three,
+        "Swipe left or right to switch workspaces",
+    ),
+    (
+        "4 fingers",
+        SwipeMode::Four,
+        "Swipe left or right; 3-finger gestures stay with macOS",
+    ),
+];
+
+impl SwipeMode {
     pub(super) fn of(doc: &Doc) -> Self {
-        if doc.lab(LabFeature::SwipeSwitch) {
-            Self::Switch {
-                on: doc.trackpad_swipe(),
-            }
+        if !doc.trackpad_swipe() {
+            Self::Off
         } else {
-            Self::Fixed
+            match doc.trackpad_swipe_fingers() {
+                Fingers::Three => Self::Three,
+                Fingers::Four => Self::Four,
+            }
         }
+    }
+
+    pub(super) fn index(self) -> usize {
+        SWIPE_MODES
+            .iter()
+            .position(|(_, candidate, _)| *candidate == self)
+            .unwrap_or(1)
     }
 }
 
+pub(super) fn set_swipe_mode(ui: &mut Ui, mode: SwipeMode) {
+    ui.edit(|doc| match mode {
+        SwipeMode::Off => {
+            doc.set_trackpad_swipe(false);
+            doc.clear_legacy_four_finger_swipe();
+        }
+        SwipeMode::Three => {
+            doc.set_trackpad_swipe(true);
+            doc.set_trackpad_swipe_fingers(Fingers::Three);
+        }
+        SwipeMode::Four => {
+            doc.set_trackpad_swipe(true);
+            doc.set_trackpad_swipe_fingers(Fingers::Four);
+        }
+    });
+}
+
 pub(super) fn rows(ui: &Ui, p: Paint) -> Vec<El> {
-    let state = SwipeRow::of(&ui.doc);
-    let mut out = vec![swipe_row(ui, p, state)];
-    if state != (SwipeRow::Switch { on: false }) {
+    let mode = SwipeMode::of(&ui.doc);
+    let mut out = vec![swipe_row(p, mode)];
+    if mode != SwipeMode::Off {
         out.push(swipe_distance_row(ui, p));
     }
     out
 }
 
-/// The workspace swipe's row: a fixed keycap tray, or with `[labs] swipe_switch` on, a
-/// switch for `settings.trackpad_swipe` (off leaves the gesture to macOS alone). It names
-/// four fingers while `[labs] four_finger_swipe` is on.
-fn swipe_row(ui: &Ui, p: Paint, state: SwipeRow) -> El {
-    let fingers = if ui.doc.lab(LabFeature::FourFingerSwipe) {
-        4
-    } else {
-        3
-    };
-    let on = match state {
-        SwipeRow::Fixed => {
-            return controls::setting_row(
-                p,
-                "swipe-row",
-                "Switch adjacent workspace",
-                None,
-                tray(p, "tray", &[format!("{fingers}-finger swipe")]),
-            );
-        }
-        SwipeRow::Switch { on } => on,
-    };
-    let description = if on {
-        format!("{fingers}-finger swipe left or right")
-    } else {
-        format!("Off: {fingers}-finger swipes are left to macOS")
-    };
-    controls::toggle_row(
+/// The workspace swipe's row: `Off` · `3 fingers` · `4 fingers`.
+fn swipe_row(p: Paint, mode: SwipeMode) -> El {
+    let selected = mode.index();
+    let labels = SWIPE_MODES.map(|(label, _, _)| label);
+    let picker = SegmentedControl::new(&labels, Some(selected))
+        .label("Workspace swipe")
+        .fit()
+        .on_pick(|ui: &mut Ui, index: usize, _: &mut Tx| {
+            if let Some((_, picked, _)) = SWIPE_MODES.get(index) {
+                set_swipe_mode(ui, *picked);
+            }
+        })
+        .build(p.k)
+        .key("swipe-mode-picker");
+    controls::setting_row(
         p,
         "swipe-row",
-        "Swipe to switch workspace",
-        Some((description, p.muted())),
-        on,
-        move |ui| ui.edit(|doc| doc.set_trackpad_swipe(!on)),
+        "Workspace swipe",
+        Some((SWIPE_MODES[selected].2.to_owned(), p.muted())),
+        picker,
     )
 }
 

@@ -5,7 +5,7 @@ use spaceman::{
         HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus,
         UpdateChannel,
     },
-    swipe::SwipeThreshold,
+    swipe::{Fingers, SwipeThreshold},
 };
 use toml_edit::{Item, Table, value};
 
@@ -138,7 +138,7 @@ impl Doc {
         );
     }
 
-    /// Whether a three-finger horizontal swipe steps through workspaces, from
+    /// Whether a horizontal trackpad swipe steps through workspaces, from
     /// `settings.trackpad_swipe` (defaults to on).
     pub fn trackpad_swipe(&self) -> bool {
         self.doc
@@ -151,6 +151,47 @@ impl Doc {
 
     pub fn set_trackpad_swipe(&mut self, enabled: bool) {
         self.set_setting("trackpad_swipe", (!enabled).then(|| value(false)));
+    }
+
+    /// How many fingers trigger a workspace swipe: `settings.trackpad_swipe_fingers`, or
+    /// `Fingers::Four` when legacy `[labs] four_finger_swipe = true` is set without it,
+    /// otherwise `Fingers::Three`.
+    pub fn trackpad_swipe_fingers(&self) -> Fingers {
+        if let Some(fingers) = self
+            .doc
+            .get("settings")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("trackpad_swipe_fingers"))
+            .and_then(Item::as_integer)
+            .and_then(|value| Fingers::check(value).ok())
+        {
+            return fingers;
+        }
+        let legacy = self
+            .doc
+            .get("labs")
+            .and_then(Item::as_table_like)
+            .and_then(|labs| labs.get("four_finger_swipe"))
+            .and_then(Item::as_bool)
+            .unwrap_or(false);
+        if legacy {
+            Fingers::Four
+        } else {
+            Fingers::Three
+        }
+    }
+
+    pub fn set_trackpad_swipe_fingers(&mut self, fingers: Fingers) {
+        self.set_setting(
+            "trackpad_swipe_fingers",
+            (fingers != Fingers::default()).then(|| value(i64::from(fingers.count()))),
+        );
+        self.clear_legacy_four_finger_swipe();
+    }
+
+    /// Removes retired `[labs] four_finger_swipe` so an explicit Settings choice always wins.
+    pub fn clear_legacy_four_finger_swipe(&mut self) {
+        self.set_table_key("labs", "four_finger_swipe", None);
     }
 
     /// How far a horizontal workspace swipe must travel across the trackpad (`3..=40%`), from

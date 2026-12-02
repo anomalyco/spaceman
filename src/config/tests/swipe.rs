@@ -1,24 +1,18 @@
+use crate::swipe::Fingers;
+
 use super::*;
 
 #[test]
-fn trackpad_swipe_turns_off_only_with_its_lab_on() {
-    let lab = "[labs]\nswipe_switch = true\n";
-    let off = "[settings]\ntrackpad_swipe = false\n";
+fn trackpad_swipe_parses_directly_without_a_lab() {
     assert!(Config::default().trackpad_swipe());
     assert!(Config::parse("version = 1").unwrap().trackpad_swipe());
-    // Without the Lab, the setting is ignored and swipes behave as before.
     assert!(
-        Config::parse(&format!("version = 1\n{off}"))
+        !Config::parse("version = 1\n[settings]\ntrackpad_swipe = false\n")
             .unwrap()
             .trackpad_swipe()
     );
     assert!(
-        Config::parse(&format!("version = 1\n{lab}"))
-            .unwrap()
-            .trackpad_swipe()
-    );
-    assert!(
-        !Config::parse(&format!("version = 1\n{off}{lab}"))
+        Config::parse("version = 1\n[settings]\ntrackpad_swipe = true\n")
             .unwrap()
             .trackpad_swipe()
     );
@@ -26,20 +20,55 @@ fn trackpad_swipe_turns_off_only_with_its_lab_on() {
 }
 
 #[test]
-fn swipe_switch_lab_parses_and_round_trips_its_key() {
+fn trackpad_swipe_fingers_defaults_to_three_validates_and_honors_legacy_lab() {
+    assert_eq!(Config::default().swipe_fingers(), Fingers::Three);
     assert_eq!(
-        LabFeature::parse("swipe_switch"),
-        Some(LabFeature::SwipeSwitch)
+        Config::parse("version = 1").unwrap().swipe_fingers(),
+        Fingers::Three
     );
-    assert_eq!(LabFeature::SwipeSwitch.key(), "swipe_switch");
-    for feature in LabFeature::ALL {
-        assert_eq!(LabFeature::parse(feature.key()), Some(feature));
+    assert_eq!(
+        Config::parse("version = 1\n[settings]\ntrackpad_swipe_fingers = 3\n")
+            .unwrap()
+            .swipe_fingers(),
+        Fingers::Three
+    );
+    assert_eq!(
+        Config::parse("version = 1\n[settings]\ntrackpad_swipe_fingers = 4\n")
+            .unwrap()
+            .swipe_fingers(),
+        Fingers::Four
+    );
+    // Legacy [labs] four_finger_swipe = true still resolves to 4 fingers when unset.
+    assert_eq!(
+        Config::parse("version = 1\n[labs]\nfour_finger_swipe = true\n")
+            .unwrap()
+            .swipe_fingers(),
+        Fingers::Four
+    );
+    // Explicit settings.trackpad_swipe_fingers overrides legacy [labs] four_finger_swipe.
+    assert_eq!(
+        Config::parse(
+            "version = 1\n[settings]\ntrackpad_swipe_fingers = 3\n[labs]\nfour_finger_swipe = true\n"
+        )
+        .unwrap()
+        .swipe_fingers(),
+        Fingers::Three
+    );
+
+    for invalid in [0, 2, 5, -3] {
+        let err = Config::parse(&format!(
+            "version = 1\n[settings]\ntrackpad_swipe_fingers = {invalid}\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err,
+            format!("settings.trackpad_swipe_fingers must be 3 or 4, got {invalid}")
+        );
     }
-    assert!(!Config::default().labs().enabled(LabFeature::SwipeSwitch));
-    let on = Config::parse("version = 1\n[labs]\nswipe_switch = true\n").unwrap();
-    assert!(on.labs().enabled(LabFeature::SwipeSwitch));
-    assert!(!on.labs().enabled(LabFeature::Scratchpad));
-    assert!(Config::parse("version = 1\n[labs]\nswipe_switch = 1\n").is_err());
+    for non_int in ["3.5", "\"4\"", "true"] {
+        let source = format!("version = 1\n[settings]\ntrackpad_swipe_fingers = {non_int}\n");
+        assert!(Config::parse(&source).is_err(), "{source}");
+    }
 }
 
 #[test]

@@ -62,15 +62,13 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
         &named,
         catalog::WORKSPACE_ACTIONS,
     ));
-    if shortcuts.workspace_steps {
-        workspace_rows.extend(action_rows(
-            ui,
-            p,
-            &shortcuts,
-            &named,
-            catalog::WORKSPACE_STEP_ACTIONS,
-        ));
-    }
+    workspace_rows.extend(action_rows(
+        ui,
+        p,
+        &shortcuts,
+        &named,
+        catalog::WORKSPACE_STEP_ACTIONS,
+    ));
     workspace_rows.extend(swipe::rows(ui, p));
     let live_shortcuts = running_shortcuts(ui).unwrap_or(&shortcuts);
     let modifier_section = match secure_input_badge(ui, p, live_shortcuts) {

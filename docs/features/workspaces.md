@@ -61,22 +61,20 @@ Swipe                                                      // ws.swipe
 │   Shortcuts › Workspaces › Swipe distance: Short 6%, Normal 15%, Long 25%, or unselected when
 │   config.toml sets another value) -> minimum horizontal travel for three- and four-finger swipes;
 │   reloads live on SwipeMonitor without restarting while keeping dominance and drag suppression
-├── Labs › Swipe switch on ([labs] swipe_switch) + [settings] trackpad_swipe = false (Settings ›
-│   Shortcuts › Swipe to switch workspace) -> swipes never switch; macOS keeps the gesture. Reloads
-│   live. With the Lab off, trackpad_swipe is ignored and the Shortcuts row stays fixed
-└── Labs › Four-finger swipe on ([labs] four_finger_swipe) -> the swipe takes four fingers and
-    three-finger swipes stay with macOS (for Accessibility "Three Finger Drag"). Reloads live
+├── Workspace swipe (Settings › Shortcuts › Workspaces › Workspace swipe: Off | 3 fingers | 4 fingers;
+│   [settings] trackpad_swipe = true|false and trackpad_swipe_fingers = 3|4, reloading live; legacy
+│   [labs] four_finger_swipe = true still resolves to 4 fingers when trackpad_swipe_fingers is unset)
+│   -> Off leaves swipes to macOS (and hides Swipe distance); 4 fingers leaves 3-finger gestures
+│   (including Accessibility "Three Finger Drag") to macOS
 
-Step to the next or previous workspace (Lab: [labs] workspace_steps)  // ws.step
+Step to the next or previous workspace                     // ws.step
 ├── ctl switch next|prev / a [shortcuts.bindings] chord (no built-in one) -> the swipe's stops
 │   (visible + occupied, in workspace order) on the focused display, stopping at either end;
-│   with no visible window focused, the display move-workspace would use. A focused floating
-│   window (pinned, or kept by its workspace while Dragged Floats Follow Their Display is off)
+│   with no visible window focused, the display move-workspace would use. A focused pinned float
 │   counts as the display it is on, even after a drag away from its workspace's display and
 │   with its center in that display's menu bar strip
-├── ctl move next|prev [--follow] -> the focused window to the next/previous enabled workspace of
-│   its display, empty ones included, exactly as move <ws> [--follow]; stops at either end
-└── Lab off -> bindings skipped at registration, ctl reports "Workspace steps are off"
+└── ctl move next|prev [--follow] -> the focused window to the next/previous enabled workspace of
+    its display, empty ones included, exactly as move <ws> [--follow]; stops at either end
 
 Back-and-forth                                             // ws.back-and-forth
 ├── Option+Tab / ctl back-and-forth -> the workspace focused before this one, on any display
@@ -125,8 +123,8 @@ Move workspace to another display                          // ws.move-workspace
 │   by a blank line stays, one directly above the entry goes with it, and an emptied inline
 │   `workspaces = [...]` is dropped with its remaining comments moved out
 ├── With no visible window focused (an empty workspace), moves the workspace switched to last
-├── [labs] empty_workspace_focus: also after choosing an empty workspace on another display while
-│   a window elsewhere keeps focus (see "Empty workspace chosen on another display" below)
+├── Also after choosing an empty workspace on another display while a window elsewhere keeps focus
+│   (see "Empty workspace chosen on another display" below)
 ├── Reveals & lays out source display's previous workspace -> lays out moved workspace on target
 │   -> parks target's displaced workspace (which is only that display's lane history, even when
 │   another selector for the same display, such as a UUID, assigns it); the replacement is the
@@ -136,11 +134,9 @@ Move workspace to another display                          // ws.move-workspace
 ├── A float carried to a shorter display (its center off every display) still comes back
 └── Preserves Fullscreen Layout and focus on the moved workspace (focus history untouched); HUD on both displays
 
-Empty workspace chosen on another display (Lab)            // ws.empty-choice
-├── Off by default; Settings › Labs › Workspaces › Focus empty workspaces on other displays,
-│   [labs] empty_workspace_focus = true, or spaceman config set labs.empty_workspace_focus true
-├── Showing an empty workspace focuses nothing, so the window on the display you came from keeps
-│   keyboard input and stays reported as focused; with the Lab off, commands follow that window
+Empty workspace chosen on another display                  // ws.empty-choice
+├── Always on: showing an empty workspace focuses nothing, so the window on the display you came
+│   from keeps keyboard input and stays reported as focused
 ├── Chosen with Option+<ws>, ctl switch, the menu or the HUD, on a display other than the focused
 │   window's (a window Spaceman does not manage, such as one an ignore rule matches, counts by the
 │   display it is on) -> it is the focused workspace for commands, wherever it shows:
@@ -174,9 +170,9 @@ Move window without switching                              // ws.move-window
 │   └── Another native tab selected while the move runs -> when a moved tile's tab is ordered out
 │       within 2 s of the move and the one unowned window of the app is where that tile was, that
 │       window takes the moved tile, so the tab group follows to the target (#759)
-└── [labs] float_follows_display: a float dragged with its center onto another display moves to the
-    workspace showing there, keeping its frame (src/app/commands/float_drop.rs); same display, no
-    workspace there, pinned or Scratchpad windows, and app or macOS moves change nothing
+└── A float dragged with its center onto another display moves to the workspace showing there,
+    keeping its frame (src/app/commands/float_drop.rs); same display, no workspace there, pinned
+    or Scratchpad windows, and app or macOS moves change nothing
 
 Send tab to workspace                                      // ws.move-tab
 ├── ctl move-tab <ws> [--follow] / a [shortcuts.bindings] chord (no default chord)
@@ -340,8 +336,8 @@ Where a new window goes (first match wins)                 // ws.adoption
 │                         secondary windows stay on the active workspace (a window floated by
 │                         hand, sent to the Scratchpad, or floated by a rule after it tiled
 │                         still counts as the initial one, #551, #664),
-│                         unless the rule says windows = "all" and [labs] route_all_windows is
-│                         on (src/config.rs, src/app/cycle/affinity.rs); in Columns it joins
+│                         unless the rule says windows = "all" (src/config.rs,
+│                         src/app/cycle/affinity.rs); in Columns it joins
 │                         the destination workspace's focused tile split as if it had opened
 │                         there, or its root when no focused tile is left; in Dwindle it
 │                         splits that workspace's focused tile, including one just clicked
@@ -523,7 +519,7 @@ Keyboard (while tiling is enabled)
 Trackpad: three-finger swipe left/right -> next/previous workspace (turn macOS's three-finger
           "Swipe between full-screen applications" off or move it to four fingers)
 CLI: spaceman ctl switch | switch-target | back-and-forth | move-workspace | move | move-tab | move-app | pin
-     (switch next|prev and move next|prev [--follow] with [labs] workspace_steps = true)
+     (including switch next|prev and move next|prev [--follow])
 Config: ~/Library/Application Support/Spaceman/config.toml -> [[rules]], [[workspaces]],
         [settings] workspace_order (edits apply when the file changes; new named-workspace shortcuts register on the next app start)
 Menu bar: shows the active workspace glyphs; its menu lists each display's visible workspace (checked)
@@ -578,19 +574,18 @@ on the same letter.
   `src/cli/tests/regressions.rs`: `config_commands_keep_and_show_the_workspace_order`; agent,
   `agent/src/hud/tests.rs`: `visited_empty_workspaces_keep_the_configured_workspace_order` (empty
   workspaces flicked through during one HUD show stay where the order puts them).
-- Workspace steps Lab: Unit (FakeBackend), `src/app/tests/workspace_steps.rs`:
+- Workspace steps: Unit (FakeBackend), `src/app/tests/workspace_steps.rs`:
   `switch_steps_through_the_occupied_workspaces_of_the_focused_display_and_stops_at_the_ends`,
   `switch_steps_on_the_side_display_that_has_focus`,
   `with_no_window_focused_switch_steps_the_display_switched_to_last_and_move_refuses`,
   `switch_follows_the_workspace_order_and_named_workspaces`,
   `move_sends_the_focused_window_to_the_next_workspace_even_when_it_is_empty`,
-  `move_next_with_follow_twice_ends_on_three_with_the_window`,
-  `switch_skips_a_hidden_workspace_whose_only_parked_window_closed`, and
-  `workspace_steps_do_nothing_while_the_lab_is_off`. Unit, `src/workspace/tests.rs`:
+  `move_next_with_follow_twice_ends_on_three_with_the_window`, and
+  `switch_skips_a_hidden_workspace_whose_only_parked_window_closed`. Unit, `src/workspace/tests.rs`:
   `workspace_steps_stop_at_either_end_of_the_list`; `src/hotkeys.rs`:
-  `workspace_step_bindings_register_only_with_their_lab_on`; `src/shortcuts.rs`:
-  `commands_use_the_ctl_vocabulary`; `src/control.rs`: `parses_control_commands`; `src/config.rs`:
-  `parses_labs_with_workspace_steps_off_by_default`; agent, `agent/src/panes/shortcuts/catalog.rs`:
+  `workspace_step_bindings_register_by_default`; `src/shortcuts.rs`:
+  `commands_use_the_ctl_vocabulary`; `src/control.rs`: `parses_control_commands`; agent,
+  `agent/src/panes/shortcuts/catalog.rs`:
   `workspace_steps_have_no_built_in_chord_and_name_their_bindings`. Regression,
   `src/app/tests/reported/step_dragged_pin.rs` (issues 561, 606): `switch next` from a pin
   dragged to another display steps that display, including with its center in that display's
@@ -649,8 +644,8 @@ on the same letter.
   `move_workspace_replaces_unplugged_assignment_and_rolls_back_on_error`;
   `src/config/write.rs`: `saving_a_workspace_monitor_keeps_title_contains_rules` (issue 574);
   `src/app/tests/empty_workspace_move.rs` (an empty workspace on a non-main display, issue 201);
-  `src/app/tests/empty_workspace_choice.rs` (`[labs] empty_workspace_focus`: an empty workspace
-  chosen on another display is the focused one, issue 360);
+  `src/app/tests/empty_workspace_choice.rs` (an empty workspace chosen on another display is the
+  focused one, issue 360);
   `src/app/tests/dual_selector_move.rs` (a display with a UUID and a `secondary` selector, issue 202);
   `src/config/write.rs` tests (the saved assignment keeps config.toml's comments, inline or `[[workspaces]]`, issue 577).
 - Unit (FakeBackend), `src/app/tests/reported/`, one file per report: two selectors naming one
@@ -677,7 +672,7 @@ on the same letter.
   dragged onto another display (issue 676), including when the target's app hands focus to
   its window on another shown display, even one that is itself pinned there
   (`back_and_forth_visible_sibling.rs`, issues 591 and 657); a first-window route staying used after its
-  window is floated by hand, and still routing later windows with `[labs] route_all_windows`
+  window is floated by hand, and still routing later windows with `windows = "all"`
   (`route_after_manual_float.rs`, issue 551); a numbered move under a lagging report
   (`numbered_move_stale_report.rs`, issue 397); no follow after closing all of the frontmost
   app's windows (`close_all_frontmost.rs`,
@@ -759,10 +754,10 @@ on the same letter.
   `src/app/app_loop/probe.rs`, `src/cli/tests/config.rs`, and `agent/src/panes/shortcuts/tests.rs`
   (issue 822), scroll and post-lift momentum suppression during recognized workspace swipes in
   `src/swipe/suppress.rs`, `src/macos/swipes.rs`, `src/app/app_loop/swipes.rs`,
-  `src/config/tests/swipe.rs`, and `src/cli/tests/regressions.rs` (issue 832), the Lab-gated off switch in
-  `trackpad_swipe_off_stops_swipes_only_with_its_lab_on_and_reloads_live`
-  (`src/app/tests/workspace_order.rs`, issue 333), the four-finger Lab in
-  `four_finger_swipe_lab_moves_the_swipe_to_four_fingers_and_reloads_live` (same file, issue 464;
+  `src/config/tests/swipe.rs`, and `src/cli/tests/regressions.rs` (issue 832), the direct off switch in
+  `trackpad_swipe_off_stops_swipes_directly_and_reloads_live`
+  (`src/app/tests/workspace_order.rs`, issue 333), configurable finger count in
+  `trackpad_swipe_fingers_moves_the_swipe_to_four_fingers_and_reloads_live` (same file, issue 464;
   the main-thread drop of the other finger count in
   `only_swipes_with_the_configured_finger_count_are_admitted`, `src/app/input.rs`)
   and the Shortcuts row in

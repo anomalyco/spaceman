@@ -1,6 +1,6 @@
-//! Empty-workspace focus intent across displays: entered always-on when directional
-//! focus (`⌥H/J/K/L`) lands on an empty monitor (or under `per_display_workspaces`),
-//! and on explicit workspace switches when `[labs] empty_workspace_focus` is on.
+//! Empty-workspace focus intent across displays: entered when directional focus
+//! (`⌥H/J/K/L`) lands on an empty monitor or when an explicit workspace switch shows
+//! an empty workspace on another display.
 //!
 //! Showing an empty workspace focuses no `AXWindow`, so the window on the display
 //! the user came from stays reported as focused by Accessibility; while the choice
@@ -47,7 +47,7 @@ impl FocusTracker {
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Records `workspace` as the focused empty display after `Focus(direction)` crossed
-    /// onto it. Always on regardless of `[labs] empty_workspace_focus`.
+    /// onto it.
     pub(in crate::app) fn note_directional_empty_choice(
         &mut self,
         workspace: WorkspaceId,
@@ -91,10 +91,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) {
         let prev_always_on = prior_always_on.or_else(|| self.active_always_on_choice());
         let always_on = prev_always_on.is_some() || self.config.per_display_workspaces();
-        if !always_on && !self.config.labs().empty_workspace_focus {
-            self.focus.set_empty_choice(None);
-            return;
-        }
         let left = self.backend.focused_window();
         let kept_elsewhere = left
             .as_ref()
@@ -177,10 +173,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return false;
         };
         let workspace = choice.workspace;
-        (choice.always_on
-            || self.config.labs().empty_workspace_focus
-            || self.config.per_display_workspaces())
-            && choice.explains(reported)
+        choice.explains(reported)
             && self.focus.history().current == Some(workspace)
             && self.workspaces.windows(workspace).is_empty()
             && self

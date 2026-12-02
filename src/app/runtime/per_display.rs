@@ -424,13 +424,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         visible: &[ResolvedWorkspace],
     ) -> Option<(WorkspaceId, Option<AppInstanceId>)> {
         let choice = self.focus.empty_choice()?.clone();
-        if !(choice.always_on
-            || self.config.labs().empty_workspace_focus
-            || self.config.per_display_workspaces())
-        {
-            self.focus.set_empty_choice(None);
-            return None;
-        }
         let workspace = choice.workspace;
         let visible_and_managed = visible.iter().any(|resolved| {
             resolved.workspace == workspace && self.scope.manages_selector(&resolved.selector)

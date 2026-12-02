@@ -1,5 +1,5 @@
 //! Top and bottom display edge drop bands on portrait displays, behind
-//! `[labs] portrait_edge_rows` (#366).
+//! Portrait display edge row drops (#366).
 use super::*;
 use crate::app::commands::{DISPLAY_EDGE_DROP_BAND, display_row_bands};
 use crate::app::input::PointerBounds;
@@ -37,7 +37,7 @@ fn displays_with_main(main: crate::Rect) -> macos::DisplayOutputs {
 }
 
 fn labs_on() -> Config {
-    Config::parse("version = 1\n[labs]\nportrait_edge_rows = true\n").unwrap()
+    Config::default()
 }
 
 // `ids` side by side as columns on workspace 1 of the portrait display.
@@ -177,13 +177,8 @@ fn either_column_dropped_at_the_top_or_bottom_edge_becomes_that_row() {
 }
 
 #[test]
-fn rows_need_the_lab_and_a_portrait_display() {
-    // Lab off: the top band is just the dragged window's own tile.
-    let mut rt = columns(&[10, 20], Config::default());
-    drag(&mut rt, 10, (360, 1200), &[], (360, 28));
-    assert_eq!(layout(&rt), COLUMNS);
-
-    // Lab on, but a landscape or square tiled area has no row bands.
+fn rows_need_a_portrait_display() {
+    // A landscape or square tiled area has no row bands.
     let landscape = rect(0, 25, 2560, 1415);
     assert!(display_row_bands(landscape, landscape, rect(0, 0, 2560, 1440)).is_none());
     let square = rect(0, 0, 1000, 1000);

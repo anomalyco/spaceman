@@ -827,7 +827,7 @@ mod tests {
             unreachable!("pointer read for a dropped swipe")
         }
 
-        // With [labs] four_finger_swipe off, macOS's four-finger swipe never reaches
+        // With 3-finger swipes configured, macOS's four-finger swipe never reaches
         // the queue (and never reads the pointer); three fingers do.
         assert!(!admits_action(&four, Fingers::Three, never));
         assert!(admits_action(&three, Fingers::Three, idle));

@@ -936,10 +936,10 @@ mod tests {
     fn a_labs_switch_turns_on_and_off_without_touching_the_others() {
         use spaceman::config::LabFeature;
         let mut ui = playground::blank_fixture();
-        ui.edit(|doc| doc.set_lab(LabFeature::PhysicalDisplays, true));
-        assert!(ui.doc.labs().physical_displays);
+        ui.edit(|doc| doc.set_lab(LabFeature::WindowOverlay, true));
+        assert!(ui.doc.labs().window_overlay);
         assert!(!ui.doc.labs().activity && !ui.doc.labs().scratchpad);
-        ui.edit(|doc| doc.set_lab(LabFeature::PhysicalDisplays, false));
-        assert!(!ui.doc.labs().physical_displays);
+        ui.edit(|doc| doc.set_lab(LabFeature::WindowOverlay, false));
+        assert!(!ui.doc.labs().window_overlay);
     }
 }

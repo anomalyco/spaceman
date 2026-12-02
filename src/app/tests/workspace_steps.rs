@@ -5,7 +5,7 @@ use super::*;
 use crate::WorkspaceStep;
 
 fn lab() -> Config {
-    Config::parse("version = 1\n[labs]\nworkspace_steps = true\n").unwrap()
+    Config::default()
 }
 
 /// A tile on Workspace 1 and a float on 3, both on the main display, which shows 1.
@@ -84,32 +84,6 @@ fn move_sends_the_focused_window_to_the_next_workspace_even_when_it_is_empty() {
     );
     assert_eq!(
         runtime.workspaces.active_for(&DisplaySelector::Main),
-        Some(WorkspaceId::ONE)
-    );
-}
-
-#[test]
-fn workspace_steps_do_nothing_while_the_lab_is_off() {
-    let mut runtime = stepping_runtime(Config::default(), true);
-    assert!(
-        runtime
-            .step_workspace(WorkspaceStep::Next, outputs(), &AtomicBool::new(false))
-            .err()
-            .is_some_and(|error| error.contains("workspace_steps"))
-    );
-    assert!(
-        runtime
-            .move_focused_step(
-                WorkspaceStep::Next,
-                true,
-                outputs(),
-                &AtomicBool::new(false),
-            )
-            .err()
-            .is_some_and(|error| error.contains("workspace_steps"))
-    );
-    assert_eq!(
-        runtime.workspaces.workspace_of(&window(10)),
         Some(WorkspaceId::ONE)
     );
 }
@@ -217,8 +191,6 @@ const ORDERED: &str = r#"
 version = 1
 [settings]
 workspace_order = [1, "W", "Q"]
-[labs]
-workspace_steps = true
 [[workspaces]]
 workspace = "Q"
 monitor = "main"

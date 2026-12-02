@@ -40,10 +40,10 @@ Focus                                                   // tile.focus
 │   │   the outer display edge without ping-ponging back, clears if the user clicks back on another
 │   │   display, and directs subsequent Option+1..0 switches and newly opened unrouted windows
 │   │   (⌘N / Spotlight) onto that empty monitor (#824, src/app/tests/empty_monitor_focus.rs)
-│   ├── [labs] recent_focus -> of several tiles bordering the focused one on that side, the most
-│   │   recently focused (in-memory, per tile slot; floats don't count), else the nearest;
-│   │   only the part of the edge a window really covers counts, so a size-capped window
-│   │   doesn't border across the gap it leaves (#648)
+│   ├── Of several tiles bordering the focused one on that side, the most recently focused
+│   │   (in-memory, per tile slot; floats don't count), else the nearest; only the part of the
+│   │   edge a window really covers counts, so a size-capped window doesn't border across the
+│   │   gap it leaves (#648)
 │   ├── Into another display's workspace -> the window it left (tile or float) is remembered, so
 │   │   Option+Tab back refocuses it (#639)
 │   └── In Fullscreen Layout -> previous/next tile in stable order (see fullscreen-layout.md)
@@ -67,7 +67,7 @@ Reorder                                                 // tile.reorder
 │   └── Perpendicular move    -> re-orients or creates a mixed split (falls through to the adjacent display if the saved split would not change)
 └── Pointer drag (non-destructive previews against drag-start layout; committed only on mouse-up)
     ├── Display left/right edge band -> full-height half-width column on that side (includes outer gap, armed once the pointer has been outside the band; lone tile unchanged; saved layout edited even while temporarily stacked)
-    ├── Portrait display top/bottom edge band ([labs] portrait_edge_rows) -> full-width half-height row on that edge (same rules; includes the menu bar and Dock strips; side bands win in the corners, the strips' corners included, and a side band's strip ends do not arm it)
+    ├── Portrait display top/bottom edge band -> full-width half-height row on that edge (same rules; includes the menu bar and Dock strips; side bands win in the corners, the strips' corners included, and a side band's strip ends do not arm it)
     ├── Over a sibling     -> live-previewed swap, applied on mouse-up
     ├── Near a tile edge   -> nested split (in the saved layout, even while tiles are temporarily stacked)
     └── Onto another display -> moved to that display's active workspace (restoring siblings left behind)
@@ -93,8 +93,8 @@ Spacing                                                 // tile.spacing
 │   with its own key keeps it, even at 0
 ├── settings.single_window_max_width -> a lone tile (one tiled window, or Fullscreen Layout) centered
 │   at that width when the padded area is wider
-└── settings.single_window_max_height -> with [labs] single_window_height, that lone tile also
-    centered at that height when the padded area is taller (both axes at once with both caps)
+└── settings.single_window_max_height -> that lone tile is also centered at that height when the
+    padded area is taller (both axes at once with both caps)
 ```
 
 ## How To Get To It (User POV)
@@ -104,7 +104,7 @@ Keyboard: Option+H/J/K/L, Option+Shift+H/J/K/L, Option+`, Option+-, Option+=, Op
 Pointer:  drag a managed window (reorder/nest/move display), drag its edge (resize)
 CLI:      spaceman ctl focus | move-direction | resize shrink|grow|width|height | balance | layout | retile
 Shortcut: [shortcuts.bindings] can bind any of those, e.g. "ctrl+alt+w" = "resize width 1200"
-Settings: Settings › Layout -> New windows (Dwindle | Columns), Window gaps (Customize separately: Between windows, Screen edges, Top/Bottom/Left/Right edge), Wide displays: Single-window width (and, with Labs › Windows › Single-window height, Single-window height)
+Settings: Settings › Layout -> New windows (Dwindle | Columns), Window gaps (Customize separately: Between windows, Screen edges, Top/Bottom/Left/Right edge), Wide displays: Single-window width, Single-window height
 Config:   spaceman config set layout dwindle|columns; spaceman config set gaps.inner|gaps.outer|gaps.top|gaps.bottom|gaps.left|gaps.right|single_window_max_width|single_window_max_height <points>
 ```
 
@@ -153,7 +153,7 @@ so a full queue fails that command with `Input queue full; command was not queue
   the freeze for a window that refuses its frame where it is. `src/macos/apply.rs`
   `a_window_from_another_display_that_lands_short_is_sized_again` covers the native follow-up size
   write; the live clamp itself is not covered.
-- Unit, `src/navigation.rs` and `src/runtime.rs`: `[labs] recent_focus` picks the most recently
+- Unit, `src/navigation.rs` and `src/runtime.rs`: recent focus picks the most recently
   focused bordering tile and never a further one (`the_most_recent_bordering_tile_wins`,
   `recency_never_reaches_past_a_nearer_tile`), a short shared edge of a few points still borders
   while a 1-point corner miss does not (`a_short_shared_edge_still_borders`, #525), a window
@@ -163,8 +163,8 @@ so a full queue fails that command with `Input queue full; command was not queue
   per-slot order ignores floats (`focus_recency_orders_tiles_and_ignores_floats`) and drops closed
   tiles, so a reused slot ID starts unranked (`a_reused_slot_id_starts_unranked`).
 - Unit (FakeBackend), `src/app/tests/recent_focus.rs`: with `1 | (2 / 3)`, left and back from 3
-  returns to 3 with the Lab on (also when the second press comes before the new focus is
-  reported) and lands on 2 with it off, and lands on 2 when 1's window is capped to 2's height
+  returns to 3 (also when the second press comes before the new focus is reported), and lands on 2
+  when 1's window is capped to 2's height
   (`a_window_capped_short_of_its_tile_borders_only_what_it_reaches`, #648); the `ctl debug`
   targets match the keys. No live test
   covers it yet.

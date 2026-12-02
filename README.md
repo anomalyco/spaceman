@@ -169,10 +169,9 @@ Core controls:
 | Three-finger swipe left/right | Next/previous occupied workspace on the display under the pointer |
 
 The swipe shares three fingers with macOS's "Swipe between full-screen applications"; set that to
-four fingers or off in Trackpad settings so only one of them moves, or keep it: turn on **Swipe switch** in
-Settings › Labs, then turn off **Swipe to switch workspace** in Settings › Shortcuts. If you use
-Accessibility's three-finger drag, macOS moves its own swipes to four fingers; turn on **Four-finger
-swipe** in Settings › Labs to move Spaceman's swipe to four fingers too. Like macOS Spaces, the swipe follows
+four fingers or off in Trackpad settings so only one of them moves, or pick **Off**, **3 fingers**, or
+**4 fingers** for **Workspace swipe** in Settings › Shortcuts (picking **4 fingers** leaves three-finger
+gestures to macOS, including Accessibility's three-finger drag). Like macOS Spaces, the swipe follows
 Natural scrolling (with it off, swiping right goes to the next workspace), and **Swipe distance** in
 Settings › Shortcuts adjusts how far fingers travel (`Short`, `Normal`, `Long`, or `3`–`40%` via
 `trackpad_swipe_threshold` in `config.toml`).

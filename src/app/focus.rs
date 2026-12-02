@@ -93,8 +93,7 @@ pub(super) struct WorkspaceHistory {
 pub(super) struct FocusTracker {
     phase: FocusPhase,
     history: WorkspaceHistory,
-    /// An empty workspace chosen on another display while a window there kept
-    /// focus (`[labs] empty_workspace_focus`).
+    /// An empty workspace chosen on another display while a window there kept focus.
     empty_choice: Option<EmptyChoice>,
     /// The last focus Spaceman requested, for a late sibling handoff.
     handoff: Option<Handoff>,

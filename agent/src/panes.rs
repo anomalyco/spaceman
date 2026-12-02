@@ -306,13 +306,10 @@ pub(crate) const SCENES: &[Scene] = &[
         ui.edit(|doc| doc.set_monitor(nine, Some(workspaces::THIRD_FIXTURE_ID)));
     }),
     ("shortcuts", |ui| reset_fixture(ui, Pane::Shortcuts)),
-    // With `[labs] swipe_switch` on, the swipe row becomes a switch, here turned off.
+    // Workspace swipe turned off: Swipe distance hides below it.
     ("shortcuts-swipe-off", |ui| {
         reset_fixture(ui, Pane::Shortcuts);
-        ui.edit(|doc| {
-            doc.set_lab(LabFeature::SwipeSwitch, true);
-            doc.set_trackpad_swipe(false);
-        });
+        ui.edit(|doc| doc.set_trackpad_swipe(false));
     }),
     // A custom `trackpad_swipe_threshold` in `config.toml` leaves the presets unselected.
     ("shortcuts-swipe-custom", |ui| {
@@ -322,11 +319,11 @@ pub(crate) const SCENES: &[Scene] = &[
         }
     }),
     ("labs", |ui| reset_fixture(ui, Pane::Labs)),
-    // Physical display order on and highlighted, as `spaceman://labs/physical-displays` opens it.
-    ("labs-physical-displays", |ui| {
+    // Window overlay on and highlighted, as `spaceman://labs/window-overlay` opens it.
+    ("labs-window-overlay", |ui| {
         reset_fixture(ui, Pane::Labs);
-        ui.edit(|doc| doc.set_lab(spaceman::config::LabFeature::PhysicalDisplays, true));
-        ui.highlight_lab = Some(labs::slug(spaceman::config::LabFeature::PhysicalDisplays));
+        ui.edit(|doc| doc.set_lab(LabFeature::WindowOverlay, true));
+        ui.highlight_lab = Some(labs::slug(LabFeature::WindowOverlay));
     }),
     ("shortcuts-recording", |ui| {
         reset_fixture(ui, Pane::Shortcuts);

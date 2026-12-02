@@ -157,8 +157,7 @@ impl MouseFollowsFocus {
     }
 }
 
-/// How the menu bar icon looks: `settings.menu_bar_icon`, read only with
-/// `[labs] menu_bar_icon_style` on.
+/// How the menu bar icon looks: `settings.menu_bar_icon`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MenuBarIcon {
@@ -198,7 +197,7 @@ impl MenuBarIcon {
 pub enum RouteWindows {
     /// Only the app's first window (the default without the key).
     First,
-    /// Every new window, read only with `[labs] route_all_windows` on.
+    /// Every new window of the matched app.
     All,
 }
 

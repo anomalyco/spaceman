@@ -140,7 +140,7 @@ impl HotkeyPlan {
         // `[shortcuts]` bindings claim their chords first, so a built-in shortcut on the same
         // chord quietly gives way instead of colliding.
         for binding in &shortcuts.bindings {
-            plan.push_binding(binding, enabled, shortcuts.workspace_steps);
+            plan.push_binding(binding, enabled);
         }
         if shortcuts.defaults {
             push_defaults(&mut plan, enabled, carbon_modifiers(shortcuts.modifier));
@@ -406,7 +406,7 @@ impl<'a> PlanBuilder<'a> {
 
     /// Claims a `[shortcuts]` binding's chord: registers its command, or for `none` only
     /// reserves the chord so no built-in shortcut takes it.
-    fn push_binding(&mut self, binding: &Binding, enabled: &[WorkspaceId], workspace_steps: bool) {
+    fn push_binding(&mut self, binding: &Binding, enabled: &[WorkspaceId]) {
         let source = &binding.source;
         let candidates = match self.layout.candidates(logical_key(binding.chord.key)) {
             Ok(candidates) => candidates,
@@ -442,13 +442,6 @@ impl<'a> PlanBuilder<'a> {
                 .insert(chord, format!("{source} (unavailable)"));
             self.warnings.push(format!(
                 "skipped shortcut {source}: workspace {workspace} is not enabled on a managed display"
-            ));
-            return;
-        }
-        if command.is_workspace_step() && !workspace_steps {
-            self.occupied.insert(chord, format!("{source} (Lab off)"));
-            self.warnings.push(format!(
-                "skipped shortcut {source}: next and prev workspace steps need [labs] workspace_steps = true"
             ));
             return;
         }
@@ -1083,25 +1076,13 @@ mod tests {
     }
 
     #[test]
-    fn workspace_step_bindings_register_only_with_their_lab_on() {
+    fn workspace_step_bindings_register_by_default() {
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let next = WorkerAction::StepWorkspace(crate::WorkspaceStep::Next);
-        let off = shortcuts(true, r#""ctrl+alt+h" = "switch next""#);
-        let plan = HotkeyPlan::from_layout(&enabled, &off, &layout()).unwrap();
-        assert!(registration(&plan, &next).is_empty());
-        assert!(
-            plan.warnings
-                .iter()
-                .any(|warning| warning.contains("workspace_steps")),
-            "{:?}",
-            plan.warnings
-        );
-        let on = Shortcuts {
-            workspace_steps: true,
-            ..off
-        };
-        let plan = HotkeyPlan::from_layout(&enabled, &on, &layout()).unwrap();
+        let bindings = shortcuts(true, r#""ctrl+alt+h" = "switch next""#);
+        let plan = HotkeyPlan::from_layout(&enabled, &bindings, &layout()).unwrap();
         assert_eq!(registration(&plan, &next).len(), 1);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::gesture::{GestureOverlay, OverlayKind, ShownDrop};
 
 /// Depth inside the tiled area (in addition to any outer gap) of the display's
 /// left and right full-height column drop bands, and of the top and bottom
-/// full-width row bands on portrait displays (`[labs] portrait_edge_rows`).
+/// full-width row bands on portrait displays.
 pub(in crate::app) const DISPLAY_EDGE_DROP_BAND: i32 = 64;
 
 #[derive(Clone, Debug)]
@@ -342,17 +342,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         bounds: Option<PointerBounds>,
         outputs: &macos::DisplayOutputs,
     ) -> DropTarget {
-        let rows = self.config.labs().portrait_edge_rows;
-        // With row bands, a side band also covers the menu bar and Dock strips at its
+        // On a portrait display, a side band also covers the menu bar and Dock strips at its
         // ends, so a pointer that only crossed into them has not left the side (#612).
-        let strips =
-            (rows && usable.height > usable.width).then(|| display_screen(source_output, outputs));
+        let strips = (usable.height > usable.width).then(|| display_screen(source_output, outputs));
         if let Some(direction) = display_edge_drop(point, source_output, usable, bounds, strips) {
             return DropTarget::DisplayEdge(direction);
         }
-        if rows
-            && let Some(direction) = display_row_drop(point, source_output, usable, bounds, outputs)
-        {
+        if let Some(direction) = display_row_drop(point, source_output, usable, bounds, outputs) {
             return DropTarget::DisplayEdge(direction);
         }
         if let Some(tile) = self
