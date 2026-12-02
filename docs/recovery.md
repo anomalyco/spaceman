@@ -21,9 +21,21 @@ the only record of where an off-screen window belongs.
 
 Pause retries failed restorations until they succeed. Quit (and a macOS logout, restart or
 shutdown) retries for 15 s, then exits with whatever is still parked left in
-`parked-windows.json`; reopening Spaceman restores it. So a finished quit alone does not prove
-every window came back: pause first and wait for `paused` when that matters. Do not kill the
-process while the menu says `Restoring windows` unless it is irrecoverably stuck.
+`parked-windows.json` (immediately if the worker thread is gone); reopening Spaceman restores it.
+`spaceman ctl restart` and in-app `Install & restart` instead cancel after 45 s (or block if the
+worker is gone) and keep running rather than replacing the bundle with windows still parked. So a
+finished quit alone does not prove every window came back: pause first and wait for `paused` when
+that matters. Do not kill the process while the menu says `Restoring windows` unless it is
+irrecoverably stuck.
+
+When restoring parked windows, a window whose recorded display was unplugged moves onto the main
+display instead, and any size an application changed while parked is restored best-effort
+(arrival is confirmed by position so size-clamping apps still finish restoring). If Accessibility
+cannot reach a parked window that the window server still lists (such as on an inactive macOS
+Space or during display sleep), Spaceman keeps its recovery entry and retries; only the window
+server dropping the window or its app quitting retires an unrestored entry (if that window is a float, workspace switches skip moving it and retry about once a second while its workspace shows; if it is a tile, switching to its workspace rolls back because it cannot be laid out). During sleep or lid
+close, unreachable windows still listed by the window server also keep their workspace slots until
+a display has been awake for 30 seconds.
 
 ## After A Crash
 
@@ -63,17 +75,22 @@ losing metadata for a live parked window.
 When windows end up on the wrong workspace, stay visible after a switch, or vanish, run:
 
 ```sh
+spaceman ctl wrong     # mark the journal and snapshot current frames right now
 spaceman doctor        # the whole journal
 spaceman doctor 24     # the last 24 hours
 ```
 
-The arrangement journal (`journal.jsonl`) records a full snapshot of every window's owner, frame, and
-parked state at startup and every 30 minutes, a diff whenever that arrangement changes, and the
-start and end of each model/screen disagreement that lasts three seconds. It includes agent starts,
-exit restorations, and remembered placements recalled after relaunches, so a reboot that lost
-placements shows whether restoration ran before exit and which windows were recalled afterwards.
-See [Controls](controls.md#cli) for the anomaly kinds. Share journal excerpts only after reviewing them:
-they contain bundle identifiers and geometry, though never window titles.
+The arrangement journal (`journal.jsonl`, rotated to `journal.jsonl.1`) records a full snapshot of
+every window's owner, frame, and parked state at startup, every 30 minutes, and on `ctl wrong`; a
+diff whenever that arrangement changes; and the start and end of each model/screen disagreement
+that lasts three seconds. It includes agent starts, exit restorations, and remembered placements
+recalled after relaunches, so a reboot that lost placements shows whether restoration ran before
+exit and which windows were recalled afterwards. With `[labs] activity = true`, Settings › Activity
+shows 24-hour journal health, recent arrangement rows, process vitals, `Show in Finder`, and
+`Save snapshot`; `agent.log` (and `agent.log.prev`) records runtime decisions, slow worker
+commands, and errors. See [Controls](controls.md#cli) for the anomaly kinds. Share journal or log
+excerpts only after reviewing them: they contain bundle identifiers and geometry, though never
+window titles.
 
 ## Safe Uninstall
 

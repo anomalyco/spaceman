@@ -247,7 +247,6 @@ Follow [Recovery](docs/recovery.md) for stuck or crashed processes and safe unin
 - [Releasing](docs/releasing.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
-- [Historical implementation plan](PLAN.md) and [historical research](docs/RESEARCH.md)
 
 ## Status
 

@@ -78,7 +78,15 @@ workspace's windows already has focus cycles through its tiles in stable order (
 both split and Fullscreen Layout); if focus is on another display, the first press brings focus back
 to the workspace and a second press cycles. A remembered window you have since minimized or hidden
 stays set aside, and focus goes to the workspace's remembered tile instead. Clicking an
-already-active workspace in the menu bar or HUD preserves current focus.
+already-active workspace in the menu bar or HUD preserves current focus. Choosing an empty
+workspace on another display makes it the focused workspace for subsequent commands until another
+window takes focus. Focusing a window on a hidden workspace externally (via the Dock, a
+notification, or native `⌘Tab`) switches its display to that workspace with focus on that window;
+pinned windows never trigger a switch because they stay visible across every workspace of their
+display. `Option+Shift+Tab` (`spaceman ctl move-workspace`) moves the focused workspace to another
+display (left to right), promotes the source display's previous workspace, parks the target's
+displaced workspace, preserves Fullscreen Layout and focus, and saves the new display assignment to
+`config.toml` (or swaps matching workspaces 1–10 when `per_display_workspaces = true`).
 
 Fullscreen Layout is a workspace mode: every tiled window receives the full display frame (less any
 `settings.gaps` edge padding, and centered at `settings.single_window_max_width` and
@@ -97,7 +105,10 @@ visible), workspace switches, native-tab physical-window replacement, and Spacem
 restarts. `Option+/` exits Fullscreen Layout, toggles the preserved split axis, and immediately applies
 the resulting normal layout. Keyboard resize (including `resize width|height`), balance, and tile
 reordering require leaving Fullscreen Layout first. Pointer dragging and resizing are ignored while the mode is active. Floating windows are
-not expanded. Removing or moving away the workspace's final tiled window exits Fullscreen Layout.
+not expanded. Hiding (`⌘H`), minimizing (`⌘M`), or entering macOS native fullscreen on every tile
+of a Fullscreen Layout workspace holds the mode while the workspace is empty so any of those
+windows returning resumes Fullscreen Layout; closing or moving away the final tiled window,
+toggling the mode, another window arriving first, or restarting Spaceman exits Fullscreen Layout.
 
 `Option+Shift+Space` floats the focused window: it leaves the tiles, keeps focus, and the
 remaining tiles re-fill the space it held. A first float lifts it to a card centered on the
@@ -116,6 +127,22 @@ the tiles,
 where it joins them in stable order. Windows that a `float` rule keeps floating, or that their
 application will not let Spaceman resize, stay floating; toggle them after removing the rule
 instead.
+
+Minimizing (`⌘M`) or hiding (`⌘H`) a tiled window reflows its siblings immediately, and
+unminimizing or unhiding re-adopts it as a new tile (entering macOS native fullscreen removes a
+window from Accessibility observation, retiring its slot after two seconds and re-adopting it on
+exit). Leaving and returning to another macOS Space restores a workspace's nested splits, weights,
+Fullscreen Layout, and focus intent when the exact same live windows remain on that workspace and
+display. Selecting another native tab (Ghostty, Safari, Finder, Terminal, Chrome, and other
+native-tab apps) replaces the physical `AXWindow` in place while preserving its logical slot, split
+weight, Fullscreen Layout, or floating/pinned state when replacement evidence is unambiguous.
+`Option+Shift+H/J/K/L` (`ctl move-direction`) swaps or nests tiles within the split tree
+(perpendicular moves re-orient or create a nested split) and moves a boundary tile onto the
+adjacent display's active workspace, even when empty. When a window refuses its assigned tile width
+or height, Spaceman grows that tile to the window's minimum and shrinks siblings proportionally; if
+a split still cannot fit, it temporarily stacks an adjacent root pair on the other axis and
+restores the saved split once space allows (swaps, drops, resizes, and perpendicular moves still
+edit the saved split).
 
 Dragging a managed tile over a sibling swaps it. Dropping near a tile edge creates a nested split;
 dropping inside a band along the display's left or right edge (including any outer gap, once the
@@ -146,7 +173,9 @@ that ends without a mouse-up commit (pausing while the button is held, or a mous
 frame could not be read) puts the siblings back where the saved layout has them.
 
 While the worker is busy, keyboard commands and completed pointer gestures are queued in arrival
-order. Repeated relative commands (resize, focus, move, and toggles) are not discarded. The queue holds
+order and preempt an in-flight background retile between per-application reads so slow apps do not
+stall input (switches, moves, and restorations finish atomically). Repeated relative commands
+(resize, focus, move, and toggles) are not discarded. The queue holds
 up to 64 pending inputs; excess input is rejected with `Input queue full; command was not queued` in
 the menu status and log. A `spaceman ctl` command gets that error as its own reply and exits
 non-zero, so its `queued` reply always means the command was admitted. Pausing, quitting, or losing hotkeys clears pending input so it cannot replay
@@ -189,8 +218,8 @@ the Lab is on, so a default install has none of them.
 | `Option+Shift+\` | Hide the focused window in the scratchpad, or take a shown scratchpad window out of it |
 | `Option+\` | Summon the next scratchpad window onto the focused display, or hide the one shown there |
 
-Sending a window to the scratchpad removes it from its workspace (the remaining tiles re-fill its
-space), parks it off-screen and focuses the workspace's remembered tile. Summoning floats it above
+Sending a window to the scratchpad removes it from its workspace (dropping any pin and re-filling
+its space), parks it off-screen, and focuses the workspace's remembered tile. Summoning floats it above
 the focused display's tiles, centred, at the size it last floated at (three quarters of the display
 the first time, never larger than the display), and focuses it; the tiles stay as they were.
 Pressing `Option+\` again hides it and returns focus to the tiles. With several windows in the
@@ -199,7 +228,9 @@ workspace is switched away and stays hidden until summoned again, on whichever w
 focused. Selecting another tab of a shown native tab group keeps the group in the scratchpad.
 `Option+Shift+\` on a shown scratchpad window tiles it on the current workspace. Moving it to
 a workspace, tiling it with `Option+Shift+Space`, or closing it also takes it out of the
-scratchpad. `Scratchpad is empty` in the menu status means there was nothing to summon.
+scratchpad. Activating a hidden scratchpad window's app via the Dock or native `⌘Tab` does not
+summon it; use `Option+\` (`ctl scratchpad toggle`). `Scratchpad is empty` in the menu status means
+there was nothing to summon.
 
 A hidden scratchpad window is parked like a window on an inactive workspace, with its recovery frame
 in `parked-windows.json`, so pausing, quitting, restarting, installing an update, a crash, or turning
@@ -324,8 +355,10 @@ Its actions are:
 - `Pause Tiling`, or `Resume Tiling` while paused;
 - `Workspace HUD`, checked while the non-activating workspace capsule (`[settings] hud = true`) is enabled;
   `Settings > General > Workspace HUD` picks `Off`, `Icons`, or `Layouts` (`[settings] hud` and `hud_style`, default `Icons`),
-  and, while the HUD is on, `Customize…` beside it opens a sheet whose `Position` picks `Bottom` or `Top`
-  (`[settings] hud_position`, default `Bottom`) under a live miniature of the capsule;
+  and `Customize…` picks `Bottom` or `Top` (`[settings] hud_position`, default `Bottom`). While visible, hovering over
+  the capsule pauses auto-dismiss, clicking a workspace switches that display without stealing focus, and right-clicking
+  (or Control-clicking) an app icon edits its `Float`/`Tile`, `Pin`/`Unpin`, or `Always open on Workspace N` rule in
+  `config.toml`;
 - `Launch at Login`, shown checked when macOS has enabled the signed app bundle;
 - `Settings...` (`⌘,`), opening the Rune Settings window (`General`, `Layout`, `Rules`, `Workspaces`, `Shortcuts`, with `[labs] activity = true`, `Activity`, and `Labs`, the experimental features' switches, plus `⇧⌘D` Playground);
 - `Check for Updates...`, which checks and opens Settings (its sidebar and `General > Updates` show
@@ -334,14 +367,15 @@ Its actions are:
 
 `Settings...`, `Check for Updates...`, and the other ways of opening Settings bring an already-open
 Settings window to the macOS desktop (Space) you are on, rather than switching to the desktop it was
-left on (#760).
+left on.
 
 If macOS reports that the login item requires approval, the menu label says
 `Launch at Login (Approval Required...)`; choosing it opens Login Items settings. Registration does
 not bypass macOS consent and does not affect the currently running process.
 
-`Settings > General` ends with a `Quit Spaceman` row for when the menu-bar icon is hidden (behind a
-notch, or by a menu-bar manager): `Pause & restore windows` (shown while tiling) does what
+`Settings > General` also includes `Setup tour` (`Run` re-opens the four-step setup tour at any
+time, holding global hotkeys while `Try it` has keyboard focus) and ends with a `Quit Spaceman` row
+for when the menu-bar icon is hidden: `Pause & restore windows` (shown while tiling) does what
 `Pause Tiling` does, and `Quit` what `Quit Spaceman` does.
 
 Pausing, quitting, and external macOS termination requests restore parked windows before completing.
@@ -359,87 +393,45 @@ and a copy Spaceman can't replace offers `Download`.
 
 ## CLI
 
-Homebrew cask installs link the bundled CLI into `$(brew --prefix)/bin/spaceman` (typically
-`/opt/homebrew/bin/spaceman`, already on `PATH`). Source installs (`scripts/install-app.sh`) link
-`~/.local/bin/spaceman` (add `~/.local/bin` to `PATH` or invoke that absolute path), and direct ZIP
-installs bundle the CLI at `/Applications/Spaceman.app/Contents/MacOS/spaceman`. Commands that
-alter layouts require automatic tiling to be enabled.
+Homebrew tap installs (`anomalyco/tap/spaceman`) link the bundled CLI into
+`$(brew --prefix)/bin/spaceman` (typically `/opt/homebrew/bin/spaceman`). Source installs
+(`scripts/install-app.sh`) link `~/.local/bin/spaceman`, and direct ZIP installs bundle the CLI at
+`/Applications/Spaceman.app/Contents/MacOS/spaceman`. Commands that alter layouts require automatic
+tiling to be enabled.
 
-```sh
-spaceman ctl status
-spaceman ctl debug
-spaceman ctl switch 2
-spaceman ctl switch next
-spaceman ctl switch prev
-spaceman ctl switch-target 2 --window 4021
-spaceman ctl switch-target 2 --slot 7
-spaceman ctl back-and-forth
-spaceman ctl move-workspace
-spaceman ctl move-workspace prev
-spaceman ctl move-workspace secondary
-spaceman ctl move 7
-spaceman ctl move 7 --follow
-spaceman ctl move next
-spaceman ctl move prev --follow
-spaceman ctl move-tab 2
-spaceman ctl move-tab 2 --follow
-spaceman ctl move-app com.tinyspeck.slackmacgap 6
-spaceman ctl focus left
-spaceman ctl focus next
-spaceman ctl focus prev
-spaceman ctl move-direction right
-spaceman ctl layout
-spaceman ctl fullscreen
-spaceman ctl float
-spaceman ctl pin
-spaceman ctl resize shrink
-spaceman ctl resize grow
-spaceman ctl resize width 1200
-spaceman ctl resize height 600
-spaceman ctl balance
-spaceman ctl scratchpad toggle
-spaceman ctl scratchpad mark
-spaceman ctl pause
-spaceman ctl resume
-spaceman ctl retile
-spaceman ctl wrong
-spaceman ctl restore-command-tab
-spaceman ctl restart
-spaceman ctl quit
-spaceman open spaceman://settings/workspaces
-spaceman open spaceman://labs/window-overlay
-spaceman ctl open features/gaps
-spaceman hud
-spaceman doctor
-spaceman doctor 24
-```
-
-Directions are `left`, `down`, `up`, and `right`. `focus next` is Option-backtick,
-`focus prev` is Option-Shift-backtick, `fullscreen` toggles the focused workspace's Fullscreen Layout, like `Option+Shift+F`, and `float`
-toggles the focused window's floating, like `Option+Shift+Space`. `pin` floats the focused window
-and shows it on every workspace of its display, or unpins it (no built-in shortcut). `scratchpad toggle` and
-`scratchpad mark` are `Option+\` and `Option+Shift+\`; while `[labs] scratchpad` is off they report
-`Scratchpad is off`. `switch next|prev` and `move next|prev [--follow]` have no built-in
-shortcut (bind them in Settings › Shortcuts or `[shortcuts.bindings]`): `switch` steps through
-the focused display's visible and occupied workspaces as a swipe does, and `move` sends the focused
-window to the next or previous enabled workspace of its display, empty ones included; both stop at
-either end. `switch-target WORKSPACE` switches to a workspace and
-focuses one exact window on it in the same step, without focusing the workspace's remembered window
-on the way: `--window ID` names a tile or float by the `window_id` `ctl debug` lists, `--slot ID`
-names a tile by its slot; with neither it switches as `switch` does from the menu (no repeat-press
-cycling). A workspace already on screen only takes focus, and a failed switch leaves the workspace's
-remembered window as it was. It is the commit the `⌘Tab` switcher Lab uses. `restore-command-tab` turns
-the Dock's `⌘Tab` and `⌘⇧Tab` back on, whatever turned them off, and keeps the `⌘Tab` switcher Lab off
-until it is switched again; with no agent running, `spaceman` does it itself. `resize width|height POINTS` resizes the focused window to that width or
-height (its own frame, gaps excluded) by moving its boundary at the nearest split along that axis;
-the split's other tiles give or take the difference in proportion, never below 50 points. `balance`
-equalizes the focused tile's immediate split while respecting nested minimum sizes; it does not
-touch the workspace's other splits. Neither has a default shortcut (see
-[Configuration › Shortcuts](configuration.md#shortcuts)). `hud` repeatedly renders sanitized
-runtime geometry in the terminal until interrupted. `ctl wrong` marks the journal the moment something looks wrong and
-writes a full arrangement snapshot, so `doctor` shows what the screen held then: window frames are
-read when the mark is accepted, even while a workspace switch is still settling, and what changed
-after the mark follows it.
+| Command | Action |
+| --- | --- |
+| `spaceman ctl status` | Print `mode`, `busy`, `active_workspaces`, and `last_error` JSON |
+| `spaceman ctl debug` | Print sanitized displays, tiles, floats, targets, and `parking_exempt` JSON |
+| `spaceman ctl settings` | Print agent-only Settings state JSON |
+| `spaceman ctl switch WORKSPACE` | Switch to workspace `1`–`10` or enabled `A`–`Z` (repeats cycle tiles) |
+| `spaceman ctl switch next\|prev` | Step visible + occupied workspaces on the focused display |
+| `spaceman ctl switch-target WORKSPACE [--window ID \| --slot ID]` | Switch to `WORKSPACE` and focus one exact window or slot without repeat cycling |
+| `spaceman ctl back-and-forth` | Focus the previously focused workspace (`Option+Tab`) |
+| `spaceman ctl move-workspace [next\|prev\|DISPLAY]` | Move the focused workspace to another display (default `next`) |
+| `spaceman ctl move WORKSPACE [--follow]` | Move the focused window to `WORKSPACE` (`--follow` also switches there) |
+| `spaceman ctl move next\|prev [--follow]` | Move the focused window one enabled workspace along its display |
+| `spaceman ctl move-tab WORKSPACE [--follow]` | Send the focused window's active tab to `WORKSPACE` ([Send Tab to Workspace](#send-tab-to-workspace)) |
+| `spaceman ctl move-app BUNDLE_ID WORKSPACE` | Move every managed window of `BUNDLE_ID` to `WORKSPACE` |
+| `spaceman ctl focus left\|down\|up\|right\|next\|prev` | Focus the nearest tile (or empty neighboring display) in a direction, or cycle windows |
+| `spaceman ctl move-direction left\|down\|up\|right` | Move or nest the focused tile in that direction |
+| `spaceman ctl layout` | Toggle the active workspace's root split axis (`Option+/`) |
+| `spaceman ctl fullscreen` | Toggle Fullscreen Layout on the active workspace (`Option+Shift+F`) |
+| `spaceman ctl float` | Float the focused window above the tiles, or tile it again (`Option+Shift+Space`) |
+| `spaceman ctl pin` | Float and pin the focused window across every workspace of its display, or unpin it |
+| `spaceman ctl resize shrink\|grow` | Shrink or grow the focused tile by 50 points at its immediate split |
+| `spaceman ctl resize width\|height POINTS` | Resize the focused window to `POINTS` (`1`–`16384`, gaps excluded) at the nearest matching split, clamping siblings at `>= 50` points |
+| `spaceman ctl balance` | Equalize the focused tile's immediate split while respecting nested minimums |
+| `spaceman ctl scratchpad toggle\|mark` | Summon/hide or mark/unmark a scratchpad window (`[labs] scratchpad`) |
+| `spaceman ctl retile` | Force an immediate observation and retile cycle |
+| `spaceman ctl pause` / `resume` | Pause (and restore parked windows) or resume automatic tiling |
+| `spaceman ctl wrong` | Mark `journal.jsonl` and capture a full arrangement snapshot immediately |
+| `spaceman ctl restore-command-tab` | Re-enable native Dock `⌘Tab`/`⌘⇧Tab` (works even if the agent is stopped) |
+| `spaceman ctl open TARGET` | Open Settings to a `spaceman://` deep link, pane, feature, or Lab (alias: `spaceman open TARGET`) |
+| `spaceman ctl open-settings` / `open-accessibility` / `check-for-updates` / `toggle-launch-at-login` | Trigger the corresponding menu/Settings action |
+| `spaceman ctl restart` / `quit` | Restore parked windows and exit the agent (`restart` does not relaunch on its own) |
+| `spaceman config` / `rules` / `workspaces` / `config-check` | Inspect, validate, and edit `config.toml` ([Configuration](configuration.md)) |
+| `spaceman displays` / `snapshot` / `hud` / `doctor [HOURS]` | List displays JSON, dry-run observation JSON, live terminal HUD, or journal summary |
 
 `ctl status` reports `mode`, `busy`, `active_workspaces`, and `last_error`. When the last completed
 cycle left window operations failed, `last_error` carries the same `N window operation(s) failed`
@@ -491,9 +483,15 @@ Spaceman registers the `spaceman://` URL scheme (and clickable web bounce links 
 `https://anoma.ly/spaceman/open/?to=...`) to open Settings directly onto a pane, feature, or Lab:
 
 - `spaceman://settings` — open Settings
-- `spaceman://settings/<pane>` — open `general`, `rules`, `workspaces`, `shortcuts`, `labs`, `layout`, `activity`, or `whats-new` (plus optional `/<focus>`); `activity` falls back to `general` while `[labs] activity` is off
-- `spaceman://labs` / `spaceman://labs/<slug>` — open Settings › Labs and highlight `<slug>`, a switch's key with `-` for `_` (`scratchpad`, `activity`, `focus-follows-mouse`, `window-overlay`, `command-tab`)
-- `spaceman://features/<slug>` — open the Settings pane and highlight for a feature (e.g. `workspaces`, `rules`, `shortcuts`, `gaps`, `hud`, `menu-bar-icon`, `mouse-follows-focus`, `single-window-height`)
+- `spaceman://settings/<pane>` — open `general`, `layout`, `rules`, `workspaces`, `shortcuts`,
+  `activity`, or `labs` (plus optional `/<focus>`); `activity` falls back to `general` while
+  `[labs] activity` is off
+- `spaceman://labs` / `spaceman://labs/<slug>` — open Settings › Labs and highlight `<slug>`, any
+  `[labs]` key with `-` for `_` (`scratchpad`, `activity`, `focus-follows-mouse`,
+  `window-overlay`, `command-tab`, `swipe-scrub`; see [Configuration › Labs](configuration.md#labs))
+- `spaceman://features/<slug>` — open the Settings pane and highlight for a feature (such as
+  `workspaces`, `rules`, `shortcuts`, `gaps`, `hud`, `menu-bar-icon`, `mouse-follows-focus`, or
+  `single-window-height`)
 
 Deep links only open Settings and highlight the requested pane or card. They never modify
 `config.toml`, never enable a Lab, and never run window-tiling or destructive commands.

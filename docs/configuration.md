@@ -136,7 +136,7 @@ overrides the default for what it decides: `action = "tile"` tiles one of these 
   repeatedly route existing slots, including a native-tab physical replacement in any app: an
   incoming tab that takes over its tile's slot stays on that tile's workspace, even under a
   `windows = "all"` rule, whereas a freshly created standalone window that happens to open at a
-  closed capped tile's frame still follows the route (#615). A window with tab evidence that
+  closed capped tile's frame still follows the route. A window with tab evidence that
   appears exactly at one of its app's tiles mid tab switch
   (the old tab still listed there, or focus not on it yet) waits up to a second for that switch
   to settle before such a rule routes it as a new window. If the tile's own window is still
@@ -146,6 +146,13 @@ overrides the default for what it decides: `action = "tile"` tiles one of these 
   parked. Use it for applications that insist on positioning their own windows. A previously managed
   window is released the next time it is observed on screen, including a window from a hidden
   workspace that Pause brought back: Resume leaves it where it is instead of hiding it again.
+
+In **Settings › Rules**, drag app icons between workspace cards and `Floating`, or click `+` /
+`Add app` to create an every-window rule (adding another rule for an app opens `Title contains…`
+without pre-filling live window titles and inserts the filtered rule ahead of the app-wide rule).
+Right-click a rule to edit `Title contains…`, switch to `Float` or `Pin on all workspaces`, or
+remove it; `Floating by default` lists running built-in utility floats and overrides them with
+`Tile` or `Pin on all workspaces`.
 
 During startup recovery, after a qualifying mid-session relaunch, or for an application marked to
 return, a window not matched by a `route` or `ignore` rule (including one matched by a `float` rule)
@@ -179,6 +186,21 @@ In Settings › General, **Workspace HUD** picks `Off`, `Icons` or `Layouts`. Wh
 capsule lists. `spaceman config reset` removes a key that `spaceman config set` accepts, back
 to its default; `settings.workspace_order` is edited in the file instead (see
 [Display Assignments and Launch on Switch](#display-assignments-and-launch-on-switch)).
+
+## Mouse Follows Focus
+
+`settings.mouse_follows_focus` controls pointer warping on explicit keyboard or `spaceman ctl`
+focus and workspace commands (`switch`, `back-and-forth`, `move-workspace`, `focus`, `move` onto a
+visible workspace, `move-tab --follow`, and cross-display `move-direction`):
+
+- `"off"` (default): never moves the pointer.
+- `"display"`: warps to the center of the newly focused window (or target display when empty) only
+  when the pointer is currently on another display.
+- `"window"`: warps whenever the pointer is outside the newly focused window's accepted frame (or
+  target display when empty).
+
+Spaceman never warps the pointer on passive observation cycles, external app activations, `⌘Tab`,
+mouse clicks, swipes, or drags, or while any mouse button is held.
 
 ## Trackpad Swipe
 
@@ -393,44 +415,14 @@ A chord is one or more modifiers and one key, joined by `+`, in any order and ca
   `space`, `escape` (`esc`), `backspace` (`delete`), `forwarddelete`, `home`, `end`, `pageup`,
   `pagedown`, and `f1` through `f12`. `alt++` is the `+` key.
 
-Commands:
-
-| Command | Action |
-| --- | --- |
-| `switch WORKSPACE` | Switch to workspace 1 through 10 or an enabled named workspace A through Z |
-| `move WORKSPACE [--follow]` | Move the focused window there without switching; `--follow` also switches to that workspace and follows the window |
-| `move-tab WORKSPACE [--follow]` | Send the focused window's active tab there as its own window (and switch with `--follow`); a single-tab window moves whole ([Controls](controls.md#send-tab-to-workspace)) |
-| `switch next\|prev` | Show the next or previous workspace of the focused display, taking the swipe's stops (its visible workspace and those holding windows, in `workspace_order`); stops at either end |
-| `move next\|prev [--follow]` | Move the focused window to the next or previous enabled workspace of its display, empty ones included, as `move WORKSPACE [--follow]` does; stops at either end |
-| `back-and-forth` | Return to the previous workspace |
-| `move-workspace [next\|prev\|DISPLAY]` | Move the focused workspace to another display |
-| `focus left\|down\|up\|right` | Focus the nearest tile (or empty neighboring display) in that direction, preferring the most recently focused of several bordering tiles |
-| `focus next` | Focus the next window in the workspace: tiles in stable order, then floating windows |
-| `focus prev` | Focus the previous window in that same order |
-| `move-direction left\|down\|up\|right` | Move the focused tile in that direction |
-| `layout` | Toggle the active layout's root split axis |
-| `fullscreen` | Toggle Fullscreen Layout |
-| `float` | Float the focused window, or tile it again |
-| `pin` | Pin the focused window on every workspace of its display (floating it first), or unpin it |
-| `resize shrink\|grow` | Shrink or grow the focused tile |
-| `resize width\|height POINTS` | Resize the focused window to that width or height (1 to 16384 points) |
-| `balance` | Equalize the focused tile's immediate split |
-| `retile` | Retile now |
-| `none` | Unbind the chord: no built-in shortcut claims it |
-
-`move WORKSPACE` leaves you on the current workspace; `move WORKSPACE --follow` switches to the destination so the moved window is in view. The CLI accepts `--follow` before or after the workspace.
-
-`resize width POINTS` resizes the focused window to that width (its own frame, gaps excluded) by
-moving its boundary at the nearest split that lays tiles out side by side; `resize height POINTS`
-does the same at the nearest split that stacks them. The split's other tiles give or take the
-difference in proportion to their sizes, and no tile goes below 50 points (nested splits keep room
-for each of their tiles), so a size that does not fit is clamped. A window that refuses the
-width or height it is given keeps that as its minimum, even when it first refuses during the
-resize, and the requested size still lands when it fits beside it. A tile with no such split (a
-lone tile, which `settings.single_window_max_width` sizes, or the height of a tile in a single
-row) is left alone. Like `resize shrink|grow` and `balance`, it
-asks you to leave Fullscreen Layout first. Neither `resize width|height` nor `balance` has a
-built-in chord; bind them here.
+`[shortcuts.bindings]` accepts `"none"` (unbinding any built-in shortcut on that chord) or any of
+the workspace, focus, and layout `spaceman ctl` commands: `switch WORKSPACE`, `switch next|prev`,
+`move WORKSPACE [--follow]`, `move next|prev [--follow]`, `move-tab WORKSPACE [--follow]`,
+`back-and-forth`, `move-workspace [next|prev|DISPLAY]`, `focus left|down|up|right|next|prev`,
+`move-direction left|down|up|right`, `layout`, `fullscreen`, `float`, `pin`, `resize shrink|grow`,
+`resize width|height POINTS`, `balance`, and `retile`. Neither `resize width|height`, `balance`,
+nor `switch|move next|prev` has a built-in chord; bind them here. See
+[Controls › CLI](controls.md#cli) for full command syntax and behavior.
 
 A global shortcut fires in every app, so a chord that types something takes that key everywhere:
 `alt+left` replaces macOS's Option+arrow word jump in text fields. Prefer `ctrl` or `alt+shift` for
@@ -518,7 +510,7 @@ hotkey registration if tiling is paused); a `[shortcuts]` binding on either chor
 hidden in the scratchpad brings them back on screen, where they tile again.
 
 `activity = true` adds Settings › Activity, the live arrangement log, journal health, process vitals,
-and Save snapshot (see [Restarts and Recovery](features/restarts-and-recovery.md)). With it off the pane
+and Save snapshot (see [Recovery › Diagnosing Odd Arrangements](recovery.md#diagnosing-odd-arrangements)). With it off the pane
 stays out of the Settings sidebar and `⌘6` opens Labs instead; `spaceman doctor` and the journal
 keep recording either way. Turning it off while the pane is open returns Settings to General.
 

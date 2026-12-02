@@ -1,8 +1,7 @@
 # Development
 
 Read the root [AGENTS.md](../AGENTS.md) before changing implementation. It defines architecture and
-safety invariants. [PLAN.md](../PLAN.md) and [RESEARCH.md](RESEARCH.md) are historical design records,
-not current product documentation.
+safety invariants.
 
 ## Dev Loop
 
