@@ -103,6 +103,14 @@ pub(super) fn set_swipe_mode(ui: &mut Ui, mode: SwipeMode) {
             doc.set_trackpad_swipe_fingers(Fingers::Four);
         }
     });
+    if ui.error.is_none() {
+        let action = match mode {
+            SwipeMode::Off => None,
+            SwipeMode::Three => Some(Fingers::Three),
+            SwipeMode::Four => Some(Fingers::Four),
+        };
+        ui.send_action(UiAction::SetSwipeMode(action));
+    }
 }
 
 pub(super) fn rows(ui: &Ui, p: Paint) -> Vec<El> {

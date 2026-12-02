@@ -382,14 +382,12 @@ const FLOAT_ON_RIGHT: crate::Rect = crate::Rect {
     width: 600,
     height: 400,
 };
-const FLOAT_LAB: &str = "";
-
 /// #364: a floating window dragged from the center to the
 /// left display joins workspace 6 there, keeps its frame, and parks and returns with 6 while
 /// switching the center leaves it alone. Dragged back, it rejoins workspace 1.
 #[test]
-fn a_float_dragged_to_another_display_joins_its_workspace_with_the_lab_on() {
-    let mut rt = float_rig(FLOAT_LAB, "right", FLOAT_START);
+fn a_float_dragged_to_another_display_joins_its_workspace() {
+    let mut rt = float_rig("", "right", FLOAT_START);
     release_float(&mut rt, FLOAT_ON_LEFT);
     assert_eq!(rt.workspaces.floating_workspace_of(&win(10)), Some(ws(6)));
     assert_eq!(rt.backend.frames[&win(10)], FLOAT_ON_LEFT);
@@ -422,10 +420,10 @@ fn a_float_dragged_to_another_display_joins_its_workspace_with_the_lab_on() {
 fn a_dragged_float_keeps_its_workspace_where_cross_display_follow_does_not_apply() {
     let scratchpad = "[labs]\nscratchpad = true\n";
     for (case, extra, nine_on, released) in [
-        ("same display", FLOAT_LAB, "right", FLOAT_ON_CENTER),
-        ("pinned", FLOAT_LAB, "right", FLOAT_ON_LEFT),
+        ("same display", "", "right", FLOAT_ON_CENTER),
+        ("pinned", "", "right", FLOAT_ON_LEFT),
         ("scratchpad", scratchpad, "right", FLOAT_ON_LEFT),
-        ("no workspace there", FLOAT_LAB, "left", FLOAT_ON_RIGHT),
+        ("no workspace there", "", "left", FLOAT_ON_RIGHT),
     ] {
         let mut rt = float_rig(extra, nine_on, FLOAT_START);
         if case == "pinned" {
@@ -462,10 +460,10 @@ fn a_dragged_float_keeps_its_workspace_where_cross_display_follow_does_not_apply
 /// neither tile it again nor send it back to workspace 1.
 #[test]
 fn a_rule_floated_window_dragged_to_another_display_stays_floating_on_its_new_workspace() {
-    let extra = format!("{FLOAT_LAB}[[rules]]\nbundle_id = 'com.example.A10'\naction = 'float'\n");
+    let extra = "[[rules]]\nbundle_id = 'com.example.A10'\naction = 'float'\n";
     let mut rt = rig_with(
         &[(11, 1, CENTER), (60, 6, LEFT), (90, 9, RIGHT)],
-        &extra,
+        extra,
         "right",
     );
     open_float(&mut rt, FLOAT_START);

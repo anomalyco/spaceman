@@ -24,11 +24,11 @@ fn act(
 
 /// Workspace 1 on Main holds two windows, the first focused; workspace 6 on
 /// Secondary holds one. Then empty workspace 7 is chosen on Secondary with a key.
-fn chosen(_lab: bool) -> WorkspaceRuntime<FakeBackend> {
-    chosen_with(true, WorkerAction::SwitchWorkspace(ws(7)))
+fn chosen() -> WorkspaceRuntime<FakeBackend> {
+    chosen_with(WorkerAction::SwitchWorkspace(ws(7)))
 }
 
-fn chosen_with(_lab: bool, choose: WorkerAction) -> WorkspaceRuntime<FakeBackend> {
+fn chosen_with(choose: WorkerAction) -> WorkspaceRuntime<FakeBackend> {
     let (focused, other, secondary) = (window(MAIN_WINDOW), window(OTHER_MAIN_WINDOW), window(60));
     let mut backend = FakeBackend {
         focused: Some(focused.clone()),
@@ -62,20 +62,20 @@ fn moved(rt: &mut WorkspaceRuntime<FakeBackend>) -> Option<WorkspaceId> {
 
 #[test]
 fn moving_the_focused_workspace_moves_the_empty_one_chosen() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     assert_eq!(moved(&mut rt), Some(ws(7)));
 }
 
 #[test]
 fn choosing_it_from_the_menu_or_hud_counts_too() {
-    let mut rt = chosen_with(true, WorkerAction::SelectWorkspace(ws(7)));
+    let mut rt = chosen_with(WorkerAction::SelectWorkspace(ws(7)));
     assert!(rt.focus.empty_choice().is_some());
     assert_eq!(moved(&mut rt), Some(ws(7)));
 }
 
 #[test]
 fn another_window_taking_focus_ends_the_choice() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     rt.backend.focused = Some(window(OTHER_MAIN_WINDOW));
     assert_eq!(moved(&mut rt), Some(ws(1)));
     assert!(rt.focus.empty_choice().is_none());
@@ -83,7 +83,7 @@ fn another_window_taking_focus_ends_the_choice() {
 
 #[test]
 fn commands_that_need_a_window_find_none() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     assert!(act(&mut rt, WorkerAction::ToggleFullscreenLayout).is_err());
     assert!(!rt.workspaces.deck(ws(1)).is_monocle());
     assert!(rt.focus.empty_choice().is_some());
@@ -91,7 +91,7 @@ fn commands_that_need_a_window_find_none() {
 
 #[test]
 fn focusing_toward_main_reaches_its_window_and_ends_the_choice() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     act(&mut rt, WorkerAction::Focus(Direction::Left)).unwrap();
     assert_eq!(rt.focus.history().current, Some(ws(1)));
     assert!(rt.focus.empty_choice().is_none());
@@ -104,7 +104,7 @@ fn focusing_toward_main_reaches_its_window_and_ends_the_choice() {
 
 #[test]
 fn choosing_a_workspace_with_focus_on_main_ends_the_choice() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     act(&mut rt, WorkerAction::SwitchWorkspace(ws(1))).unwrap();
     assert!(rt.focus.empty_choice().is_none());
     assert_eq!(moved(&mut rt), Some(ws(1)));
@@ -119,7 +119,7 @@ fn last_focus_call(rt: &WorkspaceRuntime<FakeBackend>) -> Option<u32> {
 
 #[test]
 fn a_lagging_report_of_the_window_that_kept_focus_stands_for_the_new_target() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     act(&mut rt, WorkerAction::Focus(Direction::Left)).unwrap();
     // From Secondary, the nearest tile to the left is Main's right-hand one.
     assert_eq!(last_focus_call(&rt), Some(OTHER_MAIN_WINDOW));
@@ -138,7 +138,7 @@ fn main_only() -> macos::DisplayOutputs {
 
 #[test]
 fn unplugging_the_chosen_workspace_display_ends_the_choice() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     // Main keeps showing workspace 1 once Secondary is gone.
     rt.workspaces.show_on("main-id", ws(1));
     let Some(WorkerResult::Status { result, .. }) = rt.execute(
@@ -154,7 +154,7 @@ fn unplugging_the_chosen_workspace_display_ends_the_choice() {
 
 #[test]
 fn an_observation_cycle_keeps_the_choice() {
-    let mut rt = chosen(true);
+    let mut rt = chosen();
     let seen: Vec<_> = [MAIN_WINDOW, OTHER_MAIN_WINDOW, 60]
         .into_iter()
         .map(|id| (window(id), rt.backend.frames[&window(id)]))

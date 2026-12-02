@@ -2,66 +2,81 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The `[labs]` table as parsed from `config.toml`, accepting both active and retired Lab
+/// keys under `deny_unknown_fields` so existing configs continue to load cleanly.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(crate) struct RawLabs {
+    #[serde(default)]
+    pub(crate) scratchpad: bool,
+    #[serde(default)]
+    pub(crate) activity: bool,
+    #[serde(default)]
+    pub(crate) focus_follows_mouse: bool,
+    #[serde(default)]
+    pub(crate) window_overlay: bool,
+    #[serde(default)]
+    pub(crate) command_tab: bool,
+
+    // --- Retired Labs (accepted on read for backward compatibility, never serialized) ---
+    #[serde(default)]
+    portrait_edge_rows: bool,
+    #[serde(default)]
+    physical_displays: bool,
+    #[serde(default)]
+    recent_focus: bool,
+    #[serde(default)]
+    swipe_switch: bool,
+    #[serde(default)]
+    empty_workspace_focus: bool,
+    #[serde(default)]
+    float_follows_display: bool,
+    #[serde(default)]
+    workspace_steps: bool,
+    /// Legacy fallback for `settings.trackpad_swipe_fingers = 4` when that setting is unset.
+    #[serde(default)]
+    pub(crate) four_finger_swipe: bool,
+    #[serde(default)]
+    single_window_height: bool,
+    #[serde(default)]
+    route_all_windows: bool,
+    #[serde(default)]
+    menu_bar_icon_style: bool,
+}
+
+impl From<RawLabs> for LabsConfig {
+    fn from(raw: RawLabs) -> Self {
+        Self {
+            scratchpad: raw.scratchpad,
+            activity: raw.activity,
+            focus_follows_mouse: raw.focus_follows_mouse,
+            window_overlay: raw.window_overlay,
+            command_tab: raw.command_tab,
+        }
+    }
+}
+
 /// The `[labs]` table: experimental features, each behind its own switch and off by default.
 /// With every switch off Spaceman behaves exactly as if Labs did not exist.
 ///
-/// Retired Labs remain deserializable (never serialized) so existing `config.toml` files
-/// continue to load cleanly under `deny_unknown_fields`.
+/// Deserializes through [`RawLabs`] so retired keys in existing `config.toml` files load
+/// cleanly without affecting equality or serialization.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawLabs")]
 pub struct LabsConfig {
-    /// The i3/sway-style Scratchpad ([`crate::scratchpad`]) and its `⌥\\` / `⌥⇧\\` shortcuts.
-    #[serde(default)]
+    /// The i3/sway-style Scratchpad ([`crate::scratchpad`]) and its `⌥\` / `⌥⇧\` shortcuts.
     pub scratchpad: bool,
     /// Settings › Activity: the live arrangement log, doctor diagnostics, and process vitals.
-    #[serde(default)]
     pub activity: bool,
     /// A tile the pointer rests on takes focus, without a click.
-    #[serde(default)]
     pub focus_follows_mouse: bool,
     /// Holding the shortcuts' base modifier and Shift (`⌥⇧` by default) shows a card on the
     /// window under the pointer to send it to a workspace, float, pin or swap it.
-    #[serde(default)]
     pub window_overlay: bool,
     /// `⌘Tab` and `⌘⇧Tab` open Spaceman's Desk Switcher across workspaces instead of the Dock's
     /// app switcher, under a watchdog that gives native `⌘Tab` back if Spaceman dies.
-    #[serde(default)]
     pub command_tab: bool,
-
-    // --- Retired Labs (accepted on read for backward compatibility, never serialized) ---
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    portrait_edge_rows: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    physical_displays: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    recent_focus: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    swipe_switch: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    empty_workspace_focus: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    float_follows_display: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    workspace_steps: bool,
-    /// Legacy fallback for `settings.trackpad_swipe_fingers = 4` when that setting is unset.
-    #[serde(default, skip_serializing)]
-    pub(crate) four_finger_swipe: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    single_window_height: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    route_all_windows: bool,
-    #[serde(default, skip_serializing)]
-    #[allow(dead_code)]
-    menu_bar_icon_style: bool,
 }
 
 impl LabsConfig {
@@ -74,7 +89,6 @@ impl LabsConfig {
             focus_follows_mouse: enabled(LabFeature::FocusFollowsMouse),
             window_overlay: enabled(LabFeature::WindowOverlay),
             command_tab: enabled(LabFeature::CommandTab),
-            ..Self::default()
         }
     }
 
@@ -94,7 +108,7 @@ impl LabsConfig {
 /// Every `[labs]` switch, one per experimental feature.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LabFeature {
-    /// The i3/sway-style Scratchpad ([`crate::scratchpad`]) and its `⌥\\` / `⌥⇧\\` shortcuts.
+    /// The i3/sway-style Scratchpad ([`crate::scratchpad`]) and its `⌥\` / `⌥⇧\` shortcuts.
     Scratchpad,
     /// Settings › Activity: the live arrangement log, doctor diagnostics, and process vitals.
     Activity,
@@ -183,7 +197,11 @@ mod tests {
     }
 
     #[test]
-    fn retired_labs_deserialize_cleanly_and_never_serialize() {
+    fn retired_labs_deserialize_to_default_and_round_trip_cleanly() {
+        assert_eq!(
+            toml::from_str::<LabsConfig>("physical_displays = true\n").unwrap(),
+            LabsConfig::default()
+        );
         let legacy = "
 portrait_edge_rows = true
 physical_displays = true
@@ -198,11 +216,20 @@ route_all_windows = true
 menu_bar_icon_style = true
 activity = true
 ";
+        let raw: RawLabs = toml::from_str(legacy).unwrap();
+        assert!(raw.four_finger_swipe);
         let labs: LabsConfig = toml::from_str(legacy).unwrap();
         assert!(labs.activity);
-        assert!(labs.four_finger_swipe);
+        assert_eq!(
+            labs,
+            LabsConfig {
+                activity: true,
+                ..LabsConfig::default()
+            }
+        );
         let written = toml::to_string(&labs).unwrap();
         assert!(written.contains("activity = true"), "{written}");
+        assert_eq!(toml::from_str::<LabsConfig>(&written).unwrap(), labs);
         for retired in [
             "portrait_edge_rows",
             "physical_displays",

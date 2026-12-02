@@ -620,7 +620,17 @@ fn config_gets_sets_shows_and_resets_trackpad_swipe_fingers_and_migrates_legacy_
         Fingers::Four
     );
 
+    // Setting trackpad_swipe_fingers = 3 clears legacy four_finger_swipe so 3 wins.
+    let set_three = temp.run(&["config", "set", "trackpad_swipe_fingers", "3"]);
+    assert_eq!(set_three.exit_code, 0, "{:?}", set_three.stderr);
+    assert!(!temp.read().contains("four_finger_swipe"));
+    assert_eq!(
+        Config::parse(&temp.read()).unwrap().swipe_fingers(),
+        Fingers::Three
+    );
+
     // Resetting trackpad_swipe_fingers clears legacy four_finger_swipe too.
+    temp.write("version = 1\n[labs]\nfour_finger_swipe = true\n");
     let reset_legacy = temp.run(&["config", "reset", "trackpad_swipe_fingers"]);
     assert_eq!(reset_legacy.exit_code, 0, "{:?}", reset_legacy.stderr);
     assert!(!temp.read().contains("four_finger_swipe"));

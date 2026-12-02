@@ -11,6 +11,7 @@ pub use choices::{
     HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows, UpdateChannel,
 };
 pub use disposition::{DispositionPatch, Management};
+use labs::RawLabs;
 pub use labs::{LabFeature, LabsConfig};
 use paths::parse_path;
 pub(crate) use paths::seed_first_run_config;
@@ -118,7 +119,7 @@ struct RawConfig {
     #[serde(default)]
     settings: RawSettings,
     #[serde(default)]
-    labs: LabsConfig,
+    labs: RawLabs,
     #[serde(default)]
     rules: Vec<RawWindowRule>,
     #[serde(default)]
@@ -401,7 +402,7 @@ impl Config {
                 per_display_workspaces: raw.settings.per_display_workspaces,
                 spacing: raw.settings.spacing()?,
             },
-            labs: raw.labs,
+            labs: raw.labs.into(),
             rules,
             workspace_monitors,
             workspace_launches,

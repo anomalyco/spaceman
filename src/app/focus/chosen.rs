@@ -183,8 +183,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// [Self::empty_choice_stands], ending the choice when it no longer does:
-    /// a different report, the Lab turned off, or the workspace gaining a
-    /// window or leaving the screen.
+    /// a different report, or the workspace gaining a window or leaving the
+    /// screen.
     pub(in crate::app) fn holds_empty_choice(
         &mut self,
         reported: Option<&crate::PhysicalWindowId>,

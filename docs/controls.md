@@ -398,7 +398,7 @@ spaceman ctl restore-command-tab
 spaceman ctl restart
 spaceman ctl quit
 spaceman open spaceman://settings/workspaces
-spaceman open spaceman://labs/physical-displays
+spaceman open spaceman://labs/window-overlay
 spaceman ctl open features/gaps
 spaceman hud
 spaceman doctor

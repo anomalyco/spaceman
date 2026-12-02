@@ -279,6 +279,7 @@ pub(crate) enum Action {
     OpenAccessibility,
     ToggleHud,
     SetHud(bool),
+    SetSwipeMode(Option<Fingers>),
     SetSwipeThreshold(SwipeThreshold),
     SetPauseOnBuiltinDisplay(bool),
     CheckForUpdates,
