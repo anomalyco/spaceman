@@ -73,10 +73,33 @@ pub fn rest(
     (cells, width)
 }
 
+fn focused_marker(
+    entries: &[UiHudWorkspace],
+    workspace: WorkspaceId,
+    portrait: bool,
+) -> Option<[f32; 4]> {
+    let screen_w = screen_w(portrait);
+    let (rests, _) = rest(entries, Some(workspace), portrait);
+    entries
+        .iter()
+        .zip(&rests)
+        .find(|(entry, _)| entry.workspace == workspace)
+        .map(|(_, &(x, _))| {
+            let height = SCREEN_H + 2.0 * PAD;
+            [
+                x - PAD,
+                (INNER - height) / 2.0,
+                screen_w + 2.0 * PAD,
+                height,
+            ]
+        })
+}
+
 /// The row; `portrait` draws every screen tall, for a portrait display's row.
 pub fn track_with_mode(
     entries: &[UiHudWorkspace],
     focus: Option<WorkspaceId>,
+    scrub: Option<(&[UiHudWorkspace], f32)>,
     portrait: bool,
     icons: &Icons,
     p: Paint,
@@ -114,6 +137,13 @@ pub fn track_with_mode(
                 .transition(presence())
         })
         .collect();
+    if let Some((row_workspaces, position)) = scrub
+        && let Some(interpolated) = super::pill::scrub_marker(row_workspaces, position, |ws| {
+            focused_marker(entries, ws, portrait)
+        })
+    {
+        marker = Some(interpolated);
+    }
     Track {
         width,
         marker,

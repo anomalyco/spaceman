@@ -1,8 +1,10 @@
 //! Three- and four-finger horizontal trackpad swipes, as workspace steps, plus pure
 //! scroll/momentum suppression state for recognized workspace swipes.
 
+mod scrub;
 mod suppress;
 
+pub use scrub::{SCRUB_ENGAGE_DISTANCE, SCRUB_HOLD_STALE_SECONDS, ScrubEvent, ScrubTracker};
 pub use suppress::{MomentumPhase, ScrollEvent, ScrollPhase, ScrollSuppressor};
 
 /// The most fingers a swipe may have; a fifth finger spends the gesture.
@@ -391,5 +393,7 @@ impl TouchFilter {
     }
 }
 
+#[cfg(test)]
+mod scrub_tests;
 #[cfg(test)]
 mod tests;

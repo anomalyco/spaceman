@@ -16,8 +16,8 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSUserDefaults};
 
 use crate::swipe::{
-    Fingers, MomentumPhase, ScrollEvent, ScrollPhase, ScrollSuppressor, SpaceSlide, Swipe,
-    SwipeThreshold, SwipeTracker, TouchFilter, TouchReport,
+    Fingers, MomentumPhase, ScrollEvent, ScrollPhase, ScrollSuppressor, ScrubEvent, ScrubTracker,
+    SpaceSlide, Swipe, SwipeThreshold, SwipeTracker, TouchFilter, TouchReport,
 };
 
 /// A gap this long between gesture frames means the lift was missed (matches
@@ -37,10 +37,18 @@ const SPACE_GESTURE_REFRESH_SECONDS: f64 = 0.5;
 /// the current touch sequence until every finger lifts (or the gesture goes
 /// stale), even if the mouse button releases before the fingers leave the
 /// trackpad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GateOutput {
+    Step(Swipe, Fingers),
+    Scrub(ScrubEvent),
+}
+
 #[derive(Debug, Default)]
 struct SwipeGate {
     touches: TouchFilter,
     tracker: SwipeTracker,
+    scrub: ScrubTracker,
+    scrub_mode: bool,
     space_slide: SpaceSlide,
     scroll: ScrollSuppressor,
     touching: bool,
@@ -52,9 +60,11 @@ struct SwipeGate {
 }
 
 impl SwipeGate {
-    fn new(fingers: Fingers, threshold: SwipeThreshold) -> Self {
+    fn new(fingers: Fingers, threshold: SwipeThreshold, scrub_mode: bool) -> Self {
         Self {
             tracker: SwipeTracker::new(threshold),
+            scrub: ScrubTracker::new(fingers, threshold),
+            scrub_mode,
             scroll: ScrollSuppressor::new(fingers),
             ..Self::default()
         }
@@ -62,10 +72,21 @@ impl SwipeGate {
 
     fn set_threshold(&mut self, threshold: SwipeThreshold) {
         self.tracker.set_threshold(threshold);
+        self.scrub.set_threshold(threshold);
     }
 
-    fn set_fingers(&mut self, fingers: Fingers) {
+    fn set_fingers(&mut self, fingers: Fingers) -> Option<ScrubEvent> {
         self.scroll.set_fingers(fingers);
+        self.scrub.set_fingers(fingers)
+    }
+
+    fn set_scrub_mode(&mut self, scrub_mode: bool) -> Option<ScrubEvent> {
+        if self.scrub_mode != scrub_mode {
+            self.scrub_mode = scrub_mode;
+            self.tracker.reset();
+            return self.scrub.reset();
+        }
+        None
     }
 
     const fn is_scroll_armed(&self) -> bool {
@@ -76,9 +97,10 @@ impl SwipeGate {
         self.scroll.should_suppress_scroll(at, event)
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Option<ScrubEvent> {
         self.touches.reset();
         self.tracker.reset();
+        let cancelled = self.scrub.reset();
         self.scroll.reset();
         self.touching = false;
         self.suppressed = false;
@@ -87,9 +109,10 @@ impl SwipeGate {
         self.last_frame = None;
         self.last_space_note = None;
         self.space_gesture_note_due = false;
+        cancelled
     }
 
-    fn pointer_pressed(&mut self) {
+    fn pointer_pressed(&mut self) -> Option<ScrubEvent> {
         self.scroll.pointer_pressed();
         if self.touching {
             self.suppressed = true;
@@ -98,44 +121,53 @@ impl SwipeGate {
             self.last_space_note = None;
             self.space_gesture_note_due = false;
             self.tracker.reset();
+            return self.scrub.cancel();
         }
+        self.scrub.reset()
     }
 
     /// Feeds one gesture event as AppKit reported it. Empty and partial
     /// reports made while the fingers stay down are skipped (#781). While
     /// macOS may be sliding between desktops, a skipped report still refreshes
     /// the Space-gesture hold, as it did when it was read as a lift.
-    fn report(
+    fn report_event(
         &mut self,
         at: f64,
         report: TouchReport<'_>,
         pointer_down: bool,
-    ) -> Option<(Swipe, Fingers)> {
+    ) -> Option<GateOutput> {
         let all_new = self.touches.are_all_new(report.identities);
         self.scroll.note_raw_report(report, all_new);
         let Some(accepted) = self.touches.report(at, report) else {
             // Keep the stale timers in step: a skipped report is not a gap.
             self.last_frame = Some(at);
             self.tracker.hold(at);
+            self.scrub.hold(at);
             self.scroll.hold(at);
             if self.sliding_spaces {
                 self.space_gesture_note_due = true;
             }
             return None;
         };
+        let mut cancelled = None;
         if accepted.restart {
-            // The old fingers' lift was missed: end that gesture first.
-            self.frame(at, &[], pointer_down);
+            // The old fingers' lift was missed: cancel any stale scrub and end that
+            // gesture before starting the fresh touch sequence.
+            if self.scrub_mode {
+                cancelled = self.scrub.reset();
+            }
+            let _ = self.frame_event(at, &[], pointer_down);
         }
-        self.frame(at, &accepted.touches, pointer_down)
+        self.frame_event(at, &accepted.touches, pointer_down)
+            .or_else(|| cancelled.map(GateOutput::Scrub))
     }
 
-    fn frame(
+    fn frame_event(
         &mut self,
         at: f64,
         touches: &[(f64, f64)],
         pointer_down: bool,
-    ) -> Option<(Swipe, Fingers)> {
+    ) -> Option<GateOutput> {
         if self
             .last_frame
             .is_some_and(|last| !(at >= last && at - last <= STALE_SECONDS))
@@ -160,7 +192,13 @@ impl SwipeGate {
                 self.space_gesture_note_due = true;
             }
             self.scroll.on_frame(at, touches, false);
-            return self.tracker.frame(at, touches);
+            return if self.scrub_mode {
+                self.scrub.frame(at, touches).map(GateOutput::Scrub)
+            } else {
+                self.tracker
+                    .frame(at, touches)
+                    .map(|(swipe, fingers)| GateOutput::Step(swipe, fingers))
+            };
         }
         self.touching = true;
         if pointer_down {
@@ -171,19 +209,29 @@ impl SwipeGate {
             self.last_space_note = None;
             self.space_gesture_note_due = false;
             self.tracker.reset();
-            return None;
+            return self.scrub.cancel().map(GateOutput::Scrub);
         }
         if self.suppressed {
             self.scroll.pointer_pressed();
             return None;
         }
-        let swipe = self.tracker.frame(at, touches);
-        let matching_swipe_fired = swipe.is_some_and(|(_, count)| count == self.scroll.fingers());
-        self.scroll.on_frame(at, touches, matching_swipe_fired);
+        let (output, recognized) = if self.scrub_mode {
+            let event = self.scrub.frame(at, touches);
+            let active = self.scrub.is_scrubbing();
+            (event.map(GateOutput::Scrub), active)
+        } else {
+            let swipe = self.tracker.frame(at, touches);
+            let fired = swipe.is_some_and(|(_, count)| count == self.scroll.fingers());
+            (
+                swipe.map(|(swipe, fingers)| GateOutput::Step(swipe, fingers)),
+                fired,
+            )
+        };
+        self.scroll.on_frame(at, touches, recognized);
         // Tracked apart from the workspace swipe, which a finger-count change
         // spends while macOS goes on sliding between desktops (#677).
         let slid = self.space_slide.frame(touches);
-        if !self.sliding_spaces && (swipe.is_some() || slid) {
+        if !self.sliding_spaces && (output.is_some() || slid) {
             self.sliding_spaces = true;
             self.last_space_note = Some(at);
             self.space_gesture_note_due = true;
@@ -195,7 +243,33 @@ impl SwipeGate {
             self.last_space_note = Some(at);
             self.space_gesture_note_due = true;
         }
-        swipe
+        output
+    }
+
+    #[cfg(test)]
+    fn report(
+        &mut self,
+        at: f64,
+        report: TouchReport<'_>,
+        pointer_down: bool,
+    ) -> Option<(Swipe, Fingers)> {
+        match self.report_event(at, report, pointer_down) {
+            Some(GateOutput::Step(swipe, fingers)) => Some((swipe, fingers)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn frame(
+        &mut self,
+        at: f64,
+        touches: &[(f64, f64)],
+        pointer_down: bool,
+    ) -> Option<(Swipe, Fingers)> {
+        match self.frame_event(at, touches, pointer_down) {
+            Some(GateOutput::Step(swipe, fingers)) => Some((swipe, fingers)),
+            _ => None,
+        }
     }
 
     /// Whether the active touch sequence has moved horizontally with three or
@@ -297,14 +371,23 @@ pub struct SwipeMonitor {
     context: Box<Context>,
 }
 
-/// Each swipe with the number of fingers and where the pointer was, in window-server
-/// coordinates.
-type SwipeReporter = Box<dyn Fn(Swipe, Fingers, (i32, i32))>;
+/// One event emitted by [`SwipeMonitor`], with the pointer's window-server coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SwipeEvent {
+    /// Default instant workspace step (`[labs] swipe_scrub` off).
+    Step(Swipe, Fingers, (i32, i32)),
+    /// Continuous interactive scrub event (`[labs] swipe_scrub` on).
+    Scrub(ScrubEvent, (i32, i32)),
+}
+
+type SwipeReporter = Box<dyn Fn(SwipeEvent)>;
 
 struct Context {
     report: SwipeReporter,
     gate: RefCell<SwipeGate>,
     left_button_down: Cell<bool>,
+    /// Latched macOS Natural scrolling direction for an in-flight scrub gesture.
+    scrub_natural: Cell<Option<bool>>,
     suppress_scroll: bool,
     active: Cell<bool>,
     tap: RefCell<Option<CFRetained<CFMachPort>>>,
@@ -315,13 +398,15 @@ impl SwipeMonitor {
     pub fn install(
         fingers: Fingers,
         threshold: SwipeThreshold,
+        scrub_mode: bool,
         suppress_scroll: bool,
-        report: impl Fn(Swipe, Fingers, (i32, i32)) + 'static,
+        report: impl Fn(SwipeEvent) + 'static,
     ) -> Result<Self, String> {
         let context = Box::new(Context {
             report: Box::new(report),
-            gate: RefCell::new(SwipeGate::new(fingers, threshold)),
+            gate: RefCell::new(SwipeGate::new(fingers, threshold, scrub_mode)),
             left_button_down: Cell::new(false),
+            scrub_natural: Cell::new(None),
             suppress_scroll,
             active: Cell::new(true),
             tap: RefCell::default(),
@@ -375,8 +460,15 @@ impl SwipeMonitor {
 
     /// Updates the configured workspace-swipe finger count live without reinstalling.
     pub fn set_fingers(&self, fingers: Fingers) {
-        if let Ok(mut gate) = self.context.gate.try_borrow_mut() {
-            gate.set_fingers(fingers);
+        let cancelled = self
+            .context
+            .gate
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut gate| gate.set_fingers(fingers));
+        if let Some(event) = cancelled {
+            self.context.scrub_natural.set(None);
+            (self.context.report)(SwipeEvent::Scrub(event, (0, 0)));
         }
     }
 
@@ -384,6 +476,20 @@ impl SwipeMonitor {
     pub fn set_threshold(&self, threshold: SwipeThreshold) {
         if let Ok(mut gate) = self.context.gate.try_borrow_mut() {
             gate.set_threshold(threshold);
+        }
+    }
+
+    /// Switches between instant swipes and interactive HUD scrubbing live without reinstalling.
+    pub fn set_scrub_mode(&self, scrub_mode: bool) {
+        let cancelled = self
+            .context
+            .gate
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut gate| gate.set_scrub_mode(scrub_mode));
+        if let Some(event) = cancelled {
+            self.context.scrub_natural.set(None);
+            (self.context.report)(SwipeEvent::Scrub(event, (0, 0)));
         }
     }
 }
@@ -417,8 +523,14 @@ unsafe extern "C-unwind" fn tap_callback(
                 return event.as_ptr();
             }
             context.left_button_down.set(false);
-            if let Ok(mut gate) = context.gate.try_borrow_mut() {
-                gate.reset();
+            let cancelled = context
+                .gate
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut gate| gate.reset());
+            if let Some(cancelled) = cancelled {
+                context.scrub_natural.set(None);
+                (context.report)(SwipeEvent::Scrub(cancelled, (0, 0)));
             }
             if let Ok(tap) = context.tap.try_borrow()
                 && let Some(tap) = tap.as_ref()
@@ -429,8 +541,14 @@ unsafe extern "C-unwind" fn tap_callback(
         }
         CGEventType::LeftMouseDown | CGEventType::LeftMouseDragged => {
             context.left_button_down.set(true);
-            if let Ok(mut gate) = context.gate.try_borrow_mut() {
-                gate.pointer_pressed();
+            let cancelled = context
+                .gate
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut gate| gate.pointer_pressed());
+            if let Some(cancelled) = cancelled {
+                context.scrub_natural.set(None);
+                (context.report)(SwipeEvent::Scrub(cancelled, (0, 0)));
             }
             return event.as_ptr();
         }
@@ -439,8 +557,14 @@ unsafe extern "C-unwind" fn tap_callback(
             return event.as_ptr();
         }
         CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
-            if let Ok(mut gate) = context.gate.try_borrow_mut() {
-                gate.pointer_pressed();
+            let cancelled = context
+                .gate
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut gate| gate.pointer_pressed());
+            if let Some(cancelled) = cancelled {
+                context.scrub_natural.set(None);
+                (context.report)(SwipeEvent::Scrub(cancelled, (0, 0)));
             }
             return event.as_ptr();
         }
@@ -513,20 +637,45 @@ unsafe extern "C-unwind" fn tap_callback(
             lifted,
             identities: &identities,
         };
-        let swipe = gate.report(at, report, button_down);
+        let output = gate.report_event(at, report, button_down);
         let note_space_gesture = gate.take_space_gesture_note();
         drop(gate);
         if note_space_gesture {
             super::spaces::note_space_gesture();
         }
-        if let Some((swipe, fingers)) = swipe {
+        if let Some(output) = output {
             let point = CGEvent::location(Some(cg_event));
             let point = (point.x.round() as i32, point.y.round() as i32);
-            (context.report)(
-                swipe.for_scroll_direction(natural_scrolling()),
-                fingers,
-                point,
-            );
+            match output {
+                GateOutput::Step(swipe, fingers) => {
+                    (context.report)(SwipeEvent::Step(
+                        swipe.for_scroll_direction(natural_scrolling()),
+                        fingers,
+                        point,
+                    ));
+                }
+                GateOutput::Scrub(scrub) => {
+                    let natural = match scrub {
+                        ScrubEvent::Update { .. } => {
+                            if let Some(latched) = context.scrub_natural.get() {
+                                latched
+                            } else {
+                                let latched = natural_scrolling();
+                                context.scrub_natural.set(Some(latched));
+                                latched
+                            }
+                        }
+                        ScrubEvent::Commit { .. } | ScrubEvent::Cancel => context
+                            .scrub_natural
+                            .take()
+                            .unwrap_or_else(natural_scrolling),
+                    };
+                    (context.report)(SwipeEvent::Scrub(
+                        scrub.for_scroll_direction(natural),
+                        point,
+                    ));
+                }
+            }
         }
     });
     event.as_ptr()
@@ -749,7 +898,7 @@ mod tests {
 
     #[test]
     fn custom_threshold_survives_drag_suppression_tap_reset_and_live_reload() {
-        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::MIN);
+        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::MIN, false);
 
         // At 3%, pointer drags remain suppressed throughout the touch sequence.
         assert!(
@@ -854,7 +1003,7 @@ mod tests {
 
     #[test]
     fn swipe_gate_suppresses_filtered_swipe_and_momentum_and_respects_live_finger_switch() {
-        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::NORMAL);
+        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::NORMAL, false);
         assert!(!gate.is_scroll_armed());
 
         let landed = fingers(0.6, 0.5, 3);
@@ -976,5 +1125,173 @@ mod tests {
             [(Swipe::Left, Fingers::Three)]
         );
         assert!(!gate.is_scroll_armed());
+    }
+
+    #[test]
+    fn scrub_mode_keeps_scroll_suppressed_across_long_scrub_reversals_peel_off_and_momentum() {
+        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::NORMAL, true);
+        let horiz = |phase, dx| ScrollEvent {
+            is_continuous: true,
+            phase,
+            momentum: MomentumPhase::None,
+            delta_x: dx,
+            delta_y: 0.0,
+        };
+        let coast = |momentum| ScrollEvent {
+            is_continuous: true,
+            phase: ScrollPhase::None,
+            momentum,
+            delta_x: -6.0,
+            delta_y: 0.0,
+        };
+
+        // Land 3 fingers and move horizontally past engage threshold.
+        assert_eq!(gate.frame_event(0.0, &fingers(0.70, 0.5, 3), false), None);
+        assert!(matches!(
+            gate.frame_event(0.02, &fingers(0.55, 0.5, 3), false),
+            Some(GateOutput::Scrub(ScrubEvent::Update {
+                target_offset: 1,
+                ..
+            }))
+        ));
+        assert!(gate.is_scroll_armed());
+        assert!(gate.should_suppress_scroll(0.025, horiz(ScrollPhase::Began, -10.0)));
+
+        // Scrub further right and then reverse ALL the way back through dx == 0:
+        // ScrollSuppressor must stay armed throughout!
+        assert!(matches!(
+            gate.frame_event(0.10, &fingers(0.40, 0.5, 3), false),
+            Some(GateOutput::Scrub(ScrubEvent::Update {
+                target_offset: 1,
+                ..
+            }))
+        ));
+        assert!(gate.should_suppress_scroll(0.105, horiz(ScrollPhase::Changed, -8.0)));
+
+        // Reverse right back onto the starting x (dx == 0): must NOT disarm!
+        assert!(matches!(
+            gate.frame_event(0.20, &fingers(0.70, 0.5, 3), false),
+            Some(GateOutput::Scrub(ScrubEvent::Update {
+                target_offset: 0,
+                ..
+            }))
+        ));
+        assert!(gate.is_scroll_armed());
+        assert!(gate.should_suppress_scroll(0.205, horiz(ScrollPhase::Changed, 4.0)));
+
+        // Move to +2 and peel off 3 -> 2 -> 0: commits +2 on 3 -> 2, suppresses peel-off
+        // and post-lift momentum, then disarms on MomentumPhase::End!
+        assert!(matches!(
+            gate.frame_event(0.30, &fingers(0.10, 0.5, 3), false),
+            Some(GateOutput::Scrub(ScrubEvent::Update {
+                target_offset: 2,
+                ..
+            }))
+        ));
+        assert_eq!(
+            gate.frame_event(0.32, &fingers(0.10, 0.5, 2), false),
+            Some(GateOutput::Scrub(ScrubEvent::Commit { steps: 2 }))
+        );
+        assert!(gate.is_scroll_armed());
+        assert!(gate.should_suppress_scroll(0.33, horiz(ScrollPhase::Changed, -3.0)));
+
+        assert_eq!(gate.frame_event(0.34, &[], false), None);
+        assert!(gate.is_scroll_armed());
+        assert!(gate.should_suppress_scroll(0.36, coast(MomentumPhase::Begin)));
+        assert!(gate.should_suppress_scroll(0.40, coast(MomentumPhase::Continue)));
+        assert!(gate.should_suppress_scroll(0.44, coast(MomentumPhase::End)));
+        assert!(!gate.is_scroll_armed());
+    }
+
+    #[test]
+    fn scrub_mode_fails_open_on_cancel_pointer_drag_fresh_two_finger_scroll_and_missed_lift() {
+        let mut gate = SwipeGate::new(Fingers::Three, SwipeThreshold::NORMAL, true);
+
+        // 1. Returning to 0 and lifting cancels the scrub, suppresses residual momentum,
+        //    and a fresh 2-finger scroll immediately disarms momentum!
+        assert_eq!(gate.frame_event(0.0, &fingers(0.60, 0.5, 3), false), None);
+        assert!(
+            gate.frame_event(0.02, &fingers(0.42, 0.5, 3), false)
+                .is_some()
+        );
+        assert!(matches!(
+            gate.frame_event(0.06, &fingers(0.58, 0.5, 3), false),
+            Some(GateOutput::Scrub(ScrubEvent::Update {
+                target_offset: 0,
+                ..
+            }))
+        ));
+        assert_eq!(
+            gate.frame_event(0.08, &[], false),
+            Some(GateOutput::Scrub(ScrubEvent::Cancel))
+        );
+        assert!(gate.is_scroll_armed());
+        // Fresh 2-finger scroll MayBegin immediately interrupts momentum and passes through.
+        let fresh = ScrollEvent {
+            is_continuous: true,
+            phase: ScrollPhase::MayBegin,
+            momentum: MomentumPhase::None,
+            delta_x: 0.0,
+            delta_y: 0.0,
+        };
+        assert!(!gate.should_suppress_scroll(0.10, fresh));
+        assert!(!gate.is_scroll_armed());
+
+        // 2. Pointer press (Three Finger Drag) mid-scrub cancels immediately and fails open.
+        assert_eq!(gate.frame_event(1.0, &fingers(0.60, 0.5, 3), false), None);
+        assert!(
+            gate.frame_event(1.02, &fingers(0.42, 0.5, 3), false)
+                .is_some()
+        );
+        assert_eq!(gate.pointer_pressed(), Some(ScrubEvent::Cancel));
+        assert!(!gate.is_scroll_armed());
+        assert_eq!(gate.frame_event(1.05, &fingers(0.20, 0.5, 3), false), None);
+        assert_eq!(gate.frame_event(1.08, &[], false), None);
+
+        // 3. Missed lift followed by a brand-new set of 3 fingers cancels the stale scrub
+        //    instead of committing it, and lets the new scrub begin cleanly.
+        assert_eq!(
+            gate.report_event(
+                2.0,
+                TouchReport {
+                    touching: &fingers(0.70, 0.5, 3),
+                    began: 3,
+                    lifted: false,
+                    identities: &[1, 2, 3],
+                },
+                false,
+            ),
+            None
+        );
+        assert!(matches!(
+            gate.report_event(
+                2.02,
+                TouchReport {
+                    touching: &fingers(0.40, 0.5, 3),
+                    began: 0,
+                    lifted: false,
+                    identities: &[1, 2, 3],
+                },
+                false,
+            ),
+            Some(GateOutput::Scrub(ScrubEvent::Update {
+                target_offset: 1,
+                ..
+            }))
+        ));
+        // Fresh contacts land without lift of [1, 2, 3] ever arriving: must Cancel, not Commit!
+        assert_eq!(
+            gate.report_event(
+                2.10,
+                TouchReport {
+                    touching: &fingers(0.70, 0.5, 3),
+                    began: 3,
+                    lifted: false,
+                    identities: &[4, 5, 6],
+                },
+                false,
+            ),
+            Some(GateOutput::Scrub(ScrubEvent::Cancel))
+        );
     }
 }

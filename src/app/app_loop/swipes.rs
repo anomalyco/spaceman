@@ -45,30 +45,44 @@ impl MainThreadAgent {
         );
         let want_suppress = match mode {
             SwipeMonitorMode::Off => {
+                self.cancel_active_scrub();
                 self.swipes = None;
                 return;
             }
             SwipeMonitorMode::ListenOnly => false,
             SwipeMonitorMode::SuppressScroll => true,
         };
+        let want_scrub = self.trackpad_swipe && self.swipe_scrub;
+        if !want_scrub {
+            self.cancel_active_scrub();
+        }
         if let Some(monitor) = &self.swipes
             && monitor.suppresses_scroll() == want_suppress
         {
             monitor.set_fingers(self.swipe_fingers);
             monitor.set_threshold(self.swipe_threshold);
+            monitor.set_scrub_mode(want_scrub);
             return;
         }
         // Drop any previous tap before creating the replacement so WindowServer
         // never holds two Spaceman trackpad taps at once.
         self.swipes = None;
         let sender = self.actions_sender.clone();
+        let wake = Arc::clone(&self.hotkey_wake);
         match macos::SwipeMonitor::install(
             self.swipe_fingers,
             self.swipe_threshold,
+            want_scrub,
             want_suppress,
-            move |swipe, fingers, point| {
-                let swipe = WorkerAction::Swipe(swipe, fingers, point);
-                drop(sender.send(Action::Worker(swipe)));
+            move |event| match event {
+                macos::SwipeEvent::Step(swipe, fingers, point) => {
+                    let swipe = WorkerAction::Swipe(swipe, fingers, point);
+                    drop(sender.send(Action::Worker(swipe)));
+                }
+                macos::SwipeEvent::Scrub(scrub, point) => {
+                    drop(sender.send(Action::SwipeScrub(scrub, point)));
+                    wake();
+                }
             },
         ) {
             Ok(monitor) => self.swipes = Some(monitor),

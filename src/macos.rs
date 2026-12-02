@@ -56,7 +56,7 @@ pub use presenter::{
     WriteOutcome,
 };
 pub use spaces::{last_active_space_change, last_space_gesture, take_active_space_changed};
-pub use swipes::SwipeMonitor;
+pub use swipes::{SwipeEvent, SwipeMonitor};
 pub use tabs::{TabDetachResult, detach_tab, window_has_multiple_tabs};
 
 use apply::{cache_managed_window, evict_managed_app, prune_managed_app};

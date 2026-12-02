@@ -66,6 +66,13 @@ Swipe                                                      // ws.swipe
 │   [labs] four_finger_swipe = true still resolves to 4 fingers when trackpad_swipe_fingers is unset)
 │   -> Off leaves swipes to macOS (and hides Swipe distance); 4 fingers leaves 3-finger gestures
 │   (including Accessibility "Three Finger Drag") to macOS
+└── Labs › Interactive swipe picker on ([labs] swipe_scrub, off by default) -> horizontal swipes
+    drive the Workspace HUD directly on the main thread from the cached UiSwitcherSnapshot (zero
+    worker switches, parking, or AX calls while fingers move), using trackpad_swipe_threshold as
+    half a step; lifting on a different workspace queues one SelectWorkspace straight there, while
+    returning to the starting workspace cancels cleanly. Supports Icons and Layouts HUD styles,
+    soft edge rubber-banding, Reduce Motion discrete stepping, scroll/momentum suppression, and
+    both shared and per-display workspaces. Reloads live
 
 Step to the next or previous workspace                     // ws.step
 ├── ctl switch next|prev / a [shortcuts.bindings] chord (no built-in one) -> the swipe's stops
@@ -759,7 +766,9 @@ on the same letter.
   (`src/app/tests/workspace_order.rs`, issue 333), configurable finger count in
   `trackpad_swipe_fingers_moves_the_swipe_to_four_fingers_and_reloads_live` (same file, issue 464;
   the main-thread drop of the other finger count in
-  `only_swipes_with_the_configured_finger_count_are_admitted`, `src/app/input.rs`)
+  `only_swipes_with_the_configured_finger_count_are_admitted`, `src/app/input.rs`), interactive
+  finger-tracked HUD scrubbing in `src/swipe/scrub_tests.rs`, `src/macos/swipes.rs`,
+  `src/app/app_loop/scrub.rs`, and `agent/src/hud/scrub_tests.rs` (issue 831)
   and the Shortcuts row in
   `agent/src/panes/shortcuts/tests.rs` (along with `config.toml` `option_click_keep_visible` in
   `src/option_click.rs`, `src/macos/option_click.rs`, `src/macos/displays.rs`,

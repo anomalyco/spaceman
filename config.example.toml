@@ -154,6 +154,9 @@ monitor = "main"
 # command_tab = true gives Command+Tab to Spaceman while tiling runs: a quick press
 # goes to the previous window on any workspace; native Command+Tab comes back the
 # moment Spaceman pauses, quits or crashes (spaceman ctl restore-command-tab, too).
+# swipe_scrub = true turns trackpad workspace swipes into an interactive Workspace
+# HUD picker: glide across multiple workspaces (or back to cancel) while fingers
+# stay down, and commit one workspace switch when you lift.
 #
 # [labs]
 # scratchpad = false
@@ -161,3 +164,4 @@ monitor = "main"
 # focus_follows_mouse = false
 # window_overlay = false
 # command_tab = false
+# swipe_scrub = false

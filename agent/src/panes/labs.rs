@@ -36,11 +36,18 @@ const GROUPS: [(&str, &str, &[Lab]); 3] = [
     (
         "workspaces",
         "Workspaces",
-        &[(
-            LabFeature::CommandTab,
-            "⌘Tab switcher",
-            "⌘Tab goes to windows on every workspace, most recent first",
-        )],
+        &[
+            (
+                LabFeature::CommandTab,
+                "⌘Tab switcher",
+                "⌘Tab goes to windows on every workspace, most recent first",
+            ),
+            (
+                LabFeature::SwipeScrub,
+                "Interactive swipe picker",
+                "Glide across workspaces in the HUD while swiping; switch when you lift",
+            ),
+        ],
     ),
     (
         "settings",

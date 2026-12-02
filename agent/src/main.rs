@@ -553,6 +553,12 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
         .as_ref()
         .is_some_and(switcher::SwitcherDriver::is_open);
     if !switcher_open
+        && let Some(hud_scrub) = news.hud_scrub
+        && let Some(driver) = &ui.hud_driver
+    {
+        driver.scrub(hud_scrub);
+    }
+    if !switcher_open
         && let Some(hud_event) = news.hud
         && let Some(driver) = &ui.hud_driver
     {

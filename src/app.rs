@@ -18,7 +18,7 @@ use crate::{
     deep_link::OpenTarget,
     hotkeys::{HotkeyPlan, HotkeyWake, Hotkeys},
     live, login_item, macos, permission_guide, status_item,
-    swipe::{Fingers, Swipe, SwipeThreshold},
+    swipe::{Fingers, ScrubEvent, Swipe, SwipeThreshold},
     termination, url_handler,
 };
 
@@ -72,8 +72,8 @@ pub use arrange::undo_partial_restore_message;
 pub use bridge::{
     HUD_MAX_DISPLAYS, HUD_MAX_FLOATING, HUD_MAX_TILES, HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT,
     UiAction, UiAgentSnapshot, UiBridge, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout,
-    UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus,
-    UiWindowOverlayNews, hud_preview_rect,
+    UiHudScrub, UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiSecureInput,
+    UiUpdateStatus, UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
     UiSwitcherApp, UiSwitcherDisplay, UiSwitcherDrop, UiSwitcherFloat, UiSwitcherSelection,
@@ -242,9 +242,11 @@ impl ManagementScope {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Worker(WorkerAction),
+    /// Interactive finger-tracked workspace scrub event (`[labs] swipe_scrub`, #831).
+    SwipeScrub(ScrubEvent, (i32, i32)),
     /// Carbon delivered the hotkey with this ID.
     Hotkey(u32),
     /// What the passive key tap heard: an Option chord, Option going down (heard even under
@@ -554,6 +556,7 @@ pub struct PreparedAgent {
     focus_follows_mouse: bool,
     window_overlay: bool,
     command_tab: bool,
+    swipe_scrub: bool,
     pause_on_builtin_display: bool,
     controls: Receiver<ControlRequest>,
     control_server: control::Server,
@@ -589,6 +592,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let focus_follows_mouse = config.labs().focus_follows_mouse;
     let window_overlay = config.labs().window_overlay;
     let command_tab = config.labs().command_tab;
+    let swipe_scrub = config.labs().swipe_scrub;
     let pause_on_builtin_display = config.pause_on_builtin_display();
     let shortcuts = config.shortcuts().clone();
     let mut configured_workspaces = Workspaces::default();
@@ -652,6 +656,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             focus_follows_mouse,
             window_overlay,
             command_tab,
+            swipe_scrub,
             pause_on_builtin_display,
             controls,
             control_server,
@@ -725,6 +730,7 @@ impl PreparedAgent {
                 focus_follows_mouse: self.focus_follows_mouse,
                 window_overlay: self.window_overlay,
                 command_tab: self.command_tab,
+                swipe_scrub: self.swipe_scrub,
                 pause_on_builtin_display: self.pause_on_builtin_display,
                 trusted,
                 setup_tour_open,

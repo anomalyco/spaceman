@@ -14,6 +14,7 @@ mod input;
 mod live_shortcuts;
 mod probe;
 mod restart;
+mod scrub;
 mod setup;
 mod status_text;
 mod swipes;
@@ -59,8 +60,8 @@ pub(super) struct AppLoopInit {
     pub(super) focus_follows_mouse: bool,
     /// `[labs] window_overlay` as loaded at startup; the config probe keeps it current.
     pub(super) window_overlay: bool,
-    /// `[labs] command_tab` as loaded at startup; the config probe keeps it current.
     pub(super) command_tab: bool,
+    pub(super) swipe_scrub: bool,
     /// `settings.pause_on_builtin_display` as loaded at startup; the config probe keeps it current.
     pub(super) pause_on_builtin_display: bool,
     pub(super) trusted: bool,
@@ -104,8 +105,9 @@ pub struct MainThreadAgent {
     hover: hover::HoverTracker,
     /// What the worker read for the Window overlay Lab.
     window_overlay: window_overlay::WindowOverlay,
-    /// The `⌘Tab` switcher Lab: Spaceman's hold on `⌘Tab` and the session under way.
     command_tab: command_tab::CommandTab,
+    swipe_scrub: bool,
+    active_scrub: Option<scrub::ActiveScrub>,
     pause_on_builtin_display: bool,
     builtin_display: builtin_display::BuiltinDisplayPolicy,
     last_display_topology_check: Instant,
@@ -235,6 +237,8 @@ impl MainThreadAgent {
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
             command_tab: command_tab::CommandTab::new(init.command_tab),
+            swipe_scrub: init.swipe_scrub,
+            active_scrub: None,
             pause_on_builtin_display: init.pause_on_builtin_display,
             builtin_display,
             last_display_topology_check: Instant::now(),
@@ -327,6 +331,7 @@ impl MainThreadAgent {
                     self.builtin_display.clear_auto_pause();
                     status_item::set_automatic(false);
                     self.automatic = false;
+                    self.cancel_active_scrub();
                     self.sync_swipe_monitor();
                     self.sync_option_click_guard();
                     self.worker.reset_disconnected();
@@ -497,6 +502,7 @@ impl MainThreadAgent {
         self.drain_actions();
         self.tick_input();
         self.tick_command_tab();
+        self.tick_scrub();
 
         if self.worker.is_restoring()
             && !self.worker.is_busy()
@@ -555,6 +561,7 @@ impl MainThreadAgent {
     fn stop_automatic_and_restore(&mut self, kind: RestoreKind) {
         clear_window_operations_failed_error(&mut self.last_error);
         self.automatic = false;
+        self.cancel_active_scrub();
         self.sync_swipe_monitor();
         self.sync_option_click_guard();
         self.pending_automatic_start = false;
@@ -656,6 +663,9 @@ impl MainThreadAgent {
                     }
                     if let Some(on) = probe.trackpad_swipe_suppress_scroll {
                         self.trackpad_swipe_suppress_scroll = on;
+                    }
+                    if let Some(on) = probe.swipe_scrub {
+                        self.swipe_scrub = on;
                     }
                     self.sync_swipe_monitor();
                     if let Some(icon) = probe.menu_bar_icon {

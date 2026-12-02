@@ -69,6 +69,7 @@ fn display(id: &str, portrait: bool, workspaces: Vec<UiSwitcherWorkspace>) -> Ui
         id: id.into(),
         visible: workspaces.first().map(|ws| ws.workspace),
         portrait,
+        order: Vec::new(),
         workspaces,
     }
 }
@@ -590,12 +591,14 @@ fn target_display_centers_panel_on_the_active_windows_display() {
                 id: "d1".into(),
                 visible: Some(ws(1)),
                 portrait: false,
+                order: Vec::new(),
                 workspaces: Vec::new(),
             },
             UiSwitcherDisplay {
                 id: "d2".into(),
                 visible: Some(ws(4)),
                 portrait: false,
+                order: Vec::new(),
                 workspaces: Vec::new(),
             },
         ],

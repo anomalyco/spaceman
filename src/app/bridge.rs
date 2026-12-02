@@ -370,6 +370,28 @@ impl UiAgentSnapshot {
     }
 }
 
+/// Interactive finger-tracked HUD scrub update (`[labs] swipe_scrub`, #831).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiHudScrub {
+    /// Fingers are gliding horizontally across `row`'s workspaces at continuous `position`
+    /// (in workspace index units, softly rubber-banded past ends); `selected` is the
+    /// workspace that will commit on release.
+    Active {
+        row: UiHudDisplay,
+        position: f32,
+        selected: WorkspaceId,
+    },
+    /// Fingers lifted and committed `target`: snap the marker onto `target` while the
+    /// worker performs the single switch.
+    Commit {
+        display_id: String,
+        target: WorkspaceId,
+    },
+    /// Fingers returned to the starting workspace or the gesture cancelled: snap back to
+    /// the active workspace and resume auto-dismiss.
+    Cancel { display_id: String },
+}
+
 /// The Window overlay Lab's chord was held long enough (with what it shows), or let go.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UiWindowOverlayNews {
@@ -377,10 +399,11 @@ pub enum UiWindowOverlayNews {
     Hide,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiNews {
     pub snapshot: Option<UiAgentSnapshot>,
     pub hud: Option<UiHudEvent>,
+    pub hud_scrub: Option<UiHudScrub>,
     pub toast: Option<UiHudToast>,
     pub window_overlay: Option<UiWindowOverlayNews>,
     /// The `⌘Tab` switcher opened, moved or closed.
@@ -397,6 +420,7 @@ struct SharedState {
     last: Option<UiAgentSnapshot>,
     pending_snapshot: Option<UiAgentSnapshot>,
     pending_hud: Option<UiHudEvent>,
+    pending_hud_scrub: Option<UiHudScrub>,
     pending_toast: Option<UiHudToast>,
     pending_window_overlay: Option<UiWindowOverlayNews>,
     pending_switcher: Option<UiSwitcherState>,
@@ -433,6 +457,7 @@ impl UiBridge {
         }
         let has_news = shared.pending_snapshot.is_some()
             || shared.pending_hud.is_some()
+            || shared.pending_hud_scrub.is_some()
             || shared.pending_toast.is_some()
             || shared.pending_window_overlay.is_some()
             || shared.pending_switcher.is_some()
@@ -455,6 +480,7 @@ impl UiBridge {
         UiNews {
             snapshot: shared.pending_snapshot.take(),
             hud: shared.pending_hud.take(),
+            hud_scrub: shared.pending_hud_scrub.take(),
             toast: shared.pending_toast.take(),
             window_overlay: shared.pending_window_overlay.take(),
             switcher: shared.pending_switcher.take(),
@@ -507,6 +533,20 @@ impl UiBridge {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.pending_hud = Some(event);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_hud_scrub(&self, scrub: UiHudScrub) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_hud_scrub = Some(scrub);
             shared.waker.clone()
         };
         if let Some(waker) = waker {
@@ -632,6 +672,7 @@ mod tests {
             UiNews {
                 snapshot: Some(initial.clone()),
                 hud: None,
+                hud_scrub: None,
                 toast: None,
                 window_overlay: None,
                 switcher: None,
@@ -653,6 +694,7 @@ mod tests {
             UiNews {
                 snapshot: None,
                 hud: None,
+                hud_scrub: None,
                 toast: None,
                 window_overlay: None,
                 switcher: None,
@@ -674,6 +716,7 @@ mod tests {
             UiNews {
                 snapshot: None,
                 hud: Some(hud_event),
+                hud_scrub: None,
                 toast: None,
                 window_overlay: None,
                 switcher: None,
@@ -690,6 +733,7 @@ mod tests {
             UiNews {
                 snapshot: None,
                 hud: None,
+                hud_scrub: None,
                 toast: Some(toast),
                 window_overlay: None,
                 switcher: None,

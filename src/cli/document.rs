@@ -46,6 +46,8 @@ pub(crate) struct LabsDoc {
     pub window_overlay: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_tab: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swipe_scrub: Option<bool>,
 
     // Retired Labs kept deserializable so legacy config.toml files parse and unrelated CLI
     // edits preserve untouched keys (notably legacy `four_finger_swipe`).
@@ -71,6 +73,7 @@ pub(crate) struct LabsDoc {
     pub route_all_windows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_bar_icon_style: Option<bool>,
+
 }
 
 impl LabsDoc {
@@ -80,6 +83,7 @@ impl LabsDoc {
             && self.focus_follows_mouse.is_none()
             && self.window_overlay.is_none()
             && self.command_tab.is_none()
+            && self.swipe_scrub.is_none()
             && self.portrait_edge_rows.is_none()
             && self.physical_displays.is_none()
             && self.recent_focus.is_none()
@@ -101,6 +105,7 @@ impl LabsDoc {
             focus_follows_mouse: self.focus_follows_mouse,
             window_overlay: self.window_overlay,
             command_tab: self.command_tab,
+            swipe_scrub: self.swipe_scrub,
             ..Self::default()
         };
         (!active.is_empty()).then_some(active)
@@ -128,6 +133,7 @@ impl LabsDoc {
             LabFeature::FocusFollowsMouse => self.focus_follows_mouse,
             LabFeature::WindowOverlay => self.window_overlay,
             LabFeature::CommandTab => self.command_tab,
+            LabFeature::SwipeScrub => self.swipe_scrub,
         }
     }
 
@@ -138,6 +144,7 @@ impl LabsDoc {
             LabFeature::FocusFollowsMouse => &mut self.focus_follows_mouse,
             LabFeature::WindowOverlay => &mut self.window_overlay,
             LabFeature::CommandTab => &mut self.command_tab,
+            LabFeature::SwipeScrub => &mut self.swipe_scrub,
         }
     }
 }

@@ -189,6 +189,7 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  labs.focus_follows_mouse    true | false  The tile the pointer rests on takes focus",
         "  labs.window_overlay         true | false  Hold Option+Shift for a card on the window under the pointer",
         "  labs.command_tab            true | false  Command+Tab switches windows across workspaces",
+        "  labs.swipe_scrub            true | false  Interactive finger-tracked swipe picker in the HUD",
         "",
         "Notes:",
         "  - Respects SPACEMAN_CONFIG and SPACEMAN_APPLICATION_SUPPORT.",

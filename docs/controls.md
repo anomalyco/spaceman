@@ -41,6 +41,15 @@ gesture to macOS), **3 fingers** (default, `trackpad_swipe_fingers = 3`), or **4
 Drag" to macOS; set "Swipe between full-screen applications" off in Trackpad settings so only
 Spaceman moves). See [Configuration › Trackpad Swipe](configuration.md#trackpad-swipe).
 
+With **Interactive swipe picker** on in Settings › Labs (`[labs] swipe_scrub = true`), a horizontal
+trackpad swipe opens the Workspace HUD on the display under the pointer and glides its marker
+continuously with your fingers across workspaces (both **Icons** and **Layouts** styles; discrete
+slot-to-slot jumps under Reduce Motion) while windows stay stationary. Your configured **Swipe
+distance** (`settings.trackpad_swipe_threshold`) acts as half a workspace step so quick flicks still
+step cleanly, reversing direction moves the highlight back, returning to the starting workspace and
+lifting cancels with no switch, and lifting on another workspace performs a single switch straight
+there.
+
 Every shortcut above can be rebound, unbound, or replaced in the config file's `[shortcuts]` table;
 see [Configuration › Shortcuts](configuration.md#shortcuts). The table lists the built-in defaults
 (brand-new installs on keyboard layouts whose only way to type `@ [ ] { } | \ ~` is Option seed

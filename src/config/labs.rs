@@ -18,6 +18,8 @@ pub(crate) struct RawLabs {
     pub(crate) window_overlay: bool,
     #[serde(default)]
     pub(crate) command_tab: bool,
+    #[serde(default)]
+    pub(crate) swipe_scrub: bool,
 
     // --- Retired Labs (accepted on read for backward compatibility, never serialized) ---
     #[serde(default)]
@@ -53,6 +55,7 @@ impl From<RawLabs> for LabsConfig {
             focus_follows_mouse: raw.focus_follows_mouse,
             window_overlay: raw.window_overlay,
             command_tab: raw.command_tab,
+            swipe_scrub: raw.swipe_scrub,
         }
     }
 }
@@ -77,6 +80,9 @@ pub struct LabsConfig {
     /// `⌘Tab` and `⌘⇧Tab` open Spaceman's Desk Switcher across workspaces instead of the Dock's
     /// app switcher, under a watchdog that gives native `⌘Tab` back if Spaceman dies.
     pub command_tab: bool,
+    /// Trackpad workspace swipes glide the Workspace HUD's marker across workspaces while
+    /// fingers stay down and commit one workspace switch on release (#831).
+    pub swipe_scrub: bool,
 }
 
 impl LabsConfig {
@@ -89,6 +95,7 @@ impl LabsConfig {
             focus_follows_mouse: enabled(LabFeature::FocusFollowsMouse),
             window_overlay: enabled(LabFeature::WindowOverlay),
             command_tab: enabled(LabFeature::CommandTab),
+            swipe_scrub: enabled(LabFeature::SwipeScrub),
         }
     }
 
@@ -101,6 +108,7 @@ impl LabsConfig {
             LabFeature::FocusFollowsMouse => self.focus_follows_mouse,
             LabFeature::WindowOverlay => self.window_overlay,
             LabFeature::CommandTab => self.command_tab,
+            LabFeature::SwipeScrub => self.swipe_scrub,
         }
     }
 }
@@ -118,16 +126,19 @@ pub enum LabFeature {
     WindowOverlay,
     /// `⌘Tab` switches windows across workspaces; native `⌘Tab` returns if Spaceman stops.
     CommandTab,
+    /// Trackpad swipes scrub across workspaces in the HUD and switch on release.
+    SwipeScrub,
 }
 
 impl LabFeature {
     /// Every switch, in the order `[labs]` lists them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Scratchpad,
         Self::Activity,
         Self::FocusFollowsMouse,
         Self::WindowOverlay,
         Self::CommandTab,
+        Self::SwipeScrub,
     ];
 
     /// The `[labs]` key that turns this feature on.
@@ -139,6 +150,7 @@ impl LabFeature {
             Self::FocusFollowsMouse => "focus_follows_mouse",
             Self::WindowOverlay => "window_overlay",
             Self::CommandTab => "command_tab",
+            Self::SwipeScrub => "swipe_scrub",
         }
     }
 
@@ -193,6 +205,19 @@ mod tests {
         assert_eq!(
             LabFeature::parse("command_tab"),
             Some(LabFeature::CommandTab)
+        );
+    }
+
+    #[test]
+    fn swipe_scrub_is_off_by_default_and_round_trips() {
+        assert!(!LabsConfig::default().swipe_scrub);
+        let labs: LabsConfig = toml::from_str("swipe_scrub = true").unwrap();
+        assert!(labs.enabled(LabFeature::SwipeScrub));
+        let written = toml::to_string(&labs).unwrap();
+        assert!(written.contains("swipe_scrub = true"), "{written}");
+        assert_eq!(
+            LabFeature::parse("swipe_scrub"),
+            Some(LabFeature::SwipeScrub)
         );
     }
 

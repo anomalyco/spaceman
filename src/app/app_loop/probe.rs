@@ -46,6 +46,8 @@ pub(super) struct Probe {
     pub(super) window_overlay: Option<bool>,
     /// `[labs] command_tab` read for `config_stamp`, when that config loaded.
     pub(super) command_tab: Option<bool>,
+    /// `[labs] swipe_scrub` read for `config_stamp`, when that config loaded.
+    pub(super) swipe_scrub: Option<bool>,
     /// `settings.pause_on_builtin_display` read for `config_stamp`, when that config loaded.
     pub(super) pause_on_builtin_display: Option<bool>,
 }
@@ -63,6 +65,7 @@ pub(super) struct ConfigRead {
     pub(super) focus_follows_mouse: bool,
     pub(super) window_overlay: bool,
     pub(super) command_tab: bool,
+    pub(super) swipe_scrub: bool,
     pub(super) pause_on_builtin_display: bool,
 }
 
@@ -79,6 +82,7 @@ impl ConfigRead {
             focus_follows_mouse: config.labs().focus_follows_mouse,
             window_overlay: config.labs().window_overlay,
             command_tab: config.labs().command_tab,
+            swipe_scrub: config.labs().swipe_scrub,
             pause_on_builtin_display: config.pause_on_builtin_display(),
         })
     }
@@ -132,6 +136,7 @@ impl ProbeState {
         let focus_follows_mouse = read.as_ref().map(|read| read.focus_follows_mouse);
         let window_overlay = read.as_ref().map(|read| read.window_overlay);
         let command_tab = read.as_ref().map(|read| read.command_tab);
+        let swipe_scrub = read.as_ref().map(|read| read.swipe_scrub);
         let pause_on_builtin_display = read.as_ref().map(|read| read.pause_on_builtin_display);
         self.config = Some((config_stamp, read));
         let login_due = forced
@@ -160,6 +165,7 @@ impl ProbeState {
             focus_follows_mouse,
             window_overlay,
             command_tab,
+            swipe_scrub,
             pause_on_builtin_display,
         })
     }
@@ -326,6 +332,7 @@ mod tests {
             focus_follows_mouse: false,
             window_overlay: false,
             command_tab: false,
+            swipe_scrub: false,
             pause_on_builtin_display: false,
         }
     }

@@ -498,8 +498,8 @@ them off Spaceman behaves exactly as if Labs did not exist: no extra shortcuts r
 command changes behavior. Unknown keys are config errors (graduated Lab keys left over in older
 `config.toml` files remain accepted so upgrades never break existing configs). Settings › Labs
 lists every switch, grouped by what it changes (`Windows`: Scratchpad, Focus follows mouse and
-Window overlay; `Workspaces`: ⌘Tab switcher; `Settings`: Activity), and flipping one there writes
-the same key.
+Window overlay; `Workspaces`: ⌘Tab switcher and Interactive swipe picker; `Settings`: Activity),
+and flipping one there writes the same key.
 
 ```toml
 [labs]
@@ -508,6 +508,7 @@ activity = false                      # optional (default: false); Settings › 
 focus_follows_mouse = false           # optional (default: false); the tile the pointer rests on takes focus
 window_overlay = false                # optional (default: false); hold Option+Shift for a card on the pointed window
 command_tab = false                   # optional (default: false); Command+Tab switches windows across workspaces
+swipe_scrub = false                   # optional (default: false); interactive finger-tracked swipe picker in the HUD
 ```
 
 `scratchpad = true` enables the Scratchpad (see [Controls › Scratchpad](controls.md#scratchpad-lab)) and
@@ -548,6 +549,15 @@ own `⌘Tab` off under a watchdog that turns it back on the moment Spaceman stop
 killed, and gives it back whenever tiling pauses or Settings records a shortcut;
 `spaceman ctl restore-command-tab` gives it back by hand. It applies live. In Settings it is
 `Labs › Workspaces › ⌘Tab switcher`.
+
+`swipe_scrub = true` turns horizontal trackpad workspace swipes into an interactive Workspace HUD
+picker on the display under the pointer: the HUD marker glides continuously with your fingers across
+workspaces (using `settings.trackpad_swipe_threshold` as half a step, supporting both Icons and
+Layouts styles and discrete stepping under Reduce Motion) while windows remain stationary, commits
+one workspace switch on release, and cancels with no switch if you slide back to the starting
+workspace. Works with both three- and four-finger swipes, Natural scrolling, scroll suppression,
+and shared or per-display workspaces. With it off (default), swipes keep their instant single-step
+behavior. It applies live. In Settings it is `Labs › Workspaces › Interactive swipe picker`.
 
 ```sh
 spaceman config set labs.activity true
