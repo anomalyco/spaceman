@@ -125,8 +125,16 @@ Support directory to mode `0700`; do not sync or publish recovery state without 
 Most integration uses macOS Accessibility, AppKit, Carbon hotkeys, Core Foundation, and Core Graphics.
 Spaceman dynamically resolves the private `_AXUIElementGetWindow` function to associate an
 Accessibility element with a Core Graphics window ID. If that symbol disappears or changes, window
-discovery can fail. This private API prevents Mac App Store distribution and is a compatibility and
-review risk for any public release.
+discovery can fail. To focus a window without raising its application's other windows on other
+displays or workspaces, Spaceman also dynamically resolves HIServices' `GetProcessForPID` and
+SkyLight's private `_SLPSSetFrontProcessWithOptions` and `SLPSPostEventRecordTo` (from the loaded
+process image, else `/System/Library/PrivateFrameworks/SkyLight.framework`) to front the target
+process for that window ID alone and post a synthetic off-content focus click pair to it before
+raising the window via Accessibility. If any of those focus symbols is missing, returns an error, or
+leaves the application behind after a retry, Spaceman falls back automatically to Accessibility's
+`AXFrontmost` and AppKit's `activateWithOptions`. None of these symbols require disabling SIP, and
+these private APIs prevent Mac App Store distribution and remain compatibility and review risks for
+any public release.
 
 With `[labs] command_tab = true`, Spaceman also dynamically resolves SkyLight's private
 `CGSSetSymbolicHotKeyEnabled` and `CGSIsSymbolicHotKeyEnabled` (from the loaded CoreGraphics

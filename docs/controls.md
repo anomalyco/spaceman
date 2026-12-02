@@ -73,7 +73,9 @@ switch shortcut too, and whichever was skipped is logged in `agent.log`.
 
 Spaceman remembers the last-focused window (tile or floating) in each workspace and restores that
 focus when the workspace becomes active again, keeping the remembered tile as a fallback if a float
-closes, moves, or tiles. Pressing an already-active workspace shortcut again while one of that
+closes, moves, or tiles. Focusing a window brings only that window forward so sibling windows of the
+same application on other displays stay behind whatever covers them (falling back to app-wide
+activation if single-window focus is unavailable or ignored). Pressing an already-active workspace shortcut again while one of that
 workspace's windows already has focus cycles through its tiles in stable order (wrapping around, in
 both split and Fullscreen Layout); if focus is on another display, the first press brings focus back
 to the workspace and a second press cycles. A remembered window you have since minimized or hidden

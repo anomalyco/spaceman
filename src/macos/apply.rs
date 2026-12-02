@@ -25,6 +25,7 @@ use super::{
 
 mod frame;
 mod managed;
+mod single_window;
 
 use frame::apply_element;
 pub use managed::apply_managed;
@@ -248,40 +249,94 @@ fn warp_sequence(
     warped
 }
 
-/// Focus a window in another app from the background.
+/// Focus a single window from the background without raising its application's
+/// other windows across displays.
 ///
-/// Since macOS 14, `activateWithOptions` from an inactive app is cooperative:
-/// Spaceman is a background accessory when a global hotkey fires, so macOS
-/// ignores it and the window comes forward while keys stay in the app focus
-/// left (#92). Setting `AXFrontmost` on the app is the public Accessibility
-/// route an assistive app is granted, so it brings the app forward; the AppKit
-/// call stays as reinforcement for releases before macOS 14.
+/// Prefers SkyLight's single-window front-process switch and synthetic key-window
+/// event record (`single_window::activate_single_window`) followed by `AXRaise`,
+/// which brings only `id` forward. If SkyLight is unavailable or refuses, or if
+/// the application stays behind after one single-window retry (#268), falls back
+/// automatically to `AXFrontmost` + AppKit's `activateWithOptions` (#92).
 pub fn focus_window(id: &PhysicalWindowId) -> bool {
-    let focused = focus_window_once(id);
-    if focused {
-        confirm_frontmost(
-            || super::frontmost_application().is_some_and(|app| app.pid == id.app.pid),
-            || {
-                let _: bool = focus_window_once(id);
-            },
-            std::thread::sleep,
-        );
+    focus_window_with(
+        || focus_single_window_once(id),
+        || focus_app_once(id),
+        || super::frontmost_application().is_some_and(|app| app.pid == id.app.pid),
+        std::thread::sleep,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SingleWindowFocus {
+    /// SkyLight fronted the process for this window alone and Accessibility raised it.
+    Focused,
+    /// SkyLight symbols are missing or WindowServer refused; fall back to `AXFrontmost`.
+    Unavailable,
+    /// The target process incarnation exited or the window itself could not be raised.
+    WindowUnavailable,
+}
+
+fn focus_window_with(
+    mut focus_single_window: impl FnMut() -> SingleWindowFocus,
+    mut focus_whole_app: impl FnMut() -> bool,
+    mut is_frontmost: impl FnMut() -> bool,
+    sleep: impl FnMut(Duration),
+) -> bool {
+    match focus_single_window() {
+        SingleWindowFocus::Focused => {
+            let mut focused = true;
+            let mut retried_single = false;
+            let mut window_gone = false;
+            confirm_frontmost(
+                &mut is_frontmost,
+                || {
+                    if !retried_single {
+                        retried_single = true;
+                        match focus_single_window() {
+                            SingleWindowFocus::Focused => true,
+                            SingleWindowFocus::Unavailable => {
+                                focused = focus_whole_app();
+                                focused
+                            }
+                            SingleWindowFocus::WindowUnavailable => {
+                                focused = false;
+                                window_gone = true;
+                                false
+                            }
+                        }
+                    } else {
+                        focused = focus_whole_app();
+                        focused
+                    }
+                },
+                sleep,
+            );
+            !window_gone && (focused || is_frontmost())
+        }
+        SingleWindowFocus::Unavailable => {
+            let focused = focus_whole_app();
+            if focused {
+                confirm_frontmost(&mut is_frontmost, &mut focus_whole_app, sleep);
+            }
+            focused
+        }
+        SingleWindowFocus::WindowUnavailable => false,
     }
-    focused
 }
 
 const FRONTMOST_POLL: Duration = Duration::from_millis(10);
 const FRONTMOST_REASSERT_EVERY: u32 = 5;
 const FRONTMOST_REASSERTS: u32 = 3;
 
-/// Some apps (Arc) answer `AXFrontmost` with success yet stay behind while the
-/// app focus left keeps the keyboard. Poll the frontmost app briefly and
-/// repeat the focus every `FRONTMOST_REASSERT_EVERY` polls, at most
-/// `FRONTMOST_REASSERTS` times. An app already in front needs no wait at
-/// all (#628). Returns how many repeats were needed.
+/// Some apps (Arc) accept a focus request yet stay behind while the app focus
+/// left keeps the keyboard (#268). Poll the frontmost app briefly and repeat
+/// the focus every `FRONTMOST_REASSERT_EVERY` polls, at most
+/// `FRONTMOST_REASSERTS` times, stopping early if `reassert` reports the
+/// target window is gone. An app already in front needs no wait at all (#628).
+/// Returns how many repeats were attempted.
 fn confirm_frontmost(
     mut is_frontmost: impl FnMut() -> bool,
-    mut reassert: impl FnMut(),
+    mut reassert: impl FnMut() -> bool,
     mut sleep: impl FnMut(Duration),
 ) -> u32 {
     if is_frontmost() {
@@ -295,13 +350,49 @@ fn confirm_frontmost(
         }
         if poll % FRONTMOST_REASSERT_EVERY == 0 && reasserts < FRONTMOST_REASSERTS {
             reasserts += 1;
-            reassert();
+            if !reassert() {
+                break;
+            }
         }
     }
     reasserts
 }
 
-fn focus_window_once(id: &PhysicalWindowId) -> bool {
+fn focus_single_window_once(id: &PhysicalWindowId) -> SingleWindowFocus {
+    autoreleasepool(|_| {
+        single_window_sequence(
+            || process_incarnation_matches(&id.app),
+            || evict_managed_app(&id.app),
+            || single_window::activate_single_window(id.app.pid, id.window_id),
+            || raise_window_with_focus(id, true),
+        )
+    })
+}
+
+/// Front the target process for this window alone and make that window key
+/// first, so `AXRaise` runs while the process is already frontmost in
+/// WindowServer without raising any of its other windows.
+fn single_window_sequence(
+    incarnation_matches: impl FnOnce() -> bool,
+    evict_stale_app: impl FnOnce(),
+    activate_single_window: impl FnOnce() -> bool,
+    raise: impl FnOnce() -> bool,
+) -> SingleWindowFocus {
+    if !incarnation_matches() {
+        evict_stale_app();
+        return SingleWindowFocus::WindowUnavailable;
+    }
+    if !activate_single_window() {
+        return SingleWindowFocus::Unavailable;
+    }
+    if raise() {
+        SingleWindowFocus::Focused
+    } else {
+        SingleWindowFocus::WindowUnavailable
+    }
+}
+
+fn focus_app_once(id: &PhysicalWindowId) -> bool {
     autoreleasepool(|_| {
         focus_sequence(
             || raise_window_with_focus(id, true),
@@ -333,10 +424,12 @@ fn focus_sequence(
     bring_frontmost: impl FnOnce() -> AXError,
     activate: impl FnOnce() -> bool,
 ) -> bool {
-    let raised = raise();
+    if !raise() {
+        return false;
+    }
     let frontmost = bring_frontmost() == AXError::Success;
     let activated = activate();
-    raised && (frontmost || activated)
+    frontmost || activated
 }
 
 pub fn raise_window(id: &PhysicalWindowId) -> bool {
@@ -648,11 +741,12 @@ mod tests {
     use objc2_core_foundation::CFString;
 
     use super::{
-        ApplyOutcome, FRONTMOST_POLL, FRONTMOST_REASSERTS, WindowAccessError, WindowLookup,
-        confirm_frontmost, enhanced_ui_on, enhanced_ui_unsupported, evict_managed_app,
-        focus_sequence,
+        ApplyOutcome, FRONTMOST_POLL, FRONTMOST_REASSERTS, SingleWindowFocus, WindowAccessError,
+        WindowLookup, confirm_frontmost, enhanced_ui_on, enhanced_ui_unsupported,
+        evict_managed_app, focus_sequence, focus_window_with,
         frame::{FrameWrite, WritePlan, arrived_short, frame_outcome, write_frame},
-        interpret_ax_title, keep_cached_window, keeps_failed_handle, warp_sequence,
+        interpret_ax_title, keep_cached_window, keeps_failed_handle, single_window_sequence,
+        warp_sequence,
     };
     use crate::{AppInstanceId, PhysicalWindowId, Rect, Settings};
 
@@ -759,7 +853,213 @@ mod tests {
             || AXError::CannotComplete,
             || false
         ));
-        assert!(!focus_sequence(|| false, || AXError::Success, || true));
+        assert!(!focus_sequence(
+            || false,
+            || panic!("AXFrontmost must not run when the window cannot raise"),
+            || panic!("activateWithOptions must not run when the window cannot raise"),
+        ));
+    }
+
+    #[test]
+    fn single_window_sequence_fronts_and_keys_before_raising_and_guards_stale_pids() {
+        let calls = RefCell::new(Vec::new());
+        assert_eq!(
+            single_window_sequence(
+                || {
+                    calls.borrow_mut().push("incarnation");
+                    true
+                },
+                || calls.borrow_mut().push("evict"),
+                || {
+                    calls.borrow_mut().push("skylight");
+                    true
+                },
+                || {
+                    calls.borrow_mut().push("raise");
+                    true
+                },
+            ),
+            SingleWindowFocus::Focused
+        );
+        assert_eq!(*calls.borrow(), ["incarnation", "skylight", "raise"]);
+
+        // Stale PID incarnation evicts the cached app without calling SkyLight or AXRaise.
+        calls.borrow_mut().clear();
+        assert_eq!(
+            single_window_sequence(
+                || {
+                    calls.borrow_mut().push("incarnation");
+                    false
+                },
+                || calls.borrow_mut().push("evict"),
+                || panic!("SkyLight must not run for a stale PID"),
+                || panic!("AXRaise must not run for a stale PID"),
+            ),
+            SingleWindowFocus::WindowUnavailable
+        );
+        assert_eq!(*calls.borrow(), ["incarnation", "evict"]);
+
+        // SkyLight refusal skips AXRaise so the AXFrontmost fallback raises the window once.
+        calls.borrow_mut().clear();
+        assert_eq!(
+            single_window_sequence(
+                || true,
+                || {},
+                || {
+                    calls.borrow_mut().push("skylight");
+                    false
+                },
+                || panic!("AXRaise belongs to the fallback when SkyLight is unavailable"),
+            ),
+            SingleWindowFocus::Unavailable
+        );
+        assert_eq!(*calls.borrow(), ["skylight"]);
+
+        // Window gone during AXRaise reports WindowUnavailable.
+        assert_eq!(
+            single_window_sequence(|| true, || {}, || true, || false),
+            SingleWindowFocus::WindowUnavailable
+        );
+    }
+
+    #[test]
+    fn single_window_focus_succeeds_without_calling_ax_frontmost() {
+        let single_calls = RefCell::new(0);
+        let slept = RefCell::new(0);
+        assert!(focus_window_with(
+            || {
+                *single_calls.borrow_mut() += 1;
+                SingleWindowFocus::Focused
+            },
+            || panic!("AXFrontmost fallback must not run when single-window focus succeeds"),
+            || true,
+            |_| *slept.borrow_mut() += 1,
+        ));
+        assert_eq!(*single_calls.borrow(), 1);
+        assert_eq!(*slept.borrow(), 0);
+
+        // Cross-app switch where frontmost settles on the first poll still avoids AXFrontmost.
+        let polls = RefCell::new(0);
+        assert!(focus_window_with(
+            || SingleWindowFocus::Focused,
+            || panic!("AXFrontmost fallback must not run when single-window focus lands"),
+            || {
+                *polls.borrow_mut() += 1;
+                *polls.borrow() >= 2
+            },
+            |_| {},
+        ));
+        assert_eq!(*polls.borrow(), 2);
+    }
+
+    #[test]
+    fn unavailable_single_window_focus_falls_back_immediately_to_ax_frontmost() {
+        let calls = RefCell::new(Vec::new());
+        let slept = RefCell::new(0);
+        assert!(focus_window_with(
+            || {
+                calls.borrow_mut().push("single");
+                SingleWindowFocus::Unavailable
+            },
+            || {
+                calls.borrow_mut().push("app");
+                true
+            },
+            || true,
+            |_| *slept.borrow_mut() += 1,
+        ));
+        assert_eq!(*calls.borrow(), ["single", "app"]);
+        assert_eq!(*slept.borrow(), 0);
+
+        // When fallback also fails, focus_window reports failure without polling.
+        assert!(!focus_window_with(
+            || SingleWindowFocus::Unavailable,
+            || false,
+            || false,
+            |_| panic!("failed fallback must not poll"),
+        ));
+        assert!(!focus_window_with(
+            || SingleWindowFocus::WindowUnavailable,
+            || panic!("gone window must not activate app"),
+            || false,
+            |_| panic!("gone window must not poll"),
+        ));
+    }
+
+    #[test]
+    fn single_window_focus_retries_once_then_falls_back_to_ax_frontmost_when_app_stays_behind() {
+        // First reassert (#268) retries single-window so sibling windows stay tucked behind.
+        let calls = RefCell::new(Vec::new());
+        assert!(focus_window_with(
+            || {
+                calls.borrow_mut().push("single");
+                SingleWindowFocus::Focused
+            },
+            || panic!("first reassert should retry single-window before AXFrontmost"),
+            || calls.borrow().len() >= 2,
+            |_| {},
+        ));
+        assert_eq!(*calls.borrow(), ["single", "single"]);
+
+        // If the app still stays behind after the single-window retry, fall back to AXFrontmost.
+        calls.borrow_mut().clear();
+        assert!(focus_window_with(
+            || {
+                calls.borrow_mut().push("single");
+                SingleWindowFocus::Focused
+            },
+            || {
+                calls.borrow_mut().push("app");
+                true
+            },
+            || calls.borrow().contains(&"app"),
+            |_| {},
+        ));
+        assert_eq!(*calls.borrow(), ["single", "single", "app"]);
+
+        // Never-frontmost app bounds total retries to FRONTMOST_REASSERTS.
+        calls.borrow_mut().clear();
+        assert!(focus_window_with(
+            || {
+                calls.borrow_mut().push("single");
+                SingleWindowFocus::Focused
+            },
+            || {
+                calls.borrow_mut().push("app");
+                true
+            },
+            || false,
+            |_| {},
+        ));
+        assert_eq!(*calls.borrow(), ["single", "single", "app", "app"]);
+    }
+
+    #[test]
+    fn window_unavailable_on_reassert_aborts_polling_immediately_and_returns_false() {
+        let attempts = RefCell::new(0);
+        let looks = RefCell::new(0);
+        let slept = RefCell::new(0);
+        let focused = focus_window_with(
+            || {
+                *attempts.borrow_mut() += 1;
+                if *attempts.borrow() == 1 {
+                    SingleWindowFocus::Focused
+                } else {
+                    SingleWindowFocus::WindowUnavailable
+                }
+            },
+            || panic!("AXFrontmost fallback must not run once the window is gone"),
+            || {
+                *looks.borrow_mut() += 1;
+                // Even if another window of the same app becomes frontmost after abort,
+                // the gone target window must still report false.
+                *looks.borrow() > 6
+            },
+            |_| *slept.borrow_mut() += 1,
+        );
+        assert!(!focused);
+        assert_eq!(*attempts.borrow(), 2);
+        assert_eq!(*slept.borrow(), 5);
     }
 
     #[test]
@@ -802,7 +1102,10 @@ mod tests {
                 *looks.borrow_mut() += 1;
                 *repeats.borrow() >= 1
             },
-            || *repeats.borrow_mut() += 1,
+            || {
+                *repeats.borrow_mut() += 1;
+                true
+            },
             |_| *slept.borrow_mut() += 1,
         );
         assert_eq!(count, 1);
@@ -847,7 +1150,10 @@ mod tests {
         let repeats = RefCell::new(0);
         let count = confirm_frontmost(
             || *repeats.borrow() >= 1,
-            || *repeats.borrow_mut() += 1,
+            || {
+                *repeats.borrow_mut() += 1;
+                true
+            },
             |_| {},
         );
         assert_eq!(count, 1);
@@ -856,7 +1162,7 @@ mod tests {
     #[test]
     fn an_app_that_never_comes_forward_stops_after_a_bounded_wait() {
         let waited = RefCell::new(std::time::Duration::ZERO);
-        let count = confirm_frontmost(|| false, || {}, |step| *waited.borrow_mut() += step);
+        let count = confirm_frontmost(|| false, || true, |step| *waited.borrow_mut() += step);
         assert_eq!(count, FRONTMOST_REASSERTS);
         assert!(*waited.borrow() <= FRONTMOST_POLL * 20);
     }
