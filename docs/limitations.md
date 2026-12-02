@@ -38,7 +38,9 @@ Spaceman is an experimental public preview, not a broadly qualified release.
   three or four fingers slide sideways on the trackpad (whether or not macOS reports a change),
   waits for it to end and then acts on the arriving desktop's windows (#745, #770, #777). One sent
   between Control+arrow and the macOS report is
-  not held and still acts on the desktop being left.
+  not held and still acts on the desktop being left. If a Control+arrow return shows the exact
+  same windows before macOS reports it, they are tiled as usual for that moment and their saved
+  layout is still restored once the report settles (#862).
   Accessibility cannot reach a parked window on a Space that isn't showing, so pausing or quitting
   there waits, with its recovery entry kept, until that Space is shown. If that window is a
   float, switching to or away from its workspace goes ahead without moving it (#844): it stays on

@@ -8,6 +8,7 @@ use super::super::*;
 
 mod departing_split;
 mod first_visit;
+mod keyboard_pre_report;
 mod slow_observation;
 
 const BUILTIN: crate::Rect = crate::Rect {
