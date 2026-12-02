@@ -528,6 +528,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .try_restore_departed_space(
                 resolved,
                 ticket,
+                departing_space.is_some(),
                 &scoped_observation,
                 &settings,
                 server_frames,

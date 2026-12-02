@@ -7,6 +7,7 @@
 use super::super::*;
 
 mod departing_split;
+mod first_visit;
 
 const BUILTIN: crate::Rect = crate::Rect {
     x: 0,

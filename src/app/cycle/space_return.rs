@@ -23,13 +23,20 @@
 //! mid-swipe cycles that still see the departing tiles keep that save rather
 //! than dropping it (#848), and an unrelated app's unavailable observation
 //! does not skip it (#850). A cycle that already sees the departing tiles off
-//! screen, with their apps not yet reported, saves the same way (#851).
+//! screen, with their apps not yet reported, saves the same way (#851). When
+//! the arriving desktop has no saved layout, an early cycle that sees its
+//! windows arrive from off screen beside the departing tiles saves the same
+//! provisional layout before tiling them together (#857).
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
 
 /// Mission Control supports at most 16 Desktop Spaces per display.
 const MAX_DEPARTED_SPACES_PER_KEY: usize = 16;
+
+/// How long a provisional save from a cycle that saw arriving windows stays
+/// the one to keep while the slide that brought them finishes (#848, #857).
+const PROVISIONAL_FRESH: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 pub(in crate::app) struct DepartedSpaces {
@@ -53,6 +60,7 @@ struct DepartedSpaceSnapshot {
     spacing: crate::spacing::Spacing,
     minimum_sizes: HashMap<crate::PhysicalWindowId, (i32, i32)>,
     constrained: HashMap<crate::PhysicalWindowId, (crate::Rect, crate::Rect)>,
+    saved_at: Instant,
 }
 
 impl DepartedSpaces {
@@ -304,6 +312,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             spacing: settings.spacing,
             minimum_sizes,
             constrained,
+            saved_at: self.backend.now(),
         }
     }
 
@@ -331,15 +340,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Restore a saved Space layout on `(resolved.workspace, resolved.display_id)`
     /// when a settled Space return presents the exact same set of live windows;
     /// discard any saved layout whose windows reappeared with changes.
+    /// `departing` says this cycle already captured the desktop just left.
+    #[expect(clippy::too_many_arguments, reason = "one cycle's Space evidence")]
     pub(super) fn try_restore_departed_space(
         &mut self,
         resolved: &ResolvedWorkspace,
         ticket: crate::CycleTicket,
+        departing: bool,
         scoped_observation: &crate::NativeObservation,
         settings: &Settings,
         server_frames: Option<&HashMap<u32, crate::Rect>>,
         onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
     ) -> Result<Option<(crate::Reconciliation, bool)>, String> {
+        if !departing {
+            self.save_departure_before_arrivals(
+                resolved,
+                scoped_observation,
+                settings,
+                onscreen_frames,
+            );
+        }
         if scoped_observation.mouse_down
             || self.space_transition.departed_layouts.by_target.is_empty()
         {
@@ -509,6 +529,69 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .departed_layouts
             .provisional
             .insert((workspace, resolved.display_id.clone()), snapshot);
+    }
+
+    /// Save the departing tiles' layout before this cycle tiles windows beside
+    /// them that a Space slide is bringing on screen, when the arriving
+    /// desktop has no saved layout of its own to trigger the save in
+    /// `try_restore_departed_space` (#857). Arrivals must be untracked windows
+    /// the window server last saw off screen; a save from a few moments ago
+    /// that the engine has only grown past since is kept, as #848 requires.
+    fn save_departure_before_arrivals(
+        &mut self,
+        resolved: &ResolvedWorkspace,
+        scoped_observation: &crate::NativeObservation,
+        settings: &Settings,
+        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
+    ) {
+        let Some(onscreen_frames) = onscreen_frames else {
+            return;
+        };
+        if scoped_observation.mouse_down {
+            return;
+        }
+        let workspace = resolved.workspace;
+        let bound: HashSet<_> = self
+            .workspaces
+            .engine(workspace)
+            .bound_windows()
+            .into_iter()
+            .collect();
+        if bound.is_empty() {
+            return;
+        }
+        let scratchpad = self.workspaces.scratchpad();
+        let mut arrivals = complete_windows(scoped_observation)
+            .into_iter()
+            .filter(|window| !bound.contains(window))
+            .peekable();
+        if arrivals.peek().is_none() {
+            return;
+        }
+        let from_other_space = arrivals.all(|window| {
+            self.settled_offscreen(window.window_id)
+                && onscreen_frames.contains_key(&window.window_id)
+                && !self.parked.contains_key(&window)
+                && !scratchpad.contains(&window)
+                && self.workspaces.workspace_of_any(&window).is_none()
+        });
+        if !from_other_space {
+            return;
+        }
+        let key = (workspace, resolved.display_id.clone());
+        let now = self.backend.now();
+        if self
+            .space_transition
+            .departed_layouts
+            .provisional
+            .get(&key)
+            .is_some_and(|saved| {
+                now < saved.saved_at + PROVISIONAL_FRESH && saved.windows.is_subset(&bound)
+            })
+        {
+            return;
+        }
+        self.save_provisional_departure(resolved, &[], settings);
     }
 
     /// Whether every tile of `workspace` outside the `returning` layouts is

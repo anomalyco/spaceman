@@ -299,6 +299,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         focused == Some(window) && self.backend.window_has_multiple_tabs(window)
     }
 
+    /// Whether the last settled cycle saw `window_id` known to the window
+    /// server but off screen, on another desktop or hidden.
+    pub(super) fn settled_offscreen(&self, window_id: u32) -> bool {
+        self.space_transition.settled_offscreen.contains(&window_id)
+    }
+
     /// Whether a macOS Space slide settled moments ago. The first cycles after
     /// it see the desktop it brought on screen; a window it ordered out is on
     /// the desktop it left, not a flaky snapshot (#431).
