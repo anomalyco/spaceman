@@ -108,5 +108,9 @@ behavior still require live qualification on a particular display arrangement. M
 still shows parked windows; with **Group windows by application** off it can shrink every thumbnail
 to fit them (see [Known Limitations](limitations.md)).
 
-Spaceman uses the private `_AXUIElementGetWindow` symbol. It requires no SIP change, but an OS update
-could remove or alter that symbol. Mac App Store distribution is not supported.
+Spaceman uses the private `_AXUIElementGetWindow` symbol to map Accessibility elements to Core Graphics
+window IDs, and dynamically resolves SkyLight's private `_SLPSSetFrontProcessWithOptions` and
+`SLPSPostEventRecordTo` symbols (alongside HIServices' `GetProcessForPID`) to focus a single window
+without raising its application's other windows across displays, falling back automatically to
+Accessibility's `AXFrontmost` and AppKit activation if those focus symbols are missing or an application
+stays behind. None of these require disabling SIP, and Mac App Store distribution is not supported.

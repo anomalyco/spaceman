@@ -70,8 +70,8 @@ This file is the engineering contract for Spaceman. `README.md` and `docs/` desc
   release-service manifest and `files/` only, User-Agent only).
 - Keep `control.sock` and `control.lock` at mode `0600` under Application Support with bounded requests and
   single-agent locking.
-- Treat `_AXUIElementGetWindow` and SkyLight symbolic hotkeys (`src/macos/symbolic_hotkeys.rs`) as narrow private-API
-  risks; never claim Mac App Store support. Only `SymbolicHotKeyGuard` disables Dock `⌘Tab`, only after its pipe-EOF
+- Treat `_AXUIElementGetWindow`, SkyLight single-window focus (`src/macos/apply/single_window.rs`), and SkyLight
+  symbolic hotkeys (`src/macos/symbolic_hotkeys.rs`) as narrow private-API risks; never claim Mac App Store support. Only `SymbolicHotKeyGuard` disables Dock `⌘Tab`, only after its pipe-EOF
   watchdog (`--symbolic-hotkey-watchdog`) is armed, and never in tests or on a desk Mac.
 
 ## Thread And FFI Invariants
