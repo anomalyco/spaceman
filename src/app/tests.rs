@@ -21,6 +21,7 @@ mod launch_switch;
 mod layout;
 mod memory;
 mod minimums;
+mod mission_control;
 mod move_handoff;
 mod move_tab;
 mod move_workspace;
@@ -181,6 +182,10 @@ struct FakeBackend {
     displays_asleep: bool,
     /// When three or four fingers last touched the trackpad.
     space_gesture_at: Option<Instant>,
+    /// Whether Mission Control, App Exposé, or Show Desktop is currently on screen.
+    mission_control_active: bool,
+    /// When Mission Control, App Exposé, or Show Desktop was last seen on screen.
+    mission_control_at: Option<Instant>,
     /// How long ago the user last typed or clicked; `None` (unknown) reads as
     /// possible input, so a late sibling handoff is followed.
     recent_input: Option<macos::RecentInput>,
@@ -526,6 +531,17 @@ impl WorkspaceBackend for FakeBackend {
         self.space_gesture_at
     }
 
+    fn mission_control_active(&mut self, _outputs: &macos::DisplayOutputs) -> bool {
+        if self.mission_control_active {
+            self.mission_control_at = Some(self.now());
+        }
+        self.mission_control_active
+    }
+
+    fn mission_control_at(&mut self) -> Option<Instant> {
+        self.mission_control_at
+    }
+
     fn raise_window(&mut self, window: &crate::PhysicalWindowId) -> bool {
         self.calls.push(BackendCall::Raise(window.clone()));
         true
@@ -581,7 +597,11 @@ impl WorkspaceBackend for FakeBackend {
         self.pointer
     }
 
-    fn hover_window_at(&mut self, point: (i32, i32)) -> Option<u32> {
+    fn hover_window_at(
+        &mut self,
+        point: (i32, i32),
+        _outputs: &macos::DisplayOutputs,
+    ) -> Option<u32> {
         if let Some(front) = self.window_in_front {
             return front;
         }

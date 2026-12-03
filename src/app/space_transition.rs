@@ -33,6 +33,13 @@ pub(super) struct SpaceTransitionState {
     probed: Option<(Option<AppInstanceId>, Option<crate::PhysicalWindowId>)>,
     /// Start of a pre-notification cross-Space activation hold and its app.
     activation_hold: Option<(Instant, AppInstanceId)>,
+    /// Whether the latest Mission Control / Exposé / Show Desktop check saw an
+    /// active overlay on screen, and when the worker last observed it open.
+    pub(super) mission_control_active: bool,
+    mission_control_seen_at: Option<Instant>,
+    /// Until when Mission Control / Exposé / Show Desktop (or its exit zoom)
+    /// holds background cycles and gestures.
+    mission_control_until: Option<Instant>,
     /// Ordinary WindowServer IDs (`.optionAll`) alive at the end of the last
     /// settled cycle, inactive native tabs included (#615).
     known_server_windows: Option<HashSet<u32>>,
@@ -50,6 +57,10 @@ impl SpaceTransitionState {
         let (started, _) = self.activation_hold.as_ref()?;
         let until = *started + SPACE_TRANSITION_SETTLE;
         (now < until).then_some(until)
+    }
+
+    fn mission_control_until(&self, now: Instant) -> Option<Instant> {
+        self.mission_control_until.filter(|&until| now < until)
     }
 }
 
@@ -77,8 +88,66 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let now = self.backend.now();
         let reported_or_gesture = self.space_transition_settled_at();
         let activation = self.space_transition.activation_until(now);
-        let until = reported_or_gesture.max(activation)?;
+        let mission_control = self.space_transition.mission_control_until(now);
+        let until = reported_or_gesture.max(activation).max(mission_control)?;
         (now < until).then_some(until)
+    }
+
+    /// Updates the Mission Control / App Exposé / Show Desktop hold from the
+    /// live overlay surface and any main-thread sighting, holding while the
+    /// overview is up and for [`MISSION_CONTROL_SETTLE`] after it closes.
+    pub(super) fn probe_mission_control(&mut self, outputs: &macos::DisplayOutputs) {
+        let now = self.backend.now();
+        if self.backend.mission_control_active(outputs) {
+            self.space_transition.mission_control_active = true;
+            self.space_transition.mission_control_seen_at = Some(now);
+            self.space_transition.mission_control_until = Some(now + MISSION_CONTROL_RECHECK);
+            return;
+        }
+        if std::mem::take(&mut self.space_transition.mission_control_active)
+            && let Some(seen_at) = self.space_transition.mission_control_seen_at.take()
+        {
+            // While open, rechecks run every `MISSION_CONTROL_RECHECK`, so exit
+            // happened no later than `seen_at + MISSION_CONTROL_RECHECK`: a fast
+            // exit still gets its full `MISSION_CONTROL_SETTLE`, while a longer
+            // Space slide (700 ms) has already outlasted it.
+            let exit_at = now.min(seen_at + MISSION_CONTROL_RECHECK);
+            self.space_transition.mission_control_until = Some(exit_at + MISSION_CONTROL_SETTLE);
+        }
+        if let Some(seen_at) = self.backend.mission_control_at() {
+            let settle_until = seen_at + MISSION_CONTROL_SETTLE;
+            if now < settle_until {
+                self.space_transition.mission_control_until = Some(
+                    self.space_transition
+                        .mission_control_until
+                        .map_or(settle_until, |until| until.max(settle_until)),
+                );
+            }
+        }
+        if self
+            .space_transition
+            .mission_control_until
+            .is_some_and(|until| now >= until)
+        {
+            self.space_transition.mission_control_until = None;
+        }
+    }
+
+    pub(super) fn mission_control_until(
+        &mut self,
+        outputs: &macos::DisplayOutputs,
+    ) -> Option<Instant> {
+        self.probe_mission_control(outputs);
+        self.space_transition
+            .mission_control_until(self.backend.now())
+    }
+
+    pub(super) fn active_space_hold(&mut self, outputs: &macos::DisplayOutputs) -> Option<Instant> {
+        self.probe_mission_control(outputs);
+        if !self.space_transition.mission_control_active {
+            self.probe_activation_space_transition(outputs);
+        }
+        self.space_transition_until()
     }
 
     /// Probes whether an application activation has begun a cross-Space desktop

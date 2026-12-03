@@ -166,9 +166,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.settle_empty_choice(outputs);
         }
         // Once the button is up, a gesture whose mouse-up never arrived (an
-        // unreadable final frame, #395) is over: its previews are undone.
-        if let WorkerCommand::Action(_, outputs) = &command
+        // unreadable final frame, #395) is over: its previews are undone once
+        // no Space slide or Mission Control hold is active.
+        if let WorkerCommand::Action(action, outputs) = &command
             && !self.backend.mouse_down()
+            && !matches!(action, WorkerAction::Retile)
+            && (!matches!(action, WorkerAction::FocusHovered { .. })
+                || self.active_space_hold(outputs).is_none())
         {
             self.abandon_gesture(Some(outputs), cancelled);
         }
@@ -178,30 +182,36 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 outputs,
             ),
             WorkerCommand::Gesture(gesture, preview, outputs) => {
-                let window = match &gesture {
-                    FinalGesture::Drop { window, .. } | FinalGesture::Resize(window, _) => window,
-                };
-                for attempts in &mut self.apply_attempts {
-                    attempts.remove(window);
-                }
-                // Gestures never move the pointer: their moves run as passive.
-                let result = match gesture {
-                    FinalGesture::Drop {
-                        window,
-                        point,
-                        bounds,
-                        pressed_at,
-                    } => self.drop_window_tracked(
-                        window,
-                        point,
-                        bounds,
-                        pressed_at,
-                        preview,
-                        outputs.clone(),
-                        cancelled,
-                    ),
-                    FinalGesture::Resize(window, frame) => {
-                        self.resize_window(window, frame, preview, outputs.clone(), cancelled)
+                let result = if let Some(until) = self.mission_control_until(&outputs) {
+                    Ok(self.defer_for_space_transition(until, &outputs))
+                } else {
+                    let window = match &gesture {
+                        FinalGesture::Drop { window, .. } | FinalGesture::Resize(window, _) => {
+                            window
+                        }
+                    };
+                    for attempts in &mut self.apply_attempts {
+                        attempts.remove(window);
+                    }
+                    // Gestures never move the pointer: their moves run as passive.
+                    match gesture {
+                        FinalGesture::Drop {
+                            window,
+                            point,
+                            bounds,
+                            pressed_at,
+                        } => self.drop_window_tracked(
+                            window,
+                            point,
+                            bounds,
+                            pressed_at,
+                            preview,
+                            outputs.clone(),
+                            cancelled,
+                        ),
+                        FinalGesture::Resize(window, frame) => {
+                            self.resize_window(window, frame, preview, outputs.clone(), cancelled)
+                        }
                     }
                 };
                 (result, outputs)
