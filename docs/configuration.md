@@ -630,7 +630,8 @@ Settings › Workspaces) to give each connected display its own independent work
 `Option+1` through `Option+0` switch the focused display's workspaces 1-10, `Option+Shift+1`
 through `Option+Shift+0` move the focused window to 1-10 on that display, `Option+Shift+Tab` moves
 the focused workspace's windows to the matching workspace 1-10 on the next display, `route` rules
-targeting 1-10 route to the focused (or explicitly configured) display's matching workspace, and
+targeting 1-10 route to the focused display's matching workspace (ignoring any `monitor` setting on
+1-10, while named workspaces `A-Z` keep their `monitor` assignments), and
 disconnecting an external display rehomes its active and parked windows onto the main display's
 workspaces 1-10 so no window is stranded.
 

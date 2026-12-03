@@ -583,3 +583,323 @@ fn launch_on_switch_works_per_display_and_routes_arriving_window_to_secondary_po
     assert_eq!(rt.workspaces.workspace_of(&launched_win), Some(sec_ws(2)));
     assert!(rt.backend.frames[&launched_win].x >= 1000);
 }
+
+#[test]
+fn relaunched_routed_app_keeps_remembered_display_pool_and_split_weights() {
+    let main_win = window(10);
+    let coder_v1 = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: 20,
+            launched_at: 1,
+        },
+        window_id: 200,
+    };
+    let logs = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: 30,
+            launched_at: 1,
+        },
+        window_id: 300,
+    };
+    let config = per_display_config(
+        "[[rules]]\nbundle_id = \"com.example.Coder\"\naction = \"route\"\nworkspace = 2\n\
+         [[rules]]\nbundle_id = \"com.example.Logs\"\naction = \"route\"\nworkspace = 2\n",
+    );
+    let mut backend = FakeBackend {
+        focused: Some(main_win.clone()),
+        frontmost: Some(main_win.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(main_win.clone(), frame(50));
+    let mut rt = runtime_with_config(backend, config);
+    rt.restore_window_memory(crate::window_memory::WindowMemory::default());
+    rt.memory.started_at = Some(rt.backend.now() - crate::app::memory::RECALL_WINDOW);
+    rt.note_outputs(&outputs());
+    bind(&mut rt, ws(1), &main_win);
+
+    // Focus Secondary and switch Secondary to sec_ws(2), then open Coder and Logs there at 70/30.
+    act(&mut rt, outputs(), WorkerAction::Focus(Direction::Right));
+    act(&mut rt, outputs(), WorkerAction::SwitchWorkspace(ws(2)));
+    rt.backend.frames.insert(coder_v1.clone(), frame(1050));
+    rt.backend.frames.insert(logs.clone(), frame(1550));
+    rt.backend.focused = Some(coder_v1.clone());
+    rt.backend.frontmost = Some(coder_v1.app.clone());
+    let obs_two = |coder: &crate::PhysicalWindowId,
+                   coder_rect: crate::Rect,
+                   logs_rect: crate::Rect,
+                   main_rect: crate::Rect| crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: main_win.app.clone(),
+                    bundle_id: "com.example.Main".into(),
+                },
+                focused: None,
+                windows: vec![crate::ObservedWindow {
+                    id: main_win.clone(),
+                    frame: main_rect,
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: coder.app.clone(),
+                    bundle_id: "com.example.Coder".into(),
+                },
+                focused: Some(coder.clone()),
+                windows: vec![crate::ObservedWindow {
+                    id: coder.clone(),
+                    frame: coder_rect,
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: logs.app.clone(),
+                    bundle_id: "com.example.Logs".into(),
+                },
+                focused: None,
+                windows: vec![crate::ObservedWindow {
+                    id: logs.clone(),
+                    frame: logs_rect,
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+        ],
+    };
+    rt.backend.observation = Some(obs_two(
+        &coder_v1,
+        frame(1050),
+        frame(1550),
+        rt.backend.frames[&main_win],
+    ));
+    act(&mut rt, outputs(), WorkerAction::Retile);
+    act(
+        &mut rt,
+        outputs(),
+        WorkerAction::ResizeTo(crate::Axis::Horizontal, 700),
+    );
+    assert_eq!(rt.backend.frames[&coder_v1].width, 700);
+    assert_eq!(rt.backend.frames[&logs].width, 300);
+
+    // Settle window memory on sec_ws(2).
+    rt.backend.observation = Some(obs_two(
+        &coder_v1,
+        rt.backend.frames[&coder_v1],
+        rt.backend.frames[&logs],
+        rt.backend.frames[&main_win],
+    ));
+    act(&mut rt, outputs(), WorkerAction::Retile);
+    rt.backend
+        .advance(crate::app::memory::MEMORY_SETTLE + Duration::from_secs(1));
+    rt.backend.observation = Some(obs_two(
+        &coder_v1,
+        rt.backend.frames[&coder_v1],
+        rt.backend.frames[&logs],
+        rt.backend.frames[&main_win],
+    ));
+    act(&mut rt, outputs(), WorkerAction::Retile);
+    assert!(rt.memory.memory.get("com.example.Coder").is_some());
+
+    // Hide sec_ws(2) by switching Secondary back to sec_ws(1), then focus Main (ws(1)).
+    act(&mut rt, outputs(), WorkerAction::SwitchWorkspace(ws(1)));
+    rt.backend.focused = Some(main_win.clone());
+    rt.backend.frontmost = Some(main_win.app.clone());
+    act(&mut rt, outputs(), WorkerAction::SelectWorkspace(ws(1)));
+
+    // Coder quits while hidden on sec_ws(2) and relaunches within RELAUNCH_WINDOW, spawning on Main!
+    let mut running: HashSet<AppInstanceId> = [main_win.app.clone(), logs.app.clone()]
+        .into_iter()
+        .collect();
+    rt.backend.frames.remove(&coder_v1);
+    rt.backend.running_apps = Some(running.clone());
+    rt.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: main_win.app.clone(),
+                bundle_id: "com.example.Main".into(),
+            },
+            focused: Some(main_win.clone()),
+            windows: vec![crate::ObservedWindow {
+                id: main_win.clone(),
+                frame: rt.backend.frames[&main_win],
+                resizable: true,
+                title: None,
+                document: None,
+            }],
+        }],
+    });
+    act(&mut rt, outputs(), WorkerAction::Retile);
+
+    let coder_v2 = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: 21,
+            launched_at: 2,
+        },
+        window_id: 201,
+    };
+    running.insert(coder_v2.app.clone());
+    rt.backend.running_apps = Some(running);
+    rt.backend.advance(Duration::from_secs(2));
+    rt.backend.frames.insert(coder_v2.clone(), frame(100));
+    rt.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: main_win.app.clone(),
+                    bundle_id: "com.example.Main".into(),
+                },
+                focused: Some(main_win.clone()),
+                windows: vec![crate::ObservedWindow {
+                    id: main_win.clone(),
+                    frame: rt.backend.frames[&main_win],
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: coder_v2.app.clone(),
+                    bundle_id: "com.example.Coder".into(),
+                },
+                focused: None,
+                windows: vec![crate::ObservedWindow {
+                    id: coder_v2.clone(),
+                    frame: frame(100),
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+        ],
+    });
+    act(&mut rt, outputs(), WorkerAction::Retile);
+
+    // Relaunched Coder returns to Secondary's sec_ws(2) (NOT Main's ws(2)) AND keeps its 700/300 split!
+    assert_eq!(rt.workspaces.workspace_of(&coder_v2), Some(sec_ws(2)));
+    assert_eq!(
+        rt.workspaces.workspace_of(&coder_v2),
+        rt.workspaces.workspace_of(&logs)
+    );
+    act(&mut rt, outputs(), WorkerAction::SelectWorkspace(sec_ws(2)));
+    assert_eq!(rt.backend.frames[&coder_v2].x, 1000);
+    assert_eq!(rt.backend.frames[&coder_v2].width, 700);
+    assert_eq!(rt.backend.frames[&logs].width, 300);
+}
+
+#[test]
+fn numbered_workspace_route_ignores_leftover_monitor_while_named_workspace_keeps_it() {
+    let m = WorkspaceId::named('M').unwrap();
+    let main_win = window(10);
+    let num_win = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: 40,
+            launched_at: 1,
+        },
+        window_id: 400,
+    };
+    let named_win = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: 50,
+            launched_at: 1,
+        },
+        window_id: 500,
+    };
+    let config = per_display_config(
+        "[[workspaces]]\nworkspace = 3\nmonitor = \"secondary\"\n\
+         [[workspaces]]\nworkspace = \"M\"\nmonitor = \"secondary\"\n\
+         [[rules]]\nbundle_id = \"com.example.Num\"\naction = \"route\"\nworkspace = 3\n\
+         [[rules]]\nbundle_id = \"com.example.Named\"\naction = \"route\"\nworkspace = \"M\"\n",
+    );
+    let mut backend = FakeBackend {
+        focused: Some(main_win.clone()),
+        frontmost: Some(main_win.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(main_win.clone(), frame(50));
+    backend.frames.insert(num_win.clone(), frame(100));
+    backend.frames.insert(named_win.clone(), frame(150));
+    let mut rt = runtime_with_config(backend, config);
+    rt.note_outputs(&outputs());
+    bind(&mut rt, ws(1), &main_win);
+    assert_eq!(
+        rt.workspaces.assignment(m),
+        &DisplaySelector::Secondary,
+        "named workspaces keep their configured monitor under per_display_workspaces"
+    );
+
+    rt.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: main_win.app.clone(),
+                    bundle_id: "com.example.Main".into(),
+                },
+                focused: Some(main_win.clone()),
+                windows: vec![crate::ObservedWindow {
+                    id: main_win.clone(),
+                    frame: frame(50),
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: num_win.app.clone(),
+                    bundle_id: "com.example.Num".into(),
+                },
+                focused: None,
+                windows: vec![crate::ObservedWindow {
+                    id: num_win.clone(),
+                    frame: frame(100),
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+            crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: named_win.app.clone(),
+                    bundle_id: "com.example.Named".into(),
+                },
+                focused: None,
+                windows: vec![crate::ObservedWindow {
+                    id: named_win.clone(),
+                    frame: frame(150),
+                    resizable: true,
+                    title: None,
+                    document: None,
+                }],
+            },
+        ],
+    });
+    act(&mut rt, outputs(), WorkerAction::Retile);
+
+    assert_eq!(
+        rt.workspaces.workspace_of(&num_win),
+        Some(ws(3)),
+        "numbered workspace route must ignore leftover [[workspaces]] monitor = secondary and follow focused Main"
+    );
+    assert_eq!(rt.workspaces.workspace_of(&named_win), Some(m));
+    let named_recovery = rt.parked.get(&named_win).copied().unwrap();
+    assert!(
+        named_recovery.x >= 1000,
+        "named workspace M keeps its secondary monitor recovery frame: {named_recovery:?}"
+    );
+}

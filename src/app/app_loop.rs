@@ -108,6 +108,7 @@ pub struct MainThreadAgent {
     command_tab: command_tab::CommandTab,
     swipe_scrub: bool,
     active_scrub: Option<scrub::ActiveScrub>,
+    last_scrub_commit: Option<(String, WorkspaceId)>,
     pause_on_builtin_display: bool,
     builtin_display: builtin_display::BuiltinDisplayPolicy,
     last_display_topology_check: Instant,
@@ -239,6 +240,7 @@ impl MainThreadAgent {
             command_tab: command_tab::CommandTab::new(init.command_tab),
             swipe_scrub: init.swipe_scrub,
             active_scrub: None,
+            last_scrub_commit: None,
             pause_on_builtin_display: init.pause_on_builtin_display,
             builtin_display,
             last_display_topology_check: Instant::now(),
@@ -364,6 +366,7 @@ impl MainThreadAgent {
                     self.cancelled.store(false, Ordering::Release);
                     self.latest_debug = Some(*debug);
                     self.bridge.publish_switcher(*switcher);
+                    self.clear_settled_scrub_commit();
                     self.refresh_switcher();
                     // Newer input routinely cancels background work; only
                     // genuine failures are worth a log line.
@@ -604,6 +607,9 @@ impl MainThreadAgent {
         }
         if let QueuedInput::Action(action) = &input {
             self.hover.note_action(action);
+            if scrub::changes_workspace(action) {
+                self.cancel_active_scrub();
+            }
         }
         self.last_activity = Instant::now();
         self.ui_dirty = true;

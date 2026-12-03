@@ -43,9 +43,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .is_some_and(|window| self.workspaces.workspace_of_any(window) == Some(workspace));
         let saved_intent = self.workspaces.focus_intent(workspace);
         if !was_focused_on_workspace && let Some(bundle_id) = &launch_bundle {
+            let allow_parked = !self.is_visible(workspace, &outputs);
             let mut pre_switch_frames = None;
-            let candidates =
-                self.live_bundle_windows_on(workspace, bundle_id, &mut pre_switch_frames);
+            let candidates = self.live_bundle_windows_on(
+                workspace,
+                bundle_id,
+                allow_parked,
+                &mut pre_switch_frames,
+            );
             if let Some(first) = candidates.first() {
                 let remembered_matches = self
                     .workspaces
@@ -96,7 +101,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Result<(), String> {
         let mut server_frames: CachedServerFrames = None;
         let live_on_workspace =
-            self.live_bundle_windows_on(workspace, bundle_id, &mut server_frames);
+            self.live_bundle_windows_on(workspace, bundle_id, false, &mut server_frames);
         if let Some(target) = live_on_workspace.first().cloned() {
             if self.bundle_holds_route(bundle_id) {
                 self.satisfy_pending_launch(bundle_id);
@@ -129,7 +134,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(());
         }
 
-        if self.bundle_has_live_window_elsewhere(workspace, bundle_id, &mut server_frames) {
+        if self.bundle_has_live_window(bundle_id, &mut server_frames) {
             return Ok(());
         }
 
@@ -219,12 +224,32 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         workspace: WorkspaceId,
         bundle_id: &str,
+        allow_parked: bool,
         server_frames: &mut CachedServerFrames,
     ) -> Vec<crate::PhysicalWindowId> {
         if self.workspaces.windows(workspace).is_empty() {
             return Vec::new();
         }
-        self.shown_focus_candidates(workspace)
+        let candidates = if allow_parked {
+            let mut windows = self.workspaces.windows(workspace);
+            let onscreen = self.backend.onscreen_window_frames();
+            windows.retain(|window| {
+                let not_set_aside = onscreen
+                    .as_ref()
+                    .is_some_and(|frames| frames.contains_key(&window.window_id))
+                    || !self.backend.confirms_set_aside(window);
+                let reachable = !self.parked.contains_key(window)
+                    || !matches!(
+                        self.backend.frame(window),
+                        Err(macos::WindowAccessError::Gone)
+                    );
+                not_set_aside && reachable
+            });
+            windows
+        } else {
+            self.shown_focus_candidates(workspace)
+        };
+        candidates
             .into_iter()
             .filter(|window| {
                 self.window_matches_bundle(window, bundle_id)
@@ -233,14 +258,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect()
     }
 
-    fn bundle_has_live_window_elsewhere(
+    fn bundle_has_live_window(
         &mut self,
-        workspace: WorkspaceId,
         bundle_id: &str,
         server_frames: &mut CachedServerFrames,
     ) -> bool {
         for other in WorkspaceId::all_slots() {
-            if other == workspace || !self.workspaces.is_enabled(other) {
+            if !self.workspaces.is_enabled(other) {
                 continue;
             }
             for window in self.workspaces.windows(other) {
@@ -253,8 +277,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let scratchpad = self.workspaces.scratchpad();
         for entry in scratchpad.entries() {
-            if entry.shown_on != Some(workspace)
-                && self.window_matches_bundle(&entry.window, bundle_id)
+            if self.window_matches_bundle(&entry.window, bundle_id)
                 && self.window_is_alive(&entry.window, server_frames)
             {
                 return true;

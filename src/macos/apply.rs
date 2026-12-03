@@ -24,6 +24,12 @@ use super::{
 };
 
 mod frame;
+
+pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
+    with_managed_window_result(id, |window| {
+        window_frame(window).ok_or(WindowAccessError::Unavailable)
+    })
+}
 mod managed;
 mod single_window;
 
@@ -88,12 +94,6 @@ pub fn apply_while(
                 })
             })
             .collect()
-    })
-}
-
-pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
-    with_managed_window_result(id, |window| {
-        window_frame(window).ok_or(WindowAccessError::Unavailable)
     })
 }
 
@@ -363,23 +363,65 @@ fn focus_single_window_once(id: &PhysicalWindowId) -> SingleWindowFocus {
         single_window_sequence(
             || process_incarnation_matches(&id.app),
             || evict_managed_app(&id.app),
+            || prepare_single_window(id),
             || single_window::activate_single_window(id.app.pid, id.window_id),
-            || raise_window_with_focus(id, true),
+            || raise_fronted_window(id),
         )
     })
 }
 
-/// Front the target process for this window alone and make that window key
-/// first, so `AXRaise` runs while the process is already frontmost in
-/// WindowServer without raising any of its other windows.
+fn prepare_single_window(id: &PhysicalWindowId) -> bool {
+    with_managed_window_result(id, |window| {
+        interpret_main_preflight(
+            set_attribute(window, "AXMain", CFBoolean::new(true)),
+            || window_frame(window).is_some(),
+        )
+    })
+    .is_ok()
+}
+
+fn interpret_main_preflight(
+    main_error: AXError,
+    has_frame: impl FnOnce() -> bool,
+) -> Result<(), WindowAccessError> {
+    match main_error {
+        AXError::Success => Ok(()),
+        AXError::InvalidUIElement => Err(WindowAccessError::Gone),
+        _ if has_frame() => Ok(()),
+        _ => Err(WindowAccessError::Unavailable),
+    }
+}
+
+fn raise_fronted_window(id: &PhysicalWindowId) -> bool {
+    with_managed_window_result(id, |window| {
+        // SAFETY: `window` is a live `AXUIElement` and `"AXRaise"` is a standard AX action.
+        let raised = unsafe { window.perform_action(&CFString::from_static_str("AXRaise")) };
+        let _: AXError = set_attribute(window, "AXFocused", CFBoolean::new(true));
+        if raised == AXError::Success {
+            Ok(())
+        } else {
+            Err(WindowAccessError::Unavailable)
+        }
+    })
+    .is_ok()
+}
+
+/// Resolve the target window and mark it `AXMain` before asking SkyLight to
+/// front the process for this window alone, so a closed or unreachable window
+/// never fronts its application; then run `AXRaise` + `AXFocused` once the
+/// process is frontmost in WindowServer without raising sibling windows.
 fn single_window_sequence(
     incarnation_matches: impl FnOnce() -> bool,
     evict_stale_app: impl FnOnce(),
+    prepare_window: impl FnOnce() -> bool,
     activate_single_window: impl FnOnce() -> bool,
     raise: impl FnOnce() -> bool,
 ) -> SingleWindowFocus {
     if !incarnation_matches() {
         evict_stale_app();
+        return SingleWindowFocus::WindowUnavailable;
+    }
+    if !prepare_window() {
         return SingleWindowFocus::WindowUnavailable;
     }
     if !activate_single_window() {
@@ -747,8 +789,8 @@ mod tests {
         WindowLookup, confirm_frontmost, enhanced_ui_on, enhanced_ui_unsupported,
         evict_managed_app, focus_sequence, focus_window_with,
         frame::{FrameWrite, WritePlan, arrived_short, frame_outcome, write_frame},
-        interpret_ax_title, keep_cached_window, keeps_failed_handle, single_window_sequence,
-        warp_sequence,
+        interpret_ax_title, interpret_main_preflight, keep_cached_window, keeps_failed_handle,
+        single_window_sequence, warp_sequence,
     };
     use crate::{AppInstanceId, PhysicalWindowId, Rect, Settings};
 
@@ -863,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn single_window_sequence_fronts_and_keys_before_raising_and_guards_stale_pids() {
+    fn single_window_sequence_preflights_window_before_skylight_and_guards_stale_pids() {
         let calls = RefCell::new(Vec::new());
         assert_eq!(
             single_window_sequence(
@@ -872,6 +914,10 @@ mod tests {
                     true
                 },
                 || calls.borrow_mut().push("evict"),
+                || {
+                    calls.borrow_mut().push("prepare");
+                    true
+                },
                 || {
                     calls.borrow_mut().push("skylight");
                     true
@@ -883,9 +929,12 @@ mod tests {
             ),
             SingleWindowFocus::Focused
         );
-        assert_eq!(*calls.borrow(), ["incarnation", "skylight", "raise"]);
+        assert_eq!(
+            *calls.borrow(),
+            ["incarnation", "prepare", "skylight", "raise"]
+        );
 
-        // Stale PID incarnation evicts the cached app without calling SkyLight or AXRaise.
+        // Stale PID incarnation evicts the cached app without preflighting, SkyLight, or AXRaise.
         calls.borrow_mut().clear();
         assert_eq!(
             single_window_sequence(
@@ -894,12 +943,33 @@ mod tests {
                     false
                 },
                 || calls.borrow_mut().push("evict"),
+                || panic!("AXMain preflight must not run for a stale PID"),
                 || panic!("SkyLight must not run for a stale PID"),
                 || panic!("AXRaise must not run for a stale PID"),
             ),
             SingleWindowFocus::WindowUnavailable
         );
         assert_eq!(*calls.borrow(), ["incarnation", "evict"]);
+
+        // Unresolvable AXUIElement aborts before SkyLight can front the process.
+        calls.borrow_mut().clear();
+        assert_eq!(
+            single_window_sequence(
+                || {
+                    calls.borrow_mut().push("incarnation");
+                    true
+                },
+                || panic!("live PID must not evict"),
+                || {
+                    calls.borrow_mut().push("prepare");
+                    false
+                },
+                || panic!("SkyLight must never run when the target AXUIElement cannot be resolved"),
+                || panic!("AXRaise must not run when the target AXUIElement cannot be resolved"),
+            ),
+            SingleWindowFocus::WindowUnavailable
+        );
+        assert_eq!(*calls.borrow(), ["incarnation", "prepare"]);
 
         // SkyLight refusal skips AXRaise so the AXFrontmost fallback raises the window once.
         calls.borrow_mut().clear();
@@ -908,6 +978,10 @@ mod tests {
                 || true,
                 || {},
                 || {
+                    calls.borrow_mut().push("prepare");
+                    true
+                },
+                || {
                     calls.borrow_mut().push("skylight");
                     false
                 },
@@ -915,12 +989,33 @@ mod tests {
             ),
             SingleWindowFocus::Unavailable
         );
-        assert_eq!(*calls.borrow(), ["skylight"]);
+        assert_eq!(*calls.borrow(), ["prepare", "skylight"]);
 
-        // Window gone during AXRaise reports WindowUnavailable.
+        // Window gone during post-SkyLight AXRaise reports WindowUnavailable.
         assert_eq!(
-            single_window_sequence(|| true, || {}, || true, || false),
+            single_window_sequence(|| true, || {}, || true, || true, || false),
             SingleWindowFocus::WindowUnavailable
+        );
+
+        assert_eq!(
+            interpret_main_preflight(AXError::Success, || {
+                panic!("frame read unnecessary when AXMain succeeds")
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            interpret_main_preflight(AXError::InvalidUIElement, || {
+                panic!("invalid element is gone immediately")
+            }),
+            Err(WindowAccessError::Gone)
+        );
+        assert_eq!(
+            interpret_main_preflight(AXError::AttributeUnsupported, || true),
+            Ok(())
+        );
+        assert_eq!(
+            interpret_main_preflight(AXError::CannotComplete, || false),
+            Err(WindowAccessError::Unavailable)
         );
     }
 

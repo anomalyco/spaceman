@@ -132,6 +132,9 @@ enum TouchState {
 pub struct ScrollSuppressor {
     fingers: Fingers,
     touch: TouchState,
+    /// `true` while an interactive HUD scrub holds fingers active (extending the
+    /// motionless touch timeout to `SCRUB_HOLD_STALE_SECONDS`).
+    scrub_hold: bool,
     /// `(lifted_at, deadline)` window suppressing inertial momentum and immediate
     /// post-lift tail after a recognized workspace swipe lifts.
     momentum_window: Option<(f64, f64)>,
@@ -154,6 +157,7 @@ impl ScrollSuppressor {
         Self {
             fingers,
             touch: TouchState::Idle,
+            scrub_hold: false,
             momentum_window: None,
             unclosed_scroll_began: false,
         }
@@ -174,6 +178,19 @@ impl ScrollSuppressor {
         }
     }
 
+    /// Marks whether an interactive HUD scrub is actively holding fingers on the trackpad.
+    pub fn set_scrub_hold(&mut self, scrub_hold: bool) {
+        self.scrub_hold = scrub_hold;
+    }
+
+    const fn active_stale_seconds(&self) -> f64 {
+        if self.scrub_hold {
+            super::SCRUB_HOLD_STALE_SECONDS
+        } else {
+            STALE_SECONDS
+        }
+    }
+
     /// Ultra-fast `O(1)` check: `false` during all idle, two-finger, or disqualified
     /// states so `ScrollWheel` callbacks can return before reading any event fields.
     #[must_use]
@@ -184,6 +201,7 @@ impl ScrollSuppressor {
     /// Immediately fails open, clearing both active touch and momentum suppression.
     pub fn reset(&mut self) {
         self.touch = TouchState::Idle;
+        self.scrub_hold = false;
         self.momentum_window = None;
         self.unclosed_scroll_began = false;
     }
@@ -209,8 +227,14 @@ impl ScrollSuppressor {
     /// Keeps the active touch timestamp fresh when `TouchFilter` skips a partial report,
     /// tolerating minor cross-stream timestamp skew up to `POST_LIFT_TAIL_SECONDS`.
     pub fn hold(&mut self, at: f64) {
+        let active_limit = self.active_stale_seconds();
         match &mut self.touch {
-            TouchState::Active { last_at, .. } | TouchState::Spent { last_at }
+            TouchState::Active { last_at, .. }
+                if at + POST_LIFT_TAIL_SECONDS >= *last_at && at - *last_at <= active_limit =>
+            {
+                *last_at = last_at.max(at);
+            }
+            TouchState::Spent { last_at }
                 if at + POST_LIFT_TAIL_SECONDS >= *last_at && at - *last_at <= STALE_SECONDS =>
             {
                 *last_at = last_at.max(at);
@@ -223,16 +247,18 @@ impl ScrollSuppressor {
     }
 
     fn expire_stale(&mut self, at: f64) {
+        let active_limit = self.active_stale_seconds();
         if let TouchState::Active {
             last_at,
             peeling_since,
             ..
         } = self.touch
         {
-            let fresh = at + POST_LIFT_TAIL_SECONDS >= last_at && at - last_at <= STALE_SECONDS;
+            let fresh = at + POST_LIFT_TAIL_SECONDS >= last_at && at - last_at <= active_limit;
             let peel_expired = peeling_since.is_some_and(|since| at - since > PEEL_MAX_SECONDS);
             if !fresh || peel_expired {
                 self.touch = TouchState::Idle;
+                self.scrub_hold = false;
                 self.unclosed_scroll_began = false;
                 if peel_expired {
                     self.momentum_window = None;
@@ -254,8 +280,10 @@ impl ScrollSuppressor {
     }
 
     /// Arms the bounded peel-off grace or post-lift momentum tail when an interactive
-    /// scrub commits on release after a motionless pause longer than `STALE_SECONDS`.
+    /// scrub finishes on finger release or peel-off (including after a motionless pause
+    /// longer than `STALE_SECONDS` or at `target_offset == 0`).
     pub fn note_scrub_committed(&mut self, at: f64, touches: &[(f64, f64)]) {
+        self.scrub_hold = false;
         if touches.is_empty() {
             self.touch = TouchState::Idle;
             self.momentum_window = Some((at, at + MOMENTUM_DEADLINE_SECONDS));
@@ -286,6 +314,7 @@ impl ScrollSuppressor {
                 self.unclosed_scroll_began = false;
             }
             self.touch = TouchState::Idle;
+            self.scrub_hold = false;
             return;
         }
 

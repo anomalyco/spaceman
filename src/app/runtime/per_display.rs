@@ -241,10 +241,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !self.config.per_display_workspaces() || target.pool() != Some(0) {
             return target;
         }
-        if let Some(selector) = self.config.configured_monitor(target) {
-            let display = outputs.resolve(selector);
-            return self.workspace_for_display(target, &display.id, outputs);
-        }
         if let Some(choice) = self.focus.empty_choice()
             && let Some(resolved) = visible.iter().find(|r| r.workspace == choice.workspace)
         {
