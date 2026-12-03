@@ -139,15 +139,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// #746: minimizing (`⌘M`) or hiding (`⌘H`) the previously focused window
     /// on a visible workspace can make macOS hand focus to a parked sibling of
-    /// the same app on a hidden workspace. Guard that departure so focus-follow
-    /// keeps the display on the current workspace and focuses another visible
-    /// window there when one is available.
+    /// the same app on a hidden workspace; so can closing it (#876), which the
+    /// window server proves by no longer listing it (no snapshot proves
+    /// nothing closed). Guard that departure so focus-follow keeps the display
+    /// on the current workspace and focuses another visible window there when
+    /// one is available.
     pub(in crate::app) fn guard_set_aside_sibling_focus(
         &mut self,
         focused: Option<&crate::PhysicalWindowId>,
         frontmost: Option<&AppInstanceId>,
         focus_workspace: WorkspaceId,
         visible: &[ResolvedWorkspace],
+        server_snapshot: Option<&HashMap<u32, crate::Rect>>,
     ) -> bool {
         let Some(previous) = self.focus.mru().front().cloned() else {
             return false;
@@ -159,14 +162,23 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             || frontmost != Some(&previous.window.app)
             || focused == Some(&previous.window)
             || self.parked.contains_key(&previous.window)
-            || !self.backend.confirms_set_aside(&previous.window)
         {
             return false;
         }
-        self.note_set_aside_app(&previous.window.app);
+        let closed =
+            server_snapshot.is_some_and(|frames| !frames.contains_key(&previous.window.window_id));
+        if !closed && !self.backend.confirms_set_aside(&previous.window) {
+            return false;
+        }
+        // A closed window comes back from no unhide, so only a set-aside one
+        // marks its app for the unhide grace.
+        if !closed {
+            self.note_set_aside_app(&previous.window.app);
+        }
         log_event!(
-            "focus follow: {:?} was set aside on workspace {}; holding {:?} on workspace {}",
+            "focus follow: {:?} was {} on workspace {}; holding {:?} on workspace {}",
             previous.window,
+            if closed { "closed" } else { "set aside" },
             previous.workspace,
             focused,
             focus_workspace

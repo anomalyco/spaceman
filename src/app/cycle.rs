@@ -189,6 +189,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 frontmost.as_ref(),
                 workspace,
                 &visible,
+                server_snapshot.as_ref(),
             )
         {
             suppressed = true;
