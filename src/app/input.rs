@@ -202,6 +202,15 @@ impl InputQueue {
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
+
+    pub(super) fn has_select_workspace(&self, target: crate::WorkspaceId) -> bool {
+        self.0.iter().any(|item| {
+            matches!(
+                item,
+                QueuedInput::Action(WorkerAction::SelectWorkspace(ws)) if *ws == target
+            )
+        })
+    }
 }
 
 #[derive(Default)]

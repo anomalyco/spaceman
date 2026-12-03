@@ -494,16 +494,6 @@ impl Config {
         self.settings.per_display_workspaces
     }
 
-    /// Explicit `[[workspaces]]` monitor assignment configured for `workspace`, if any.
-    #[must_use]
-    pub fn configured_monitor(&self, workspace: WorkspaceId) -> Option<&DisplaySelector> {
-        let workspace = workspace.canonical();
-        self.workspace_monitors
-            .iter()
-            .find(|(id, _)| *id == workspace)
-            .map(|(_, selector)| selector)
-    }
-
     /// How many fingers the workspace swipe takes: `settings.trackpad_swipe_fingers`
     /// (default: three; legacy `[labs] four_finger_swipe = true` still resolves to four
     /// when `trackpad_swipe_fingers` is unset). Swipes with the other count are left to macOS.
@@ -577,6 +567,14 @@ impl Config {
         self.matching_rule(bundle_id, window).is_some_and(|rule| {
             matches!(rule.action, WindowDisposition::Route(_))
                 && (rule.matcher.matches_titles() || rule.every_window)
+        })
+    }
+
+    /// Whether `window` matched a title-specific `route` rule rather than a bundle-level one.
+    #[must_use]
+    pub fn matches_title_route(&self, bundle_id: &str, window: &ObservedWindow) -> bool {
+        self.matching_rule(bundle_id, window).is_some_and(|rule| {
+            matches!(rule.action, WindowDisposition::Route(_)) && rule.matcher.matches_titles()
         })
     }
 

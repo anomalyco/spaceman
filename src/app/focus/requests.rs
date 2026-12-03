@@ -184,14 +184,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .find(|candidate| {
                 candidates.contains(candidate)
                     && *candidate != previous.window
-                    && !self.parked.contains_key(candidate)
                     && !self.backend.confirms_set_aside(candidate)
             })
             .or_else(|| {
                 candidates.into_iter().find(|candidate| {
-                    *candidate != previous.window
-                        && !self.parked.contains_key(candidate)
-                        && !self.backend.confirms_set_aside(candidate)
+                    *candidate != previous.window && !self.backend.confirms_set_aside(candidate)
                 })
             });
         if let Some(target) = fallback {

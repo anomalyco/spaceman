@@ -361,9 +361,20 @@ impl TouchFilter {
 
     /// Returns the touches to act on, or `None` to skip a partial report.
     pub fn report(&mut self, at: f64, report: TouchReport<'_>) -> Option<AcceptedTouches> {
+        self.report_with_stale(at, report, STALE_SECONDS)
+    }
+
+    /// Like [`Self::report`], using `stale_seconds` as the maximum gap before forgetting
+    /// prior contacts (extended to [`SCRUB_HOLD_STALE_SECONDS`] during an active HUD scrub).
+    pub(crate) fn report_with_stale(
+        &mut self,
+        at: f64,
+        report: TouchReport<'_>,
+        stale_seconds: f64,
+    ) -> Option<AcceptedTouches> {
         if self
             .last_report
-            .is_some_and(|last| at - last > STALE_SECONDS)
+            .is_some_and(|last| at - last > stale_seconds)
         {
             self.count = 0;
             self.identities.clear();

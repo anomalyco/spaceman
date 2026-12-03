@@ -660,3 +660,334 @@ launch = "com.tinyspeck.slackmacgap"
         "switch must focus Slack directly without focusing Notes float first"
     );
 }
+
+#[test]
+fn set_aside_float_and_unreachable_parked_float_do_not_focus_or_relaunch_on_switch() {
+    let cfg = Config::parse(
+        r#"
+version = 1
+[labs]
+scratchpad = true
+[[rules]]
+bundle_id = "com.tinyspeck.slackmacgap"
+action = "float"
+[[workspaces]]
+workspace = 2
+launch = "com.tinyspeck.slackmacgap"
+"#,
+    )
+    .unwrap();
+
+    // 1. #496: minimized set-aside float on workspace 2 (parked while workspace 2 was away)
+    //    must neither be focused nor unminimized via open(1) when switching to workspace 2.
+    let editor = app_window(10, 10);
+    let notes = app_window(20, 20);
+    let minimized_slack = app_window(30, 30);
+    let mut backend = FakeBackend {
+        focused: Some(editor.clone()),
+        frontmost: Some(editor.app.clone()),
+        ..FakeBackend::default()
+    };
+    for (idx, win) in [&editor, &notes, &minimized_slack].into_iter().enumerate() {
+        let rect = frame(50 + idx as i32 * 220);
+        backend.frames.insert(win.clone(), rect);
+        backend.server_frames.insert(win.clone(), rect);
+    }
+    backend.set_aside.insert(minimized_slack.clone());
+    backend.ordered_out.insert(minimized_slack.window_id);
+    let mut rt = runtime_with_config(backend, cfg.clone());
+    rt.memory
+        .bundles
+        .insert(editor.app.clone(), "com.apple.dt.Xcode".into());
+    rt.memory
+        .bundles
+        .insert(notes.app.clone(), "com.apple.Notes".into());
+    rt.memory.bundles.insert(
+        minimized_slack.app.clone(),
+        "com.tinyspeck.slackmacgap".into(),
+    );
+    bind(&mut rt, WorkspaceId::ONE, &editor);
+    bind(&mut rt, WorkspaceId::TWO, &notes);
+    rt.workspaces
+        .own_floating(minimized_slack.clone(), WorkspaceId::TWO);
+    assert!(rt.mark_parked(minimized_slack.clone(), frame(490)));
+
+    rt.backend.calls.clear();
+    press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+    assert!(
+        launch_calls(&rt).is_empty(),
+        "minimized float on workspace 2 must suppress open -b so it stays minimized in the Dock"
+    );
+    assert!(
+        !rt.backend
+            .calls
+            .contains(&BackendCall::Focus(minimized_slack.clone()))
+    );
+    assert_eq!(rt.workspaces.preferred_float_focus(WorkspaceId::TWO), None);
+    assert_eq!(rt.backend.focused, Some(notes.clone()));
+
+    // Shown Scratchpad window that was minimized on workspace 2 also suppresses open -b.
+    let mut sp_rt = runtime_with_config(FakeBackend::default(), cfg.clone());
+    let sp_slack = app_window(35, 350);
+    sp_rt.backend.frames.insert(sp_slack.clone(), frame(120));
+    sp_rt
+        .backend
+        .server_frames
+        .insert(sp_slack.clone(), frame(120));
+    sp_rt
+        .memory
+        .bundles
+        .insert(sp_slack.app.clone(), "com.tinyspeck.slackmacgap".into());
+    sp_rt
+        .workspaces
+        .own_floating(sp_slack.clone(), WorkspaceId::TWO);
+    press(&mut sp_rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+    sp_rt.backend.focused = Some(sp_slack.clone());
+    press(
+        &mut sp_rt,
+        WorkerAction::Scratchpad(crate::scratchpad::ScratchpadCommand::Mark),
+    );
+    press(
+        &mut sp_rt,
+        WorkerAction::Scratchpad(crate::scratchpad::ScratchpadCommand::Toggle),
+    );
+    assert_eq!(
+        sp_rt
+            .workspaces
+            .scratchpad()
+            .entry(&sp_slack)
+            .unwrap()
+            .shown_on,
+        Some(WorkspaceId::TWO)
+    );
+    sp_rt.backend.set_aside.insert(sp_slack.clone());
+    sp_rt.backend.ordered_out.insert(sp_slack.window_id);
+    sp_rt.backend.focused = None;
+    sp_rt.backend.calls.clear();
+    press(&mut sp_rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+    assert!(launch_calls(&sp_rt).is_empty());
+    assert!(!sp_rt.backend.calls.contains(&BackendCall::Focus(sp_slack)));
+
+    // 2. #846: unreachable parked float (listed in server_frames, Gone in AX) is skipped
+    //    without being focused, remembered as focused, or relaunched.
+    let stuck_slack = app_window(40, 400);
+    let normal = frame(260);
+    let mut stuck_backend = FakeBackend {
+        focused: Some(editor.clone()),
+        frontmost: Some(editor.app.clone()),
+        ..FakeBackend::default()
+    };
+    for (idx, win) in [&editor, &notes].into_iter().enumerate() {
+        let rect = frame(50 + idx as i32 * 220);
+        stuck_backend.frames.insert(win.clone(), rect);
+        stuck_backend.server_frames.insert(win.clone(), rect);
+    }
+    stuck_backend
+        .server_frames
+        .insert(stuck_slack.clone(), main_parked_frame(normal));
+    let mut stuck_rt = runtime_with_config(stuck_backend, cfg);
+    stuck_rt
+        .memory
+        .bundles
+        .insert(editor.app.clone(), "com.apple.dt.Xcode".into());
+    stuck_rt
+        .memory
+        .bundles
+        .insert(notes.app.clone(), "com.apple.Notes".into());
+    stuck_rt
+        .memory
+        .bundles
+        .insert(stuck_slack.app.clone(), "com.tinyspeck.slackmacgap".into());
+    bind(&mut stuck_rt, WorkspaceId::ONE, &editor);
+    bind(&mut stuck_rt, WorkspaceId::TWO, &notes);
+    stuck_rt
+        .workspaces
+        .own_floating(stuck_slack.clone(), WorkspaceId::TWO);
+    stuck_rt
+        .workspaces
+        .remember_focus(WorkspaceId::TWO, &stuck_slack);
+    assert!(stuck_rt.mark_parked(stuck_slack.clone(), normal));
+
+    stuck_rt.backend.calls.clear();
+    press(
+        &mut stuck_rt,
+        WorkerAction::SwitchWorkspace(WorkspaceId::TWO),
+    );
+    assert_eq!(
+        stuck_rt.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::TWO)
+    );
+    assert!(stuck_rt.parked.contains_key(&stuck_slack));
+    assert!(launch_calls(&stuck_rt).is_empty());
+    assert!(
+        !stuck_rt
+            .backend
+            .calls
+            .contains(&BackendCall::Focus(stuck_slack.clone()))
+    );
+    assert_eq!(stuck_rt.backend.focused, Some(notes.clone()));
+
+    // Pressing ⌥2 again while workspace 2 is already visible and focus is unmanaged still
+    // avoids focusing the unreachable parked float.
+    stuck_rt.backend.focused = None;
+    stuck_rt.backend.calls.clear();
+    press(
+        &mut stuck_rt,
+        WorkerAction::SwitchWorkspace(WorkspaceId::TWO),
+    );
+    assert!(launch_calls(&stuck_rt).is_empty());
+    assert!(
+        !stuck_rt
+            .backend
+            .calls
+            .contains(&BackendCall::Focus(stuck_slack))
+    );
+    assert_eq!(stuck_rt.backend.focused, Some(notes));
+}
+
+#[test]
+fn active_launch_wins_over_bundle_route_while_preserving_management_and_ignore() {
+    // 1. Tiled app with bundle-level `route = 3` (`windows = "all"`) + title `ignore` rule:
+    //    launching from workspace 2 sends the initial non-ignored window to workspace 2,
+    //    keeps ignored popups ignored, and lets subsequent windows follow `route = 3`.
+    let config = Config::parse(
+        r#"
+version = 1
+[[rules]]
+bundle_id = "com.tinyspeck.slackmacgap"
+title = "Auth Helper"
+action = "ignore"
+[[rules]]
+bundle_id = "com.tinyspeck.slackmacgap"
+action = "route"
+workspace = 3
+windows = "all"
+[[workspaces]]
+workspace = 2
+launch = "com.tinyspeck.slackmacgap"
+"#,
+    )
+    .unwrap();
+    let mut rt = runtime_with_config(FakeBackend::default(), config);
+    press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+    press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::ONE));
+    assert_eq!(launch_calls(&rt), vec!["com.tinyspeck.slackmacgap"]);
+
+    let ignored = app_window(70, 700);
+    let ignored_rect = frame(80);
+    rt.backend.frames.insert(ignored.clone(), ignored_rect);
+    rt.backend
+        .server_frames
+        .insert(ignored.clone(), ignored_rect);
+    rt.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: ignored.app.clone(),
+                bundle_id: "com.tinyspeck.slackmacgap".into(),
+            },
+            focused: Some(ignored.clone()),
+            windows: vec![crate::ObservedWindow {
+                id: ignored.clone(),
+                frame: ignored_rect,
+                resizable: true,
+                title: Some("Auth Helper".into()),
+                document: None,
+            }],
+        }],
+    });
+    observe_cycle(&mut rt);
+    assert_eq!(rt.workspaces.workspace_of_any(&ignored), None);
+    assert_eq!(
+        rt.pending_launch_workspace("com.tinyspeck.slackmacgap"),
+        Some(WorkspaceId::TWO)
+    );
+
+    let main_win = app_window(70, 701);
+    let main_rect = frame(140);
+    rt.backend.frames.insert(main_win.clone(), main_rect);
+    rt.backend.server_frames.insert(main_win.clone(), main_rect);
+    rt.backend.observation = Some(observation_for(
+        "com.tinyspeck.slackmacgap",
+        &main_win,
+        main_rect,
+    ));
+    observe_cycle(&mut rt);
+    assert_eq!(
+        rt.workspaces.workspace_of(&main_win),
+        Some(WorkspaceId::TWO),
+        "initial window from workspace 2 launch must route to 2 over bundle route = 3"
+    );
+    assert_eq!(
+        rt.pending_launch_workspace("com.tinyspeck.slackmacgap"),
+        None
+    );
+
+    let second_win = app_window(70, 702);
+    let second_rect = frame(220);
+    rt.backend.frames.insert(second_win.clone(), second_rect);
+    rt.backend
+        .server_frames
+        .insert(second_win.clone(), second_rect);
+    rt.backend.observation = Some(observation_for_windows(
+        "com.tinyspeck.slackmacgap",
+        &second_win,
+        &[(second_win.clone(), second_rect)],
+    ));
+    observe_cycle(&mut rt);
+    assert_eq!(
+        rt.workspaces.workspace_of(&second_win),
+        Some(WorkspaceId::THREE),
+        "once launch is satisfied, subsequent windows follow the bundle route rule"
+    );
+
+    // 2. Built-in float (`com.apple.Stickies`) with bundle-level `route = 3` keeps Float
+    //    management while routing its launched initial window to workspace 2.
+    let stickies_cfg = Config::parse(
+        r#"
+version = 1
+[[rules]]
+bundle_id = "com.apple.Stickies"
+action = "route"
+workspace = 3
+[[workspaces]]
+workspace = 2
+launch = "com.apple.Stickies"
+"#,
+    )
+    .unwrap();
+    let mut stickies_rt = runtime_with_config(FakeBackend::default(), stickies_cfg);
+    press(
+        &mut stickies_rt,
+        WorkerAction::SwitchWorkspace(WorkspaceId::TWO),
+    );
+    press(
+        &mut stickies_rt,
+        WorkerAction::SwitchWorkspace(WorkspaceId::ONE),
+    );
+    let stickies = app_window(71, 710);
+    let stickies_rect = frame(160);
+    stickies_rt
+        .backend
+        .frames
+        .insert(stickies.clone(), stickies_rect);
+    stickies_rt
+        .backend
+        .server_frames
+        .insert(stickies.clone(), stickies_rect);
+    stickies_rt.backend.observation = Some(observation_for(
+        "com.apple.Stickies",
+        &stickies,
+        stickies_rect,
+    ));
+    observe_cycle(&mut stickies_rt);
+    assert_eq!(
+        stickies_rt.workspaces.floating_workspace_of(&stickies),
+        Some(WorkspaceId::TWO)
+    );
+    assert_eq!(
+        stickies_rt.pending_launch_workspace("com.apple.Stickies"),
+        None
+    );
+}

@@ -173,13 +173,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if scoped_observation.mouse_down || !self.space_slide_just_settled() {
             return None;
         }
+        let (server_frames, onscreen_frames) = (server_frames?, onscreen_frames?);
         let key = (resolved.workspace, resolved.display_id.clone());
         let provisional = self
             .space_transition
             .departed_layouts
             .provisional
             .remove(&key);
-        let (server_frames, onscreen_frames) = (server_frames?, onscreen_frames?);
         let observed_here = complete_windows(scoped_observation);
         if let Some(departure) = self.capture_settled_departure(
             resolved,
@@ -192,19 +192,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Some(departure);
         }
         // A mid-swipe cycle tiled the returning windows beside these tiles
-        // before the hold started, so the engine no longer holds the departing
-        // layout alone; commit the one saved right before that cycle (#845).
+        // (or retired them early) before the hold started, so the engine no
+        // longer holds the departing layout alone; commit the one saved right
+        // before that cycle (#845).
         let snapshot = provisional?;
-        let bound: HashSet<_> = self
-            .workspaces
-            .engine(resolved.workspace)
-            .bound_windows()
-            .into_iter()
-            .collect();
-        if !snapshot.windows.is_subset(&bound) {
+        let now = self.backend.now();
+        if now >= snapshot.saved_at + PROVISIONAL_FRESH {
             return None;
         }
         if !snapshot.windows.iter().all(|window| {
+            eligible_for_workspace(&self.workspaces, window, resolved.workspace)
+                && !self.parked.contains_key(window)
+        }) {
+            return None;
+        }
+        if snapshot.windows.iter().all(|window| {
             self.departed_off_screen(
                 window,
                 scoped_observation,
@@ -213,25 +215,33 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 onscreen_frames,
             )
         }) {
-            // Another mid-swipe cycle still sees the departing tiles; the
-            // engine is already mixed, so this save cannot be redone. Keep it
-            // for the pass that sees them leave (#848).
+            log_event!(
+                "space slide: workspace {} on {} saved departing layout from before a mid-swipe cycle",
+                resolved.workspace,
+                resolved.display_id
+            );
+            return Some(PendingSpaceDeparture {
+                workspace: resolved.workspace,
+                display_id: resolved.display_id.clone(),
+                snapshot,
+            });
+        }
+        // Another mid-swipe cycle still sees the departing tiles; the engine
+        // is already mixed, so this save cannot be redone. Keep it while those
+        // tiles stay bound and fresh for the pass that sees them leave (#848).
+        let bound: HashSet<_> = self
+            .workspaces
+            .engine(resolved.workspace)
+            .bound_windows()
+            .into_iter()
+            .collect();
+        if snapshot.windows.is_subset(&bound) {
             self.space_transition
                 .departed_layouts
                 .provisional
                 .insert(key, snapshot);
-            return None;
         }
-        log_event!(
-            "space slide: workspace {} on {} saved departing layout from before a mid-swipe cycle",
-            resolved.workspace,
-            resolved.display_id
-        );
-        Some(PendingSpaceDeparture {
-            workspace: resolved.workspace,
-            display_id: resolved.display_id.clone(),
-            snapshot,
-        })
+        None
     }
 
     /// Whether `window`, a tile of the desktop just left, is now off screen on

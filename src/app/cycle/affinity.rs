@@ -246,7 +246,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         home: Some(target),
                     },
                 );
-                let rules = self.config.patch(&app.bundle_id, window).over(launch_patch);
+                let config_patch = self.config.patch(&app.bundle_id, window);
+                let launch_overrides_home = (!app_owns_window
+                    || (!config_patch.floats() && !app_owns_tiled))
+                    && !config_patch.is_ignored()
+                    && !self.config.matches_title_route(&app.bundle_id, window);
+                let rules = if launch_overrides_home {
+                    launch_patch.over(config_patch)
+                } else {
+                    config_patch.over(launch_patch)
+                };
                 let patch = rules.over(DispositionPatch::traits(window.resizable, tiled));
                 if patch.is_ignored() {
                     if let Some(owner) = self.workspaces.workspace_of_any(&window.id) {
@@ -448,8 +457,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     app_owns_tiled = true;
                     FrozenWindowAffinity::ExplicitRoute(target)
                 } else if let Some(raw_target) = patch.home {
-                    let target =
-                        self.resolve_route_workspace(raw_target, window.frame, visible, outputs);
+                    let target = if self.config.per_display_workspaces()
+                        && raw_target.pool() == Some(0)
+                        && let Some(recalled_ws) = recalled
+                            .as_ref()
+                            .map(|placement| placement.workspace)
+                            .filter(|&ws| {
+                                ws.canonical() == raw_target
+                                    && self.workspaces.is_enabled(ws)
+                                    && self.scope.manages_selector(self.workspaces.assignment(ws))
+                            }) {
+                        recalled_ws
+                    } else {
+                        self.resolve_route_workspace(raw_target, window.frame, visible, outputs)
+                    };
                     if !self
                         .scope
                         .manages_selector(self.workspaces.assignment(target))

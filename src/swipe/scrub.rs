@@ -202,6 +202,18 @@ impl ScrubTracker {
         touches: &[(f64, f64)],
         lifted: bool,
     ) -> Option<ScrubEvent> {
+        self.frame_outcome(at, touches, lifted).0
+    }
+
+    /// Like [`Self::frame_with_lift`], also reporting whether an engaged scrub ended via
+    /// finger release or peel-off (even when `target_offset == 0`), as opposed to a
+    /// stale timeout, extra contact, or lost lift.
+    pub(crate) fn frame_outcome(
+        &mut self,
+        at: f64,
+        touches: &[(f64, f64)],
+        lifted: bool,
+    ) -> (Option<ScrubEvent>, bool) {
         let elapsed = self.last_frame.map(|last| at - last);
         let stale_short = elapsed.is_some_and(|dt| !(0.0..=STALE_SECONDS).contains(&dt));
         let stale_scrub = elapsed.is_some_and(|dt| !(0.0..=SCRUB_HOLD_STALE_SECONDS).contains(&dt));
@@ -214,11 +226,11 @@ impl ScrubTracker {
         {
             if stale_scrub {
                 self.state = State::Ready;
-                return Some(ScrubEvent::Cancel);
+                return (Some(ScrubEvent::Cancel), false);
             }
             if touches.is_empty() {
                 self.state = State::Ready;
-                return Some(Self::finish(target_offset));
+                return (Some(Self::finish(target_offset)), true);
             }
             let expected = self.expected_count();
             if touches.len() < expected {
@@ -229,16 +241,16 @@ impl ScrubTracker {
                 // exceeded STALE_SECONDS, treat it as a fresh gesture after a lost lift and
                 // fail safe with Cancel.
                 self.state = State::Spent;
-                return Some(if lifted || !stale_short {
-                    Self::finish(target_offset)
+                return if lifted || !stale_short {
+                    (Some(Self::finish(target_offset)), true)
                 } else {
-                    ScrubEvent::Cancel
-                });
+                    (Some(ScrubEvent::Cancel), false)
+                };
             }
             if touches.len() > expected {
                 // Extra contact (4th finger in 3-finger mode, or palm): cancel safely.
                 self.state = State::Spent;
-                return Some(ScrubEvent::Cancel);
+                return (Some(ScrubEvent::Cancel), false);
             }
             let (x, _) = centroid(touches);
             let progress = -(x - start_x) / self.step_distance();
@@ -247,10 +259,13 @@ impl ScrubTracker {
                 start_x,
                 target_offset: next_offset,
             };
-            return Some(ScrubEvent::Update {
-                progress: progress as f32,
-                target_offset: next_offset,
-            });
+            return (
+                Some(ScrubEvent::Update {
+                    progress: progress as f32,
+                    target_offset: next_offset,
+                }),
+                false,
+            );
         }
 
         if stale_short {
@@ -258,18 +273,18 @@ impl ScrubTracker {
         }
         if touches.is_empty() {
             self.state = State::Ready;
-            return None;
+            return (None, false);
         }
         if touches.len() > MAX_FINGERS {
             self.state = State::Spent;
-            return None;
+            return (None, false);
         }
         if self.state == State::Spent {
-            return None;
+            return (None, false);
         }
         let Some(fingers) = Fingers::of(touches.len()) else {
             self.state = State::Ready;
-            return None;
+            return (None, false);
         };
         if fingers != self.fingers {
             match (self.fingers, fingers, self.state) {
@@ -281,7 +296,7 @@ impl ScrubTracker {
                     self.state = State::Ready;
                 }
             }
-            return None;
+            return (None, false);
         }
 
         let (x, y) = centroid(touches);
@@ -292,17 +307,17 @@ impl ScrubTracker {
                     start_x: x,
                     start_y: y,
                 };
-                return None;
+                return (None, false);
             }
         };
         let dx = x - start_x;
         let dy = y - start_y;
         if dy.abs() >= SCRUB_ENGAGE_DISTANCE && dy.abs() > dx.abs() {
             self.state = State::Spent;
-            return None;
+            return (None, false);
         }
         if dx.abs() < SCRUB_ENGAGE_DISTANCE || dx.abs() < DOMINANCE * dy.abs() {
-            return None;
+            return (None, false);
         }
         let progress = -dx / self.step_distance();
         let target_offset = Self::nearest_offset(progress);
@@ -310,9 +325,12 @@ impl ScrubTracker {
             start_x,
             target_offset,
         };
-        Some(ScrubEvent::Update {
-            progress: progress as f32,
-            target_offset,
-        })
+        (
+            Some(ScrubEvent::Update {
+                progress: progress as f32,
+                target_offset,
+            }),
+            false,
+        )
     }
 }
