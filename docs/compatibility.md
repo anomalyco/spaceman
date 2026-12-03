@@ -32,15 +32,21 @@ app tile in that list, so the setup guide asks for a click on the Privacy & Secu
 the list's `+` button instead.
 
 Spaceman observes normal-level (`kCGWindowLayer = 0`) Accessibility elements with role `AXWindow`
-and subrole `AXStandardWindow` that are on screen, not minimized, not in native fullscreen, centered
-on an attached display, and expose a settable position. Standard windows with a fullscreen button
-(or borderless regular-app windows without close/fullscreen buttons, such as Ghostty with
+and subrole `AXStandardWindow`, `AXDialog`, `AXSystemDialog`, `AXFloatingWindow`, or
+`AXSystemFloatingWindow` that are on screen, not minimized, not in native fullscreen, centered on
+an attached display, and expose a settable position (for the dialog and floating subroles, only when
+they expose an enabled close button, a regular-app fullscreen button, or modal/Open-Save/Cancel/default
+dialog controls, so transient buttonless completion popups, screen-share pills, and search bars such
+as Emacs child frames and Xcode's Open Quickly remain ignored). Standard windows with a fullscreen
+button (or borderless regular-app windows without close/fullscreen buttons, such as Ghostty with
 `window-decoration = false`) and a settable size can tile. A regular application's fullscreen button
-may be disabled (as while a window shows a sheet), and a window without one tiles when its zoom
-button is enabled: SwiftUI and scene-based windows such as FaceTime, Phone, News, Podcasts, Games,
-Shortcuts, System Settings and Finder's Get Info expose no fullscreen button. Windows that keep
-their own aspect ratio (FaceTime) fill their tile along one side and leave the rest of it empty.
-Modal windows, AppKit Open/Save file panels (`AXIdentifier` `open-panel` / `save-panel`),
+may be disabled (as while a window shows a sheet), and a standard window without one tiles when its
+zoom button is enabled: SwiftUI and scene-based windows such as FaceTime, Phone, News, Podcasts,
+Games, Shortcuts, System Settings and Finder's Get Info expose no fullscreen button. Windows that
+keep their own aspect ratio (FaceTime) fill their tile along one side and leave the rest of it empty.
+Windows with a dialog or floating subrole (`AXDialog`, `AXSystemDialog`, `AXFloatingWindow`,
+`AXSystemFloatingWindow` — such as Little Ardia, Arc's Little Arc, Settings windows, and inspectors),
+modal windows, AppKit Open/Save file panels (`AXIdentifier` `open-panel` / `save-panel`),
 windows exposing a cancel button (`AXCancelButton`), buttonless windows exposing a default button
 (`AXDefaultButton`), Chromium popup and extension pop-out windows (which expose a native title-bar
 label via `AXTitleUIElement`, unlike tabbed browser, PWA, or `devtools://` windows), standard
@@ -51,11 +57,13 @@ windows, and windows matched by a `float` rule retain their frame but park and r
 logical workspace. Under a bundle-level `route` rule, an application's first window floats on the
 routed workspace even when it is one of these (a splash, or an Open/Save panel shown before any other
 window), and is parked there if that workspace is hidden (see
-[Configuration](configuration.md#current-schema)). A `tile` rule tiles any of them, though a window that cannot resize keeps its own
-size inside its tile. Always-on-top overlays at non-zero window layers (`kCGWindowLayer != 0`, such
-as popped-out Slack Huddles and Picture-in-Picture windows), buttonless accessory-application
-windows, utility panels, dialogs with other subroles, and applications with incomplete or unusual
-Accessibility implementations remain global and are ignored so Spaceman never fights their bounds.
+[Configuration](configuration.md#current-schema)). A `tile` rule tiles any of them, placing a window that refuses or resets resize at its
+tile's origin at its own size. Always-on-top overlays at non-zero window layers (`kCGWindowLayer != 0`,
+such as popped-out Slack Huddles and Picture-in-Picture windows), `AXUnknown` popups (such as
+anchored browser toolbar popups, Find-in-Page bars, and tooltips), sheets (`AXSheet`), popovers
+(`AXPopover`),
+buttonless accessory-application windows, and applications with incomplete or unusual Accessibility
+implementations remain global and are ignored so Spaceman never fights their bounds.
 
 Some applications reposition their own windows. If a parked window reappears on screen while its
 application is frontmost, the user summoned it: the stale recovery frame is discarded and the window —
