@@ -54,6 +54,8 @@ pub(in crate::app) struct DepartedSpaces {
     /// The departing tiles' layout saved by a mid-swipe cycle right before it
     /// tiled them beside the returning windows (#845).
     provisional: HashMap<(WorkspaceId, String), DepartedSpaceSnapshot>,
+    /// Tile positions of windows released for native fullscreen (#874).
+    pub(super) fullscreen_tiles: super::fullscreen_return::FullscreenTiles,
 }
 
 pub(in crate::app) struct PendingSpaceDeparture {
@@ -80,11 +82,13 @@ impl DepartedSpaces {
     pub(in crate::app) fn clear(&mut self) {
         self.by_target.clear();
         self.provisional.clear();
+        self.fullscreen_tiles.clear();
     }
 
     pub(in crate::app) fn forget_workspace(&mut self, workspace: WorkspaceId) {
         self.by_target.retain(|(ws, _), _| *ws != workspace);
         self.provisional.retain(|(ws, _), _| *ws != workspace);
+        self.fullscreen_tiles.forget_workspace(workspace);
     }
 
     pub(in crate::app) fn forget_window(&mut self, window: &crate::PhysicalWindowId) {
@@ -94,6 +98,7 @@ impl DepartedSpaces {
         });
         self.provisional
             .retain(|_, snapshot| !snapshot.windows.contains(window));
+        self.fullscreen_tiles.forget_window(window);
     }
 
     pub(in crate::app) fn note_displays_changed(&mut self, outputs: &macos::DisplayOutputs) {

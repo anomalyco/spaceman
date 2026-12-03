@@ -1,6 +1,7 @@
 mod affinity;
 mod deck;
 mod float_tab;
+mod fullscreen_return;
 mod hidden_tab;
 mod moved_tab;
 mod omission;
@@ -517,6 +518,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .map(|(window, _)| window.clone())
             .collect();
         let fullscreen_before = self.fullscreen_tiles_before(workspace);
+        let fullscreen_positions = self.native_fullscreen_positions(workspace, &scoped_observation);
         let departing_space = self.capture_departing_space(
             resolved,
             &scoped_observation,
@@ -551,10 +553,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 })
                 .flatten()
                 .filter_map(|window| {
-                    let recalled = self.memory.recalled(&window.id)?;
-                    (recalled.workspace == workspace && !recalled.floating)
-                        .then(|| Some((window.id.clone(), recalled.tile.clone()?)))
-                        .flatten()
+                    Some((
+                        window.id.clone(),
+                        self.recalled_tile(&window.id, workspace)?,
+                    ))
                 })
                 .collect();
             let known_bundles: HashMap<AppInstanceId, String> = if recalled_tiles.is_empty() {
@@ -581,6 +583,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             (reconciliation, false)
         };
         self.commit_departing_space(departing_space);
+        self.settle_native_fullscreen_positions(workspace, fullscreen_positions, server_frames);
         self.log_binding_decisions(workspace, &reconciliation.decisions, affinity_policy);
         if !restored_space {
             for decision in &reconciliation.decisions {
