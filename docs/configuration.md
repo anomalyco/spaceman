@@ -103,9 +103,11 @@ A window no rule matches gets Spaceman's built-in default. A short, fixed list o
 and password apps floats at its own size: Stickies, Calculator, Dictionary, Clock, Weather, System
 Settings, Passwords, Photo Booth, Voice Memos, Digital Color Meter, Archive Utility, Keychain
 Access, 1Password (7 and 8), Bitwarden, Raycast, Alfred, CleanShot X and Hex (the list is
-`FLOATING_BUNDLES` in `src/defaults.rs`). Every other window is managed normally. A matching rule
-overrides the default for what it decides: `action = "tile"` tiles one of these apps again, and
-`action = "route"` keeps it floating but opens it on the routed workspace.
+`FLOATING_BUNDLES` in `src/defaults.rs`), as do dialogs, settings windows, Chromium popup and
+extension pop-out windows, and movable non-resizable windows (see [Compatibility](compatibility.md)).
+Every other window is managed normally. A matching rule overrides the default for what it decides:
+`action = "tile"` tiles one of these windows again, and `action = "route"` keeps it floating but
+opens it on the routed workspace.
 
 - `float` excludes the window from tiling and resizing, preserves its native frame, and keeps it with
   its logical workspace (a remembered workspace during recall, or the active workspace where it was
@@ -115,8 +117,9 @@ overrides the default for what it decides: `action = "tile"` tiles one of these 
   workspace where it was first observed (memory and the HUD use that), and pause, quit and restart
   restore it like any other window. `spaceman ctl pin` pins or unpins the focused window by hand
   (floating it first if it is tiled); a hand pin survives an agent restart.
-- `tile` tiles the window even when Spaceman would float it as a dialog, settings window, a
-  built-in floating utility, or non-resizable window (see [Compatibility](compatibility.md)), like an unmatched resizable window.
+- `tile` tiles the window even when Spaceman would float it as a dialog, settings window, Chromium
+  popup or extension pop-out window, a built-in floating utility, or non-resizable window (see
+  [Compatibility](compatibility.md)), like an unmatched resizable window.
   A window that refuses its tile size keeps its own size inside the tile. Toggle Float still floats
   it until toggled back.
 - `route` assigns a newly inserted resizable logical window to workspace 1 through 10 or a configured

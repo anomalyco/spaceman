@@ -15,7 +15,7 @@ use objc2_core_graphics::CGWindowID;
 use crate::{AppInstanceId, PhysicalWindowId, Placement, Rect, Settings};
 
 use super::{
-    WindowObservation,
+    WindowObservation, application_bundle_id,
     ax::{
         application_element, attribute, cf_array_items, onscreen_windows, optional_bool_attribute,
         physical_window_id, set_attribute, set_ax_timeout, set_position, set_size, window_frame,
@@ -491,6 +491,7 @@ fn apply_window(
         });
     }
     let accessory = application.activationPolicy() == NSApplicationActivationPolicy::Accessory;
+    let bundle_id = application_bundle_id(&application);
     let app = application_element(id.app.pid);
     let windows = attribute::<CFArray>(&app, "AXWindows").ok()?;
     for window in cf_array_items::<AXUIElement>(&windows) {
@@ -501,6 +502,7 @@ fn apply_window(
         if !matches!(
             observe_window(
                 id.clone(),
+                &bundle_id,
                 accessory,
                 window,
                 onscreen.get(&id.app.pid)?,

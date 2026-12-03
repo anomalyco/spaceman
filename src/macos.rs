@@ -1,6 +1,6 @@
 mod apply;
 mod ax;
-mod classify;
+pub(crate) mod classify;
 mod display_link;
 mod displays;
 mod events;
@@ -66,7 +66,8 @@ use ax::{
     window_server_windows,
 };
 use classify::{
-    DialogHint, TitleBar, TitleButton, is_dialog, is_file_panel_identifier, is_ignored,
+    DialogHint, TitleBar, TitleButton, is_chromium_popup, is_dialog, is_file_panel_identifier,
+    is_ignored, needs_zoom_button,
 };
 use displays::main_output;
 use window_attributes::{WindowAttribute, WindowAttributes};
@@ -569,9 +570,7 @@ fn observe_application(
 
     let id = app_instance_with_pid(application, pid);
     let accessory = application.activationPolicy() == NSApplicationActivationPolicy::Accessory;
-    let bundle_id = application
-        .bundleIdentifier()
-        .map_or_else(|| "unknown".into(), |value| value.to_string());
+    let bundle_id = application_bundle_id(application);
     if bundle_id == LOCK_SCREEN_BUNDLE_ID {
         return None;
     }
@@ -630,7 +629,7 @@ fn observe_application(
         if !current_windows.insert(window_id.clone()) {
             continue;
         }
-        match observe_window(window_id, accessory, window, onscreen, output) {
+        match observe_window(window_id, &bundle_id, accessory, window, onscreen, output) {
             Ok(WindowObservation::Observed(observation)) => {
                 cache_managed_window(&observation.id, window);
                 observed.push(observation);
@@ -664,8 +663,15 @@ enum WindowObservation {
 // sized down to it stays managed instead of dropping out of its workspace (#702).
 const MIN_MANAGEABLE_WINDOW_DIMENSION: i32 = crate::layout_tree::MIN_TILE_EXTENT;
 
+pub(super) fn application_bundle_id(application: &NSRunningApplication) -> String {
+    application
+        .bundleIdentifier()
+        .map_or_else(|| "unknown".into(), |value| value.to_string())
+}
+
 fn observe_window(
     id: PhysicalWindowId,
+    bundle_id: &str,
     accessory: bool,
     window: &AXUIElement,
     onscreen: &HashMap<CGWindowID, i64>,
@@ -731,6 +737,11 @@ fn observe_window(
     if is_ignored(accessory, bar) {
         return Ok(WindowObservation::Ignored);
     }
+    let document = attributes
+        .get::<CFString>(WindowAttribute::Document)
+        .ok()
+        .and_then(|document| crate::window_memory::normalize_document(&document.to_string()))
+        .map(std::sync::Arc::from);
     let modal = attributes
         .optional_bool(WindowAttribute::Modal)
         .unwrap_or(false);
@@ -744,17 +755,15 @@ fn observe_window(
         default_button: attributes
             .get::<AXUIElement>(WindowAttribute::DefaultButton)
             .is_ok(),
+        browser_popup: is_chromium_popup(
+            bundle_id,
+            attributes
+                .get::<AXUIElement>(WindowAttribute::TitleUiElement)
+                .is_ok(),
+            document.as_deref(),
+        ),
     };
-    // The zoom button's state costs its own round trip, and only decides a
-    // regular application's closable (or default-button) window without a
-    // fullscreen button.
-    if !accessory
-        && !modal
-        && !hint.file_panel
-        && !hint.cancel_button
-        && bar.fullscreen == TitleButton::Absent
-        && (close || hint.default_button)
-    {
+    if needs_zoom_button(accessory, modal, bar, hint) {
         bar.zoom = title_button(&attributes, WindowAttribute::ZoomButton);
     }
     let dialog = is_dialog(accessory, modal, bar, hint);
@@ -764,11 +773,6 @@ fn observe_window(
         .get::<CFString>(WindowAttribute::Title)
         .ok()
         .map(|title| std::sync::Arc::from(title.to_string()));
-    let document = attributes
-        .get::<CFString>(WindowAttribute::Document)
-        .ok()
-        .and_then(|document| crate::window_memory::normalize_document(&document.to_string()))
-        .map(std::sync::Arc::from);
     Ok(WindowObservation::Observed(ObservedWindow {
         id,
         frame,

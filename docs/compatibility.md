@@ -42,8 +42,10 @@ Shortcuts, System Settings and Finder's Get Info expose no fullscreen button. Wi
 their own aspect ratio (FaceTime) fill their tile along one side and leave the rest of it empty.
 Modal windows, AppKit Open/Save file panels (`AXIdentifier` `open-panel` / `save-panel`),
 windows exposing a cancel button (`AXCancelButton`), buttonless windows exposing a default button
-(`AXDefaultButton`), standard windows with a close button but neither a fullscreen button nor an
-enabled zoom button (such as settings windows and splash screens),
+(`AXDefaultButton`), Chromium popup and extension pop-out windows (which expose a native title-bar
+label via `AXTitleUIElement`, unlike tabbed browser, PWA, or `devtools://` windows), standard
+windows with a close button but neither a fullscreen button nor an enabled zoom button (such as
+settings windows and splash screens),
 accessory-application windows whose fullscreen button is disabled or absent, movable non-resizable
 windows, and windows matched by a `float` rule retain their frame but park and reveal with their
 logical workspace. Under a bundle-level `route` rule, an application's first window floats on the
