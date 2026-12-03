@@ -10,7 +10,8 @@ use super::{
         windows_reaching_point,
     },
     classify::{
-        DialogHint, TitleBar, TitleButton, is_dialog, is_file_panel_identifier, is_ignored,
+        DialogHint, TitleBar, TitleButton, is_chromium_popup, is_dialog, is_file_panel_identifier,
+        is_ignored, needs_zoom_button,
     },
     events::running_application_instances,
     frontmost_application, is_process_incarnation_running, process_start_time, same_launch,
@@ -170,6 +171,133 @@ fn open_save_panels_and_button_bar_dialogs_float() {
             ..none
         }
     ));
+}
+
+#[test]
+fn chromium_extension_and_web_popups_float_while_browsers_pwas_and_devtools_tile() {
+    use TitleButton::{Absent, Enabled};
+    let primary = bar(Enabled, Enabled, true);
+    let bitwarden_popup =
+        "chrome-extension://nngceckbapebfimnlniiiahkandclblb/popup/index.html?uilocation=popout";
+    let onepassword_popup =
+        "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/app/app.html#/page/unlock";
+    let oauth_popup = "https://accounts.google.com/o/oauth2/v2/auth";
+    let devtools_doc = "devtools://devtools/bundled/devtools_app.html?remoteBase=https://chrome-devtools-frontend.appspot.com/";
+
+    for browser in [
+        "com.google.Chrome",
+        "com.google.Chrome.beta",
+        "com.google.Chrome.canary",
+        "com.google.Chrome.app.abcdef",
+        "org.chromium.Chromium",
+        "com.brave.Browser",
+        "com.brave.Browser.nightly",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.Dev",
+        "net.imput.helium",
+        "company.thebrowser.Browser",
+        "company.thebrowser.dia",
+        "com.operasoftware.Opera",
+        "com.operasoftware.OperaGX",
+    ] {
+        // #485: extension pop-out windows and `window.open(..., "popup")` windows expose
+        // `AXTitleUIElement` alongside enabled fullscreen/zoom buttons, and float.
+        for doc in [
+            Some(bitwarden_popup),
+            Some(onepassword_popup),
+            Some(oauth_popup),
+            Some("about:blank"),
+            None,
+        ] {
+            assert!(
+                is_chromium_popup(browser, true, doc),
+                "{browser} popup with doc {doc:?} should float"
+            );
+            let hint = DialogHint {
+                browser_popup: is_chromium_popup(browser, true, doc),
+                ..DialogHint::default()
+            };
+            assert!(is_dialog(false, false, primary, hint));
+            assert!(!needs_zoom_button(
+                false,
+                false,
+                bar(Absent, Absent, true),
+                hint
+            ));
+        }
+
+        // Normal tabbed browser and PWA windows hide the native NSWindow title
+        // (`AXTitleUIElement` absent) and still tile — even when the active tab visits a
+        // `chrome-extension://` page!
+        for doc in [
+            Some("https://example.com"),
+            Some("chrome://newtab/"),
+            Some(bitwarden_popup),
+            None,
+        ] {
+            assert!(
+                !is_chromium_popup(browser, false, doc),
+                "{browser} normal window with doc {doc:?} must tile"
+            );
+            let hint = DialogHint {
+                browser_popup: is_chromium_popup(browser, false, doc),
+                ..DialogHint::default()
+            };
+            assert!(!is_dialog(false, false, primary, hint));
+        }
+
+        // Undocked DevTools (`TYPE_DEVTOOLS`) exposes `AXTitleUIElement` too, but reports
+        // `devtools://` in `AXDocument` and continues to tile.
+        for doc in [
+            devtools_doc,
+            "chrome-devtools://devtools/bundled/inspector.html",
+        ] {
+            assert!(
+                !is_chromium_popup(browser, true, Some(doc)),
+                "{browser} undocked DevTools ({doc}) must tile"
+            );
+        }
+    }
+
+    // Vivaldi has an optional "Use Native Window" mode that exposes `AXTitleUIElement` on
+    // normal browser windows, so only extension URLs count as popups there.
+    assert!(is_chromium_popup(
+        "com.vivaldi.Vivaldi",
+        true,
+        Some(bitwarden_popup)
+    ));
+    assert!(is_chromium_popup(
+        "com.vivaldi.Vivaldi.snapshot",
+        true,
+        Some("extension://nngceckbapebfimnlniiiahkandclblb/popup.html")
+    ));
+    assert!(!is_chromium_popup(
+        "com.vivaldi.Vivaldi",
+        false,
+        Some(bitwarden_popup)
+    ));
+    assert!(!is_chromium_popup(
+        "com.vivaldi.Vivaldi",
+        true,
+        Some("https://vivaldi.com")
+    ));
+    assert!(!is_chromium_popup("com.vivaldi.Vivaldi", true, None));
+
+    // Native apps with standard macOS title bars expose `AXTitleUIElement` on primary
+    // windows and must never be mistaken for Chromium popups; non-ASCII strings never slice
+    // across UTF-8 character boundaries.
+    for app in [
+        "com.apple.Safari",
+        "org.mozilla.firefox",
+        "com.apple.Terminal",
+        "com.mitchellh.ghostty",
+        "com.google.ChromeX",
+        "com.google.Chromé",
+        "",
+    ] {
+        assert!(!is_chromium_popup(app, true, Some(bitwarden_popup)));
+        assert!(!is_chromium_popup(app, true, Some("é")));
+    }
 }
 
 #[test]
