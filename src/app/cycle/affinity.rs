@@ -45,7 +45,7 @@ pub(super) struct FrozenAffinityPolicy {
     /// Apps with an incoming native tab held mid-handoff: every display skips them this
     /// cycle, so neither the tile it is replacing nor its focus history changes (#706).
     pub(super) held_apps: HashSet<crate::AppInstanceId>,
-    /// When a held handoff gives up and routes the window as new.
+    /// When a held handoff gives up and routes the window as new, or an omitted float rechecks.
     pub(super) handoff_recheck: Option<Instant>,
 }
 
@@ -55,11 +55,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         observation: &crate::NativeObservation,
         visible: &[ResolvedWorkspace],
         outputs: &macos::DisplayOutputs,
-        server_frames: &HashMap<u32, crate::Rect>,
+        server_snapshot: Option<&HashMap<u32, crate::Rect>>,
         parked_before: &HashSet<crate::PhysicalWindowId>,
     ) -> Result<FrozenAffinityPolicy, String> {
-        let has_floating = self.workspaces.floating_entries().next().is_some();
-        if has_floating {
+        let empty_server_frames = HashMap::new();
+        let server_frames = server_snapshot.unwrap_or(&empty_server_frames);
+        // Read once, and shared across absent-app floats, Complete snapshots, and hidden tiles.
+        let mut onscreen_frames = None;
+        if self.workspaces.floating_entries().next().is_some() {
+            let observed_apps: HashSet<_> = observation
+                .applications
+                .iter()
+                .map(crate::AppObservation::app_id)
+                .collect();
             let floating_apps = self
                 .workspaces
                 .floating_entries()
@@ -67,13 +75,66 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .collect::<HashSet<_>>();
             for app in floating_apps {
                 if !self.backend.is_process_running(&app) {
-                    for window in self.workspaces.floating_windows_for_app(&app) {
+                    let windows = self.workspaces.floating_windows_for_app(&app);
+                    if self.window_server_lists_app_window(&windows) {
+                        log_event!(
+                            "keeping floating {app:?}: incarnation lookup failed but \
+                             the window server still lists its windows"
+                        );
+                        continue;
+                    }
+                    let mut parked = Vec::new();
+                    for window in windows {
                         log_event!("forget floating {:?}: app exited", window);
-                        self.workspaces.forget_floating(&window);
+                        if self.parked.contains_key(&window) {
+                            parked.push(window.clone());
+                        }
+                        self.retire_floating_window(&window);
+                    }
+                    if !parked.is_empty() {
+                        self.restore_windows(parked);
+                    }
+                } else if !observed_apps.contains(&app) {
+                    // Resident apps (1Password, menu-bar utilities) stay running with zero
+                    // on-screen windows after their last window closes, so `snapshot` stops
+                    // listing them. A live minimized, hidden, parked, or other-Space float is
+                    // still listed by `OptionAll`; one the window server dropped is closed.
+                    for window in self.workspaces.floating_windows_for_app(&app) {
+                        if self.parked.contains_key(&window) {
+                            if self.parked.summon_destination(&window).is_none() {
+                                self.omitted_windows.remove(&window);
+                            }
+                        } else if let Some(frames) = server_snapshot {
+                            if frames.contains_key(&window.window_id) {
+                                if self
+                                    .omitted_windows
+                                    .get(&window)
+                                    .is_some_and(Omission::is_off_desktop)
+                                    || (self.space_slide_just_settled()
+                                        && !self.backend.confirms_set_aside(&window)
+                                        && self.omitted_float_is_on_another_desktop(
+                                            &window,
+                                            frames,
+                                            &mut onscreen_frames,
+                                        ))
+                                {
+                                    // Left on another macOS desktop (#768).
+                                } else {
+                                    self.omitted_windows.remove(&window);
+                                }
+                            } else {
+                                log_event!(
+                                    "forget floating {:?}: not in window server and not parked",
+                                    window
+                                );
+                                self.retire_floating_window(&window);
+                            }
+                        }
                     }
                 }
             }
         }
+        let has_floating = self.workspaces.floating_entries().next().is_some();
         self.forget_exited_apps_on_hidden_workspaces(visible);
 
         self.close_recalls();
@@ -87,8 +148,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let mut fullscreen_hud = None;
         let mut held_apps = HashSet::new();
         let mut handoff_recheck = None;
-        // Read once, and only if a Complete snapshot omits an owned float or a hidden tile.
-        let mut onscreen_frames = None;
         let hidden_tabs = super::hidden_tab::HiddenTabEvidence {
             visible,
             server_frames,
@@ -143,10 +202,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         &mut handoff_recheck,
                     ) {
                         // Ordered out while another tab of its group is still settling (#765).
-                    } else if !self.omitted_float_is_settling(&window, &mut onscreen_frames) {
+                    } else if server_snapshot.is_some()
+                        && !self.omitted_float_is_settling(
+                            &window,
+                            &mut onscreen_frames,
+                            &mut handoff_recheck,
+                        )
+                    {
                         log_event!("forget floating {:?}: not observed and not parked", window);
-                        self.workspaces.forget_floating(&window);
-                        self.omitted_windows.remove(&window);
+                        self.retire_floating_window(&window);
                     }
                 }
             }
@@ -649,6 +713,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.restore_windows(parked);
             }
         }
+    }
+
+    fn retire_floating_window(&mut self, window: &crate::PhysicalWindowId) {
+        self.workspaces.forget_floating(window);
+        self.omitted_windows.remove(window);
+        self.parked.forget_heals(window);
+        self.inaccessible_since.remove(window);
+        self.float_frames.remove(window);
     }
 
     /// Whether the window server lists any of `windows` under its app's pid.

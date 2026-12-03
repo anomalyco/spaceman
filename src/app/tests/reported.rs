@@ -7,6 +7,7 @@ mod back_and_forth_pinned_focus;
 mod back_and_forth_stale_report;
 mod back_and_forth_visible_sibling;
 mod close_all_frontmost;
+mod closed_resident_float;
 mod config_removed_named;
 mod config_same_display_alias;
 mod cycle_pinned_focus;

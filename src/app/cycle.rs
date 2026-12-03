@@ -275,7 +275,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &observation,
             &visible,
             &outputs,
-            server_frames,
+            server_snapshot.as_ref(),
             &parked_before,
         )?;
         self.route_before_reconcile(
