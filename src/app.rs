@@ -95,7 +95,7 @@ pub struct HostCallbacks {
 
 use app_loop::AppLoopInit;
 use backend::*;
-use input::{GestureTracker, InputQueue, QueuedInput, held_by_space_change};
+use input::{GestureTracker, InputQueue, QueuedInput, held_by_space_change, is_focused_command};
 use journal::JournalState;
 use memory::MemoryState;
 use parking::{ParkRecord, ParkTable};
@@ -145,6 +145,12 @@ const SPACE_TRANSITION_SETTLE: Duration = Duration::from_millis(700);
 /// second after the fingers lift, and the arriving desktop's windows are on
 /// screen the whole time, so this outlasts that delay (#572).
 const SPACE_GESTURE_SETTLE: Duration = Duration::from_millis(1500);
+/// Recheck cadence while Mission Control, App Exposé, or Show Desktop stays open.
+const MISSION_CONTROL_RECHECK: Duration = Duration::from_millis(250);
+/// How long after Mission Control, App Exposé, or Show Desktop leaves the
+/// screen background cycles hold layout while WindowServer finishes zooming
+/// thumbnails and edge-pushed windows back to their real frames.
+const MISSION_CONTROL_SETTLE: Duration = Duration::from_millis(350);
 
 // AX creation and app activation can both precede the first on-screen frame.
 const WINDOW_OPENING_SETTLE: Duration = Duration::from_millis(500);

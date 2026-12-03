@@ -40,8 +40,8 @@ pub use apply::{
     set_parked_position, set_position_only, set_restore_frame, warp_pointer, window_rule_probe,
 };
 pub use ax::{
-    hover_window_at, onscreen_window_frames, onscreen_window_order, window_server_frame,
-    window_server_frames, windows_at_point,
+    hover_window_at, mission_control_active, onscreen_window_frames, onscreen_window_order,
+    window_server_frame, window_server_frames, windows_at_point,
 };
 pub use display_link::{DisplayFrame, DisplayLink, DisplayLinkError};
 pub use displays::{
@@ -55,7 +55,9 @@ pub use presenter::{
     AppSink, AxBackend, EnhancedUi, InteractivePresenter, PresenterBackend, PresenterStats,
     WriteOutcome,
 };
-pub use spaces::{last_active_space_change, last_space_gesture, take_active_space_changed};
+pub use spaces::{
+    last_active_space_change, last_mission_control, last_space_gesture, take_active_space_changed,
+};
 pub use swipes::{SwipeEvent, SwipeMonitor};
 pub use tabs::{TabDetachResult, detach_tab, window_has_multiple_tabs};
 

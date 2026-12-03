@@ -130,6 +130,29 @@ pub(super) fn admits_action(
 /// window unmanaged and do nothing (#770). Such commands wait for the hold to
 /// end, and run after one retile. Switches, swipes and the other commands do
 /// not wait.
+pub(super) const fn is_focused_command(input: &QueuedInput) -> bool {
+    matches!(
+        input,
+        QueuedInput::Action(
+            WorkerAction::MoveFocused(_)
+                | WorkerAction::MoveFocusedFollow(_)
+                | WorkerAction::MoveFocusedStep { .. }
+                | WorkerAction::MoveTab { .. }
+                | WorkerAction::CycleFocus
+                | WorkerAction::CycleFocusPrevious
+                | WorkerAction::Focus(_)
+                | WorkerAction::Reorder(_)
+                | WorkerAction::ToggleLayout
+                | WorkerAction::Resize(_)
+                | WorkerAction::ResizeTo(..)
+                | WorkerAction::Balance
+                | WorkerAction::ToggleFullscreenLayout
+                | WorkerAction::ToggleFloat
+                | WorkerAction::TogglePin
+        )
+    )
+}
+
 pub(super) fn held_by_space_change(
     input: &QueuedInput,
     changed: Option<Instant>,
@@ -137,31 +160,13 @@ pub(super) fn held_by_space_change(
     activation_until: Option<Instant>,
     now: Instant,
 ) -> Option<Instant> {
-    let QueuedInput::Action(action) = input else {
+    if !is_focused_command(input) {
         return None;
-    };
-    let focused_command = matches!(
-        action,
-        WorkerAction::MoveFocused(_)
-            | WorkerAction::MoveFocusedFollow(_)
-            | WorkerAction::MoveFocusedStep { .. }
-            | WorkerAction::MoveTab { .. }
-            | WorkerAction::CycleFocus
-            | WorkerAction::CycleFocusPrevious
-            | WorkerAction::Focus(_)
-            | WorkerAction::Reorder(_)
-            | WorkerAction::ToggleLayout
-            | WorkerAction::Resize(_)
-            | WorkerAction::ResizeTo(..)
-            | WorkerAction::Balance
-            | WorkerAction::ToggleFullscreenLayout
-            | WorkerAction::ToggleFloat
-            | WorkerAction::TogglePin
-    );
+    }
     let changed = changed.map(|at| at + super::SPACE_TRANSITION_SETTLE);
     let gesture = gesture.map(|at| at + super::SPACE_GESTURE_SETTLE);
     let until = changed.max(gesture).max(activation_until)?;
-    (focused_command && now < until).then_some(until)
+    (now < until).then_some(until)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

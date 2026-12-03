@@ -108,13 +108,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if cancelled.load(Ordering::Acquire) {
             return Err("workspace operation cancelled".into());
         }
-        if !self.backend.mouse_down() {
-            self.gesture = None;
-        }
         self.focus.note_pointer(self.backend.pointer_location());
-        self.probe_activation_space_transition(&outputs);
-        if let Some(until) = self.space_transition_until() {
+        if let Some(until) = self.active_space_hold(&outputs) {
             return Ok(self.defer_for_space_transition(until, &outputs));
+        }
+        if !self.backend.mouse_down() {
+            self.abandon_gesture(Some(&outputs), cancelled);
         }
         self.note_outputs(&outputs);
         self.follow_displays(&outputs);

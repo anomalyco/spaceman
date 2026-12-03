@@ -48,9 +48,12 @@ Spaceman is an experimental public preview, not a broadly qualified release.
   workspace shows (the menu bar may report a failed window operation meanwhile), and it comes
   back once Accessibility reaches it. If it is a tile, switching to its workspace still rolls
   back because the tile cannot be laid out.
-- Hidden workspaces' windows are parked just past a display's bottom corner. With Mission Control's
-  **Group windows by application** off (the macOS default), Mission Control lays windows out by
-  position, so parked windows can shrink every thumbnail in the overview (#555). Turn it on in
+- Hidden workspaces' windows are parked just past a display's bottom corner. While Mission Control,
+  App Exposé, or Show Desktop is on screen (and for about 0.35 s as it closes), Spaceman holds
+  background layout, hover focus, drag gestures, and focused-window tile commands so overview
+  thumbnails are not resized, re-parked, or re-homed. With Mission Control's **Group windows by
+  application** off (the macOS default), Mission Control lays windows out by position, so parked
+  windows can shrink every thumbnail in the overview (#555). Turn it on in
   System Settings › Desktop & Dock › Mission Control, or run
   `defaults write com.apple.dock expose-group-apps -bool true && killall Dock`.
 - `secondary` selects the first non-main display; display ordering and duplicate names may surprise.

@@ -14,6 +14,10 @@ pub(super) const INACCESSIBLE_GRACE: Duration = Duration::from_secs(30);
 /// target. Loose on purpose: apps may clamp the exact position, while a
 /// still-parked window sits a full display dimension away.
 pub(super) const RESTORE_CONFIRM_TOLERANCE: i32 = 64;
+/// Minimum shrink along both axes (beyond fractional HiDPI rounding) that marks
+/// a WindowServer frame as a scaled Mission Control / Exposé thumbnail while
+/// Accessibility keeps the window parked off-screen.
+const EXPOSE_THUMBNAIL_MIN_SHRINK: i32 = 4;
 /// After this many undone re-parks in a row the window's reappearance is
 /// honored (re-homed) instead of fought; repeated honors exempt it from parking.
 pub(super) const REPARK_ATTEMPT_LIMIT: u8 = 3;
@@ -439,15 +443,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return None;
         }
-        if server.width < original.width.saturating_sub(RESTORE_CONFIRM_TOLERANCE)
-            && server.height < original.height.saturating_sub(RESTORE_CONFIRM_TOLERANCE)
-            && self.backend.frame(window).is_ok_and(|ax| {
-                !context
-                    .displays
-                    .iter()
-                    .any(|display| display.contains_center(ax))
-            })
-        {
+        if self.backend.frame(window).is_ok_and(|ax| {
+            !context
+                .displays
+                .iter()
+                .any(|display| display.contains_center(ax))
+                && ((server.width <= ax.width.saturating_sub(EXPOSE_THUMBNAIL_MIN_SHRINK)
+                    && server.height <= ax.height.saturating_sub(EXPOSE_THUMBNAIL_MIN_SHRINK))
+                    || (server.width < original.width.saturating_sub(RESTORE_CONFIRM_TOLERANCE)
+                        && server.height
+                            < original.height.saturating_sub(RESTORE_CONFIRM_TOLERANCE)))
+        }) {
             // Mission Control / Exposé scales parked windows into on-screen
             // thumbnails in the window server while their Accessibility
             // position stays parked off-screen.
