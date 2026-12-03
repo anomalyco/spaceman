@@ -6,8 +6,9 @@ Spaceman is an experimental public preview, not a broadly qualified release.
 - The declared macOS 14 minimum lacks a documented validation matrix across supported macOS releases.
 - Clean-machine install, permission, upgrade, recovery, and uninstall have not been release-qualified.
 - The app depends on private `_AXUIElementGetWindow` behavior and cannot target the Mac App Store.
-- Accessibility behavior varies by application; only standard, movable, on-screen windows can be
-  workspace-owned. Nonstandard or immovable panels remain global.
+- Accessibility behavior varies by application; only normal-level, movable, on-screen windows and
+  dialogs can be workspace-owned. Always-on-top overlays, sheets, popovers, transient buttonless
+  panels, and immovable windows remain global.
 - Native-tab identity has no perfect public identifier. Ambiguous transitions intentionally defer
   replacement and may need another cycle.
 - When windows have no title or share the same title, windows of a multi-window application that

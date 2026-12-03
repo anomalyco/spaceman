@@ -31,7 +31,7 @@ selected window's app to quit or hide through `NSRunningApplication`, as `⌘Q` 
 would, and only while tiling runs.
 
 The permission is broad because macOS grants Accessibility at application scope. Spaceman limits its
-own writes to eligible standard, non-minimized, non-fullscreen windows whose position is settable.
+own writes to eligible normal-level, non-minimized, non-fullscreen windows whose position is settable.
 Resizable windows may be moved and resized; movable non-resizable windows may be parked off-screen
 and restored without changing their size. The one action Spaceman performs inside another app is
 `move-tab`: when you run it, Spaceman reads the focused app's trailing menu-bar menus (item

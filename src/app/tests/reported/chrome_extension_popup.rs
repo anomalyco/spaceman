@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use super::super::*;
-use crate::macos::classify::{DialogHint, TitleBar, TitleButton, is_chromium_popup, is_dialog};
+use crate::macos::classify::{
+    DialogHint, TitleBar, TitleButton, WindowSubrole, is_chromium_popup, is_dialog,
+};
 
 const CHROME: &str = "com.google.Chrome";
 const BRAVE: &str = "com.brave.Browser";
@@ -33,13 +35,13 @@ fn chromium_window(
     let bar = TitleBar {
         fullscreen: TitleButton::Enabled,
         zoom: TitleButton::Enabled,
-        close: true,
+        close: TitleButton::Enabled,
     };
     let hint = DialogHint {
         browser_popup: is_chromium_popup(bundle_id, title_ui_element, document),
         ..DialogHint::default()
     };
-    let dialog = is_dialog(false, false, bar, hint);
+    let dialog = is_dialog(false, WindowSubrole::Standard, false, bar, hint);
     crate::ObservedWindow {
         id,
         frame,

@@ -24,6 +24,7 @@ mod fullscreen_frame_move;
 mod fullscreen_near_return_drag;
 mod held_swap_numbered_move;
 mod hud_rows_after_move;
+mod little_browser_popup;
 mod minimize_focused_tile_sibling;
 mod missing_drop_sample;
 mod move_app_tab_switch;
