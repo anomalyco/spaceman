@@ -186,7 +186,7 @@ Shortcut rows show the chord the base modifier produces, never a hard-coded ⌥.
 ## Verification
 
 ```sh
-# The named fixture scenes (`SCENES` in agent/src/panes.rs):
+# The named fixture scenes (`SCENE_GROUPS` in agent/src/playground.rs):
 cargo run --locked -p spaceman-agent -- --list-scenes
 # One scene, headless:
 cargo run --locked -p spaceman-agent -- --size 920x660 --scene hud-customize --snap /tmp/hud.png
