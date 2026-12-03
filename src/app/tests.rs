@@ -103,6 +103,8 @@ struct FakeBackend {
     set_aside: HashSet<crate::PhysicalWindowId>,
     /// Windows in macOS native fullscreen, on their own Space.
     native_fullscreen: HashSet<crate::PhysicalWindowId>,
+    /// Windows asked about native fullscreen, in order.
+    native_fullscreen_probes: Vec<crate::PhysicalWindowId>,
     frames: HashMap<crate::PhysicalWindowId, crate::Rect>,
     server_frames: HashMap<crate::PhysicalWindowId, crate::Rect>,
     /// Windows the window server still lists but has ordered out (closed
@@ -302,6 +304,7 @@ impl WorkspaceBackend for FakeBackend {
     }
 
     fn confirms_native_fullscreen(&mut self, window: &crate::PhysicalWindowId) -> bool {
+        self.native_fullscreen_probes.push(window.clone());
         self.native_fullscreen.contains(window)
     }
 
