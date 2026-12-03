@@ -32,16 +32,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .filter(|resolved| self.scope.manages_selector(&resolved.selector))
             .map(|resolved| resolved.workspace)
             .collect();
+        let drag_outline = self
+            .gesture
+            .as_ref()
+            .and_then(|gesture| gesture.active_drag_outline(visible, &self.workspaces));
         CycleStatus {
             missing_frontmost_window: None,
             close_recheck: None,
             space_hold_until: None,
-            layouts: self.status_layouts(visible, outputs),
-            menu: self.workspace_menu(visible, outputs),
+            layouts: self.status_layouts(visible, outputs).into_boxed_slice(),
+            menu: self.workspace_menu(visible, outputs).into_boxed_slice(),
             active,
             failed,
             hud: None,
             window_overlay: None,
+            drag_outline,
         }
     }
 

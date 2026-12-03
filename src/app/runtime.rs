@@ -10,12 +10,14 @@ pub(super) struct CycleStatus {
     pub(super) close_recheck: Option<Instant>,
     pub(super) space_hold_until: Option<Instant>,
     pub(super) active: Vec<WorkspaceId>,
-    pub(super) layouts: Vec<status_item::WorkspaceLayout>,
-    pub(super) menu: Vec<status_item::DisplayWorkspaces>,
+    pub(super) layouts: Box<[status_item::WorkspaceLayout]>,
+    pub(super) menu: Box<[status_item::DisplayWorkspaces]>,
     pub(super) failed: usize,
-    pub(super) hud: Option<UiHudEvent>,
+    pub(super) hud: Option<Box<UiHudEvent>>,
     /// What the window overlay shows, when it asked.
-    pub(super) window_overlay: Option<UiWindowOverlay>,
+    pub(super) window_overlay: Option<Box<UiWindowOverlay>>,
+    /// Drop-slot outline for an active tile drag preview, if any.
+    pub(super) drag_outline: Option<UiDragOutline>,
 }
 
 pub(super) struct LayoutStatus {

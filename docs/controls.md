@@ -63,8 +63,9 @@ windows as usual. Leaving the workspace parks stacked windows back-to-front so c
 flash. Fullscreen Layout survives new tiles, switches, native-tab replacements, and restarts, and
 holds across `⌘H`, `⌘M`, or native fullscreen when every tile leaves temporarily (exiting if the
 last tile closes or moves away, another window arrives first, or Spaceman restarts). `Option+/`
-exits Fullscreen Layout and flips the root split axis; resize, balance, and drag/reorder require
-leaving Fullscreen Layout first.
+exits Fullscreen Layout and flips the root split axis; dragging a tile onto another display moves
+it there, while same-display drag/reorder, resize, and balance require leaving Fullscreen Layout
+first.
 
 **Floating** (`Option+Shift+Space`) lifts a tile out of the split tree (re-filling its space) into a
 centered card at 72% × 78% of the work area, capped at `1280 × 860` pt and never larger than the
@@ -81,13 +82,14 @@ returning to another macOS Space restores saved splits, weights, Fullscreen Layo
 the same live windows remain. `Option+Shift+H/J/K/L` swaps or nests tiles and crosses onto adjacent
 displays. When a window refuses its assigned size, Spaceman expands that tile to its minimum and
 shrinks siblings proportionally, temporarily stacking an adjacent root pair on the other axis if
-needed until space allows. Pointer-dragging a tile swaps over a sibling, nests near a tile edge,
-moves across displays to the workspace visible at mouse-up, or docks into a full-height half-width
-column along the display's left/right edge once the pointer has left that edge band (portrait
-displays add top/bottom half-height bands too, with side bands winning in corners including menu-bar
-and Dock strips). Pointer-resizing updates split weights. Previews are non-destructive and commit on
+needed until space allows. Pointer-dragging a tile previews the landing slot with a non-activating outline and slides siblings
+aside: swapping over a same-display sibling, splitting beside a tile or near its edge (including
+across displays onto the workspace visible at mouse-up), or docking into a full-height half-width
+column along a display's left/right edge once the pointer has left that edge band (portrait displays
+add top/bottom half-height bands too, with side bands winning in corners including menu-bar and Dock
+strips). Pointer-resizing updates split weights. Previews are non-destructive and commit on
 mouse-up; keyboard layout/workspace commands during a drag are preserved, and aborted drags restore
-the saved layout.
+both the source and destination layouts.
 
 **Input queue and switch rollback:** While the worker is busy, up to 64 keyboard commands and
 completed pointer gestures queue in arrival order without collapsing repeats, preempting background

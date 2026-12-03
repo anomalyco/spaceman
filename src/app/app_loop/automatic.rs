@@ -61,6 +61,7 @@ impl MainThreadAgent {
                 .is_ok_and(|outputs| macos::mission_control_active(&outputs.screens()));
         if expose_active {
             self.gesture_tracker.clear();
+            self.set_drag_outline(None);
             if self.worker.is_interruptible_busy() {
                 self.cancelled.store(true, Ordering::Release);
             }
@@ -111,9 +112,17 @@ impl MainThreadAgent {
             self.worker
                 .send_with_outputs(|outputs| WorkerCommand::Gesture(gesture, true, outputs));
         }
-        self.tick_hover(mouse_down || self.mouse_was_down);
+        let mouse_was_down = self.mouse_was_down;
+        self.tick_hover(mouse_down || mouse_was_down);
         self.mouse_was_down = mouse_down;
         self.dispatch_pending_input();
+        if !mouse_down
+            && !mouse_was_down
+            && !self.gesture_tracker.is_active()
+            && !self.worker.is_busy()
+        {
+            self.set_drag_outline(None);
+        }
         if !mouse_down
             && !self.worker.is_busy()
             && self.pending_inputs.is_empty()
