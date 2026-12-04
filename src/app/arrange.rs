@@ -224,6 +224,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: Option<&macos::DisplayOutputs>,
         cancelled: &AtomicBool,
     ) -> WorkerResult {
+        self.abandon_gesture(outputs, cancelled);
         if let Some(outputs) = outputs {
             self.note_outputs(outputs);
         }

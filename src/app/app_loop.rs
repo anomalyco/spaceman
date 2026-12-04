@@ -401,6 +401,7 @@ impl MainThreadAgent {
                         .into_iter()
                         .flatten()
                         .min();
+                    let live_drag = self.gesture_tracker.has_drop_preview() && macos::mouse_down();
                     if let Ok(status) = &result {
                         self.space_hold_until = status.space_hold_until;
                         let opening = opening_recheck(
@@ -420,7 +421,11 @@ impl MainThreadAgent {
                         {
                             self.bridge.publish_hud(*hud);
                         }
-                        self.set_drag_outline(status.drag_outline.clone());
+                        self.set_drag_outline(
+                            live_drag.then(|| status.drag_outline.clone()).flatten(),
+                        );
+                    } else if !live_drag {
+                        self.set_drag_outline(None);
                     }
                     self.window_overlay_result(
                         result

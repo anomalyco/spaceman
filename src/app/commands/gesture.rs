@@ -10,6 +10,13 @@ use super::drag::DropTarget;
 /// The pointer location a drag preview was shown at, and the target it showed.
 pub(in crate::app) type ShownDrop = ((i32, i32), DropTarget);
 
+/// Snapshot of a cross-display destination workspace when `shown` was recorded.
+pub(in crate::app) type TargetSnapshot = (
+    WorkspaceId,
+    crate::workspace::DeckMode,
+    crate::layout_tree::LayoutTree,
+);
+
 #[derive(Clone, Debug)]
 pub(in crate::app) struct GestureOverlay {
     pub(in crate::app) window: crate::PhysicalWindowId,
@@ -25,25 +32,41 @@ impl GestureOverlay {
     ) -> Option<UiDragOutline> {
         let OverlayKind::Drag {
             layout,
+            target_snapshot,
             drop_outline: Some(outline),
+            started_in_fullscreen,
             ..
         } = &self.kind
         else {
             return None;
         };
+        if workspaces.workspace_of(&self.window) != Some(self.workspace) {
+            return None;
+        }
+        let source_is_monocle = workspaces.deck(self.workspace).is_monocle();
+        if !source_is_monocle && *started_in_fullscreen {
+            return None;
+        }
         let source_resolved = visible
             .iter()
             .find(|resolved| resolved.workspace == self.workspace)?;
-        if !visible
+        let outline_resolved = visible
             .iter()
-            .any(|resolved| resolved.display_id == outline.display_id)
-        {
-            return None;
-        }
-        if outline.display_id == source_resolved.display_id
-            && workspaces.engine(self.workspace).layout() != layout
-        {
-            return None;
+            .find(|resolved| resolved.display_id == outline.display_id)?;
+        if outline.display_id == source_resolved.display_id {
+            if source_is_monocle || workspaces.engine(self.workspace).layout() != layout {
+                return None;
+            }
+        } else {
+            let Some((target_ws, target_deck, target_layout)) = target_snapshot else {
+                return None;
+            };
+            if outline_resolved.workspace != *target_ws
+                || workspaces.deck(*target_ws) != *target_deck
+                || workspaces.engine(*target_ws).layout() != target_layout
+            {
+                return None;
+            }
         }
         Some(outline.clone())
     }
@@ -58,6 +81,7 @@ pub(in crate::app) enum OverlayKind {
         layout: crate::layout_tree::LayoutTree,
         pointer_bounds: Option<PointerBounds>,
         shown: Option<ShownDrop>,
+        target_snapshot: Option<TargetSnapshot>,
         previewed_target: Option<WorkspaceId>,
         drop_outline: Option<UiDragOutline>,
         started_in_fullscreen: bool,
@@ -125,6 +149,85 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
     }
 
+    /// Restore any sibling frames shifted by an in-progress drag or resize
+    /// preview before an explicit `WorkerAction` runs with the mouse button
+    /// still held, so workspace switches never snapshot temporary preview
+    /// frames into `parked-windows.json` while keeping the gesture's release
+    /// context (`window`, `workspace`, `layout`, `pointer_bounds`, `shown`,
+    /// `started_in_fullscreen`) intact.
+    pub(in crate::app) fn suspend_gesture_preview(
+        &mut self,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) {
+        let Some((source, window, prev_target)) = self.gesture.as_mut().map(|overlay| {
+            let prev_target = match &mut overlay.kind {
+                OverlayKind::Drag {
+                    previewed_target,
+                    drop_outline,
+                    ..
+                } => {
+                    *drop_outline = None;
+                    previewed_target.take()
+                }
+                OverlayKind::Resize => None,
+            };
+            (overlay.workspace, overlay.window.clone(), prev_target)
+        }) else {
+            return;
+        };
+        let _ = self.restore_previewed_workspace(source, &window, true, outputs, cancelled);
+        if let Some(prev) = prev_target.filter(|&prev| prev != source) {
+            let _ = self.restore_previewed_workspace(prev, &window, true, outputs, cancelled);
+        }
+    }
+
+    /// Tear down a superseded `GestureOverlay`, restoring `other.workspace`
+    /// whenever `Some(other.workspace) != current_source` as well as any
+    /// cross-display `previewed_target`.
+    pub(in crate::app) fn restore_superseded_overlay(
+        &mut self,
+        other: GestureOverlay,
+        current_source: Option<WorkspaceId>,
+        preview: bool,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> usize {
+        let mut failed = 0;
+        if Some(other.workspace) != current_source {
+            failed += self.restore_previewed_workspace(
+                other.workspace,
+                &other.window,
+                preview,
+                outputs,
+                cancelled,
+            );
+        }
+        if let OverlayKind::Drag {
+            previewed_target: Some(prev),
+            ..
+        } = other.kind
+            && prev != other.workspace
+        {
+            failed +=
+                self.restore_previewed_workspace(prev, &other.window, preview, outputs, cancelled);
+        }
+        failed
+    }
+
+    pub(in crate::app) fn take_and_restore_superseded_gesture(
+        &mut self,
+        current_source: Option<WorkspaceId>,
+        preview: bool,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> usize {
+        let Some(other) = self.gesture.take() else {
+            return 0;
+        };
+        self.restore_superseded_overlay(other, current_source, preview, outputs, cancelled)
+    }
+
     /// Put `workspace`'s tiles back to its saved layout after a cross-display
     /// drag preview left `workspace`. While `preview` or `mouse_down()` is
     /// true, writes through `apply_managed_during_drag` so macOS does not
@@ -188,12 +291,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, String> {
         let Some(workspace) = self.workspaces.workspace_of(&window) else {
-            let _ = self.take_and_restore_previewed_target(&window, preview, &outputs, cancelled);
+            let _ = self.take_and_restore_superseded_gesture(None, preview, &outputs, cancelled);
             return self.cycle(outputs, cancelled);
         };
-        if !self.is_visible(workspace, &outputs) || self.parked.contains_key(&window) {
+        if !self.is_visible(workspace, &outputs)
+            || !self
+                .scope
+                .manages_selector(self.workspaces.assignment(workspace))
+            || self.parked.contains_key(&window)
+        {
             let failed =
-                self.take_and_restore_previewed_target(&window, preview, &outputs, cancelled);
+                self.take_and_restore_superseded_gesture(None, preview, &outputs, cancelled);
             return Ok(self.status(failed, &outputs));
         }
         let output = output_for(&self.workspaces, workspace, &outputs);
@@ -201,8 +309,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if self.workspaces.deck(workspace).is_monocle() {
             // Fullscreen Layout has no split to resize: the tile keeps its
             // display-sized frame once the button is released.
-            let prev_failed =
-                self.take_and_restore_previewed_target(&window, preview, &outputs, cancelled);
+            let prev_failed = self.take_and_restore_superseded_gesture(
+                (!preview).then_some(workspace),
+                preview,
+                &outputs,
+                cancelled,
+            );
             if preview {
                 return Ok(self.status(prev_failed, &outputs));
             }
@@ -212,7 +324,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(self.status(prev_failed + layout.failed, &outputs));
         }
         let prev_failed =
-            self.take_and_restore_previewed_target(&window, preview, &outputs, cancelled);
+            self.take_and_restore_superseded_gesture(Some(workspace), preview, &outputs, cancelled);
         if preview {
             self.gesture = Some(GestureOverlay {
                 window: window.clone(),

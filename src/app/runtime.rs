@@ -169,14 +169,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         // Once the button is up, a gesture whose mouse-up never arrived (an
         // unreadable final frame, #395) is over: its previews are undone once
-        // no Space slide or Mission Control hold is active.
-        if let WorkerCommand::Action(action, outputs) = &command
-            && !self.backend.mouse_down()
-            && !matches!(action, WorkerAction::Retile)
-            && (!matches!(action, WorkerAction::FocusHovered { .. })
-                || self.active_space_hold(outputs).is_none())
-        {
-            self.abandon_gesture(Some(outputs), cancelled);
+        // no Space slide or Mission Control hold is active. While held, explicit
+        // actions restore previewed siblings first so switches never park a
+        // temporary preview frame, while keeping the gesture's release context.
+        if let WorkerCommand::Action(action, outputs) = &command {
+            if !self.backend.mouse_down() {
+                if !matches!(action, WorkerAction::Retile)
+                    && (!matches!(action, WorkerAction::FocusHovered { .. })
+                        || self.active_space_hold(outputs).is_none())
+                {
+                    self.abandon_gesture(Some(outputs), cancelled);
+                }
+            } else if !matches!(
+                action,
+                WorkerAction::Retile
+                    | WorkerAction::FocusHovered { .. }
+                    | WorkerAction::MarkWrong(_)
+            ) {
+                self.suspend_gesture_preview(outputs, cancelled);
+            }
         }
         let (result, outputs) = match command {
             WorkerCommand::Action(action, outputs) => (

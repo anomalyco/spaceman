@@ -105,6 +105,19 @@ fn send_drop(
     result.unwrap()
 }
 
+fn send_action(
+    rt: &mut WorkspaceRuntime<FakeBackend>,
+    action: WorkerAction,
+    outputs: &macos::DisplayOutputs,
+) -> CycleStatus {
+    let command = WorkerCommand::Action(action, outputs.clone());
+    let Some(WorkerResult::Status { result, .. }) = rt.execute(command, &AtomicBool::new(false))
+    else {
+        panic!("expected worker status");
+    };
+    result.unwrap()
+}
+
 #[test]
 fn dragging_from_fullscreen_layout_onto_another_display_previews_and_moves() {
     let outputs = two_desk_outputs();
@@ -495,4 +508,241 @@ fn drag_outline_covers_same_display_and_empty_cross_display_and_clears_when_inac
         panic!("expected worker status");
     };
     assert_eq!(result.unwrap().drag_outline, None);
+}
+
+#[test]
+fn mid_drag_destination_switch_parks_saved_frame_and_clears_drag_outline() {
+    let outputs = two_desk_outputs();
+    let main_full = rect(0, 30, 2560, 1410);
+    let sec_full = rect(2560, 30, 2560, 1410);
+
+    let mut rt = setup_runtime(
+        "version = 1\n[settings]\nlayout = 'columns'\n",
+        &[
+            (10, ws(1), main_full),
+            (11, ws(1), main_full),
+            (60, ws(6), sec_full),
+        ],
+        &outputs,
+    );
+    rt.backend.mouse_down = true;
+
+    // Preview dragging `10` onto Secondary's right half: `60` shrinks to left half and `11` expands.
+    let preview = send_drop(&mut rt, 10, (4500, 735), None, true, &outputs);
+    assert!(preview.drag_outline.is_some());
+    assert_eq!(rt.backend.frames[&window(60)], rect(2560, 30, 1280, 1410));
+    assert_eq!(rt.backend.frames[&window(11)], main_full);
+
+    // Switch Secondary from Workspace 6 to Workspace 7 while the mouse button is still held:
+    // `suspend_gesture_preview` restores `11` and `60` BEFORE parking, so `parked-windows.json`
+    // records `60`'s saved `sec_full` frame (never the temporary 1280-wide preview frame), and
+    // `drag_outline` clears to `None`.
+    let switch = send_action(&mut rt, WorkerAction::SwitchWorkspace(ws(7)), &outputs);
+    assert_eq!(switch.drag_outline, None);
+    assert_eq!(rt.backend.persisted.get(&window(60)), Some(&sec_full));
+    assert_eq!(rt.backend.frames[&window(11)], rect(1280, 30, 1280, 1410));
+
+    // Releasing at the same point drops `10` onto Workspace 7 (#550), and switching back to
+    // Workspace 6 restores `60` at its full saved frame.
+    rt.backend.mouse_down = false;
+    send_drop(&mut rt, 10, (4500, 735), None, false, &outputs);
+    assert_eq!(rt.workspaces.workspace_of(&window(10)), Some(ws(7)));
+
+    send_action(&mut rt, WorkerAction::SwitchWorkspace(ws(6)), &outputs);
+    assert_eq!(rt.backend.frames[&window(60)], sec_full);
+}
+
+#[test]
+fn target_snapshot_invalidation_clears_stale_outline_and_reresolves_replaced_tile() {
+    let outputs = two_desk_outputs();
+    let main_full = rect(0, 30, 2560, 1410);
+    let sec_full = rect(2560, 30, 2560, 1410);
+
+    // 1. Layout change on destination workspace during a held drag clears `drag_outline`.
+    let mut rt = setup_runtime(
+        "version = 1\n[settings]\nlayout = 'columns'\n",
+        &[
+            (10, ws(1), main_full),
+            (11, ws(1), main_full),
+            (60, ws(6), sec_full),
+        ],
+        &outputs,
+    );
+    rt.backend.mouse_down = true;
+    let preview = send_drop(&mut rt, 10, (3840, 60), None, true, &outputs);
+    assert!(preview.drag_outline.is_some());
+
+    // A second tile binds on Workspace 6 while the drag is held: `target_snapshot` no longer matches.
+    rt.backend.frames.insert(window(62), sec_full);
+    bind(&mut rt, ws(6), &window(62));
+    let visible = rt.visible_workspaces(&outputs);
+    assert_eq!(
+        rt.status_for_visible(0, &visible, &outputs).drag_outline,
+        None
+    );
+
+    // 2. Native-tab replacement on `60` -> `61` keeps the same `LayoutTree` slot, but `slot_for_window(60)`
+    // is now `None`, so releasing at the identical point `(3840, 60)` re-resolves against `61` and splits above it.
+    let mut tab_win = window(60);
+    tab_win.app.pid = 60;
+    let replaced = crate::PhysicalWindowId {
+        app: tab_win.app.clone(),
+        window_id: 61,
+    };
+    let mut initial_obs = observation_for_windows(
+        "com.example.Main",
+        &window(10),
+        &[(window(10), main_full), (window(11), main_full)],
+    );
+    initial_obs
+        .applications
+        .extend(observation_for("com.example.Tab", &tab_win, sec_full).applications);
+    let backend = FakeBackend {
+        frames: [
+            (window(10), main_full),
+            (window(11), main_full),
+            (tab_win.clone(), sec_full),
+            (replaced.clone(), sec_full),
+        ]
+        .into_iter()
+        .collect(),
+        observation: Some(initial_obs),
+        focused: Some(window(10)),
+        frontmost: Some(window(10).app),
+        ..FakeBackend::default()
+    };
+    let config = Config::parse("version = 1\n[settings]\nlayout = 'columns'\n").unwrap();
+    let mut rt = runtime_with_config(backend, config);
+    bind(&mut rt, ws(1), &window(10));
+    bind(&mut rt, ws(1), &window(11));
+    bind(&mut rt, ws(6), &tab_win);
+    send_action(&mut rt, WorkerAction::Retile, &outputs);
+
+    let original_slot = rt.workspaces.engine(ws(6)).slot_for_window(&tab_win);
+    rt.backend.mouse_down = true;
+    send_drop(&mut rt, 10, (3840, 60), None, true, &outputs);
+
+    // Background `Retile` observes `tab_win` replaced in-place by `replaced` in the same native tab group.
+    rt.backend.frames.remove(&tab_win);
+    rt.backend.frames.insert(replaced.clone(), sec_full);
+    rt.backend.focused = Some(replaced.clone());
+    rt.backend.frontmost = Some(replaced.app.clone());
+    let mut obs = observation_for_windows(
+        "com.example.Main",
+        &window(10),
+        &[
+            (window(10), rt.backend.frames[&window(10)]),
+            (window(11), rt.backend.frames[&window(11)]),
+        ],
+    );
+    obs.applications
+        .extend(observation_for("com.example.Tab", &replaced, sec_full).applications);
+    obs.mouse_down = false;
+    rt.backend.observation = Some(obs);
+    send_action(&mut rt, WorkerAction::Retile, &outputs);
+    assert_eq!(
+        rt.workspaces.engine(ws(6)).slot_for_window(&replaced),
+        original_slot
+    );
+    assert_eq!(rt.workspaces.engine(ws(6)).slot_for_window(&tab_win), None);
+
+    rt.backend.mouse_down = false;
+    let commit = send_drop(&mut rt, 10, (3840, 60), None, false, &outputs);
+    assert_eq!(commit.drag_outline, None);
+    assert_eq!(rt.backend.frames[&window(10)], rect(2560, 30, 2560, 705));
+    assert_eq!(rt.backend.frames[&replaced], rect(2560, 735, 2560, 705));
+}
+#[test]
+fn superseded_gesture_and_undo_arrangement_restore_previous_source_and_target_workspaces() {
+    let outputs = two_desk_outputs();
+    let main_full = rect(0, 30, 2560, 1410);
+    let sec_full = rect(2560, 30, 2560, 1410);
+
+    let mut rt = setup_runtime(
+        "version = 1\n[settings]\nlayout = 'columns'\n",
+        &[
+            (10, ws(1), main_full),
+            (11, ws(1), main_full),
+            (60, ws(6), sec_full),
+            (61, ws(6), sec_full),
+        ],
+        &outputs,
+    );
+    rt.backend.mouse_down = true;
+
+    // Preview `10` (Workspace 1) onto Workspace 6: `11` on Workspace 1 expands to full width.
+    send_drop(&mut rt, 10, (3200, 735), None, true, &outputs);
+    assert_eq!(rt.backend.frames[&window(11)], main_full);
+
+    // Supersede with a drag preview of `60` on Workspace 6: `other.workspace` (Workspace 1) is restored!
+    send_drop(&mut rt, 60, (4500, 735), None, true, &outputs);
+    assert_eq!(rt.backend.frames[&window(11)], rect(1280, 30, 1280, 1410));
+
+    // `UndoArrangement` mid-drag abandons any active gesture cleanly.
+    assert!(rt.gesture.is_some());
+    rt.execute(
+        WorkerCommand::UndoArrangement(Some(outputs)),
+        &AtomicBool::new(false),
+    );
+    assert!(rt.gesture.is_none());
+}
+
+#[test]
+fn managed_display_scope_ignores_cross_display_drag_onto_unmanaged_display() {
+    let outputs = two_desk_outputs();
+    let main_full = rect(0, 30, 2560, 1410);
+    let sec_full = rect(2560, 30, 2560, 1410);
+
+    let backend = FakeBackend {
+        frames: [
+            (window(10), main_full),
+            (window(11), main_full),
+            (window(60), sec_full),
+        ]
+        .into_iter()
+        .collect(),
+        focused: Some(window(10)),
+        frontmost: Some(window(10).app),
+        mouse_down: true,
+        ..FakeBackend::default()
+    };
+    let config = Config::parse("version = 1\n[settings]\nlayout = 'columns'\n").unwrap();
+    let mut rt = WorkspaceRuntime::with_backend_and_config(
+        ManagementScope::Main,
+        backend,
+        HashMap::new(),
+        config,
+    );
+    bind(&mut rt, ws(1), &window(10));
+    bind(&mut rt, ws(1), &window(11));
+    bind(&mut rt, ws(6), &window(60));
+    rt.layout_workspace(ws(1), main_full, &AtomicBool::new(false));
+
+    assert_eq!(rt.shown_at((3840, 735), &outputs), None);
+
+    // Split mode: dragging from managed Main onto unmanaged Secondary neither outlines nor touches `60`.
+    rt.backend.calls.clear();
+    let preview = send_drop(&mut rt, 10, (3840, 735), None, true, &outputs);
+    assert_eq!(preview.drag_outline, None);
+    assert_eq!(rt.backend.frames[&window(60)], sec_full);
+    assert!(
+        rt.backend
+            .calls
+            .iter()
+            .all(|call| !matches!(call, BackendCall::Apply(w, _) if *w == window(60)))
+    );
+
+    rt.backend.mouse_down = false;
+    send_drop(&mut rt, 10, (3840, 735), None, false, &outputs);
+    assert_eq!(rt.workspaces.workspace_of(&window(10)), Some(ws(1)));
+    assert_eq!(rt.backend.frames[&window(10)], rect(0, 30, 1280, 1410));
+
+    // Fullscreen Layout on Main: dragging onto unmanaged Secondary is likewise ignored.
+    send_action(&mut rt, WorkerAction::ToggleFullscreenLayout, &outputs);
+    rt.backend.mouse_down = true;
+    let fs_preview = send_drop(&mut rt, 10, (3840, 735), None, true, &outputs);
+    assert_eq!(fs_preview.drag_outline, None);
+    rt.backend.mouse_down = false;
+    send_drop(&mut rt, 10, (3840, 735), None, false, &outputs);
+    assert_eq!(rt.workspaces.workspace_of(&window(10)), Some(ws(1)));
 }

@@ -34,6 +34,7 @@ impl MainThreadAgent {
             // lay out both Spaces' windows together, so stop it, and retile
             // once the slide settles (#334).
             self.last_activity = Instant::now();
+            self.set_drag_outline(None);
             if self.worker.is_interruptible_busy() {
                 self.cancelled.store(true, Ordering::Release);
             }
@@ -112,15 +113,10 @@ impl MainThreadAgent {
             self.worker
                 .send_with_outputs(|outputs| WorkerCommand::Gesture(gesture, true, outputs));
         }
-        let mouse_was_down = self.mouse_was_down;
-        self.tick_hover(mouse_down || mouse_was_down);
+        self.tick_hover(mouse_down || self.mouse_was_down);
         self.mouse_was_down = mouse_down;
         self.dispatch_pending_input();
-        if !mouse_down
-            && !mouse_was_down
-            && !self.gesture_tracker.is_active()
-            && !self.worker.is_busy()
-        {
+        if !mouse_down || !self.gesture_tracker.has_drop_preview() {
             self.set_drag_outline(None);
         }
         if !mouse_down

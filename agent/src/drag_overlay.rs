@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::{
     Color, Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput,
-    OverlayOptions, OverlayPlacement, OverlaySpec, Spring, SpringPair, Transition, el,
+    OverlayOptions, OverlayPlacement, OverlaySpec, Spring, SpringPair, Transition, Tx, el,
 };
 use spaceman::app::UiDragOutline;
 
@@ -24,6 +24,7 @@ pub const TRAVEL: Spring = Spring::new(0.16, 0.0);
 
 const ENTER: Spring = Spring::new(0.10, 0.0);
 const EXIT: Spring = Spring::new(0.09, 0.0);
+const DISPLAY_CHECK: Duration = Duration::from_millis(250);
 const REVEAL_FADE: Duration = Duration::from_millis(33);
 const LEAVE_FADE: Duration = Duration::from_millis(90);
 
@@ -47,6 +48,7 @@ enum PanelAction {
 
 #[derive(Default)]
 struct OverlayState {
+    handle: Option<OverlayHandle<OverlayState>>,
     outline: Option<UiDragOutline>,
     display: Option<u32>,
     visible: bool,
@@ -91,12 +93,30 @@ impl OverlayState {
                 }
                 self.visible = false;
                 self.outline = None;
+                self.display = None;
                 self.reduce_motion = reduce_motion;
                 PanelAction::Hide {
                     instant: reduce_motion,
                 }
             }
         }
+    }
+
+    /// Dismisses the overlay if its display is no longer among `connected_ids`.
+    fn dismiss_if_disconnected(&mut self, connected_ids: impl IntoIterator<Item = u32>) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let Some(display) = self.display else {
+            return false;
+        };
+        if connected_ids.into_iter().any(|id| id == display) {
+            return false;
+        }
+        self.visible = false;
+        self.outline = None;
+        self.display = None;
+        true
     }
 }
 
@@ -142,10 +162,14 @@ pub fn install<S: 'static>(app: &mut rune::App<S>) -> DragOverlayDriver {
             ..Default::default()
         })
         .animate_reveal()
-        .release_gpu_when_hidden();
-    DragOverlayDriver {
-        handle: app.overlay(spec, OverlayState::default()),
-    }
+        .release_gpu_when_hidden()
+        .poll(overlay_poll);
+    let handle = app.overlay(spec, OverlayState::default());
+    let inner = handle.clone();
+    handle.update(move |state, _| {
+        state.handle = Some(inner);
+    });
+    DragOverlayDriver { handle }
 }
 
 impl DragOverlayDriver {
@@ -174,6 +198,7 @@ impl DragOverlayDriver {
                         tx.instant();
                     }
                     handle.fade_in(REVEAL_FADE);
+                    tx.wake_after(DISPLAY_CHECK);
                     true
                 }
                 PanelAction::Update {
@@ -188,6 +213,7 @@ impl DragOverlayDriver {
                     if instant {
                         tx.instant();
                     }
+                    tx.wake_after(DISPLAY_CHECK);
                     true
                 }
                 PanelAction::Hide { instant } => {
@@ -199,6 +225,19 @@ impl DragOverlayDriver {
                 }
             });
     }
+}
+
+fn overlay_poll(state: &mut OverlayState, _clock: f64, tx: &mut Tx) -> bool {
+    if state.dismiss_if_disconnected(hud::display_ids().into_values()) {
+        if let Some(handle) = &state.handle {
+            handle.hide();
+        }
+        return false;
+    }
+    if state.visible && state.display.is_some() {
+        tx.wake_after(DISPLAY_CHECK);
+    }
+    false
 }
 
 fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
@@ -342,18 +381,48 @@ mod tests {
         );
         // Crossing onto another display retargets with `instant: true` so it never travels across screens.
         assert_eq!(
-            state.apply(Some((other_display, 2)), false),
+            state.apply(Some((other_display.clone(), 2)), false),
             PanelAction::Update {
                 display: 2,
                 retarget: true,
                 instant: true,
             }
         );
-        // Hiding fades out once and ignores redundant hides.
+        // Hiding fades out once, clears `self.display`, and ignores redundant hides.
         assert_eq!(
             state.apply(None, false),
             PanelAction::Hide { instant: false }
         );
+        assert_eq!(state.display, None);
         assert_eq!(state.apply(None, false), PanelAction::Noop);
+
+        // Showing again on the SAME display ID after `Hide` re-applies `set_display` (`retarget: true`).
+        assert_eq!(
+            state.apply(Some((other_display.clone(), 2)), false),
+            PanelAction::Show {
+                display: 2,
+                retarget: true,
+                instant: true,
+            }
+        );
+
+        // Display disconnect poll: stays up while connected, dismisses and clears state once unplugged.
+        assert!(!state.dismiss_if_disconnected([1, 2]));
+        assert!(state.visible);
+        assert!(state.dismiss_if_disconnected([1]));
+        assert!(!state.visible);
+        assert_eq!(state.outline, None);
+        assert_eq!(state.display, None);
+        assert!(!state.dismiss_if_disconnected([1]));
+
+        // Re-showing on display 2 after disconnect also retargets cleanly.
+        assert_eq!(
+            state.apply(Some((other_display, 2)), false),
+            PanelAction::Show {
+                display: 2,
+                retarget: true,
+                instant: true,
+            }
+        );
     }
 }

@@ -3,7 +3,7 @@ mod cross_display;
 
 use super::super::input::PointerBounds;
 use super::super::*;
-use super::gesture::{GestureOverlay, OverlayKind, ShownDrop};
+use super::gesture::{GestureOverlay, OverlayKind, ShownDrop, TargetSnapshot};
 #[cfg(test)]
 pub(in crate::app) use bands::{DISPLAY_EDGE_DROP_BAND, display_edge_bands, display_row_bands};
 use bands::{display_edge_or_row_drop, drop_direction};
@@ -56,7 +56,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, String> {
         let Some(source) = self.workspaces.workspace_of(&window) else {
-            let _ = self.take_and_restore_previewed_target(&window, preview, &outputs, cancelled);
+            let _ = self.take_and_restore_superseded_gesture(None, preview, &outputs, cancelled);
             if !preview
                 && let Some(moved) =
                     self.drop_floating_window(window.clone(), outputs.clone(), cancelled)
@@ -65,9 +65,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             return self.cycle(outputs, cancelled);
         };
-        if !self.is_visible(source, &outputs) || self.parked.contains_key(&window) {
+        if !self.is_visible(source, &outputs)
+            || !self
+                .scope
+                .manages_selector(self.workspaces.assignment(source))
+            || self.parked.contains_key(&window)
+        {
             let failed =
-                self.take_and_restore_previewed_target(&window, preview, &outputs, cancelled);
+                self.take_and_restore_superseded_gesture(None, preview, &outputs, cancelled);
             return Ok(self.status(failed, &outputs));
         }
         let source_output = output_for(&self.workspaces, source, &outputs);
@@ -109,6 +114,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         layout: self.workspaces.engine(source).layout().clone(),
                         pointer_bounds: merged_bounds,
                         shown: Some((point, DropTarget::IgnoredFullscreen)),
+                        target_snapshot: None,
                         previewed_target: None,
                         drop_outline: None,
                         started_in_fullscreen: true,
@@ -129,20 +135,44 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return self.settle_moved_mid_drag(&window, left, source, preview, &outputs, cancelled);
         }
 
-        let (pre_drag_layout, effective_bounds, shown, prev_target, mut restored_failed) =
-            self.drag_overlay(&window, source, bounds, preview, &outputs, cancelled);
+        let (
+            pre_drag_layout,
+            effective_bounds,
+            shown,
+            target_snapshot,
+            prev_target,
+            mut restored_failed,
+        ) = self.drag_overlay(&window, source, bounds, preview, &outputs, cancelled);
         let source_settings = self.layout_settings(source_output);
         // Released where the last preview was shown, with the pointer nowhere
         // new since, the drop is what that preview showed, even if settings
         // changed in between (#390). A destination workspace that stopped
         // being shown on the display under the pointer while the button was
-        // held no longer stands, whether it was hidden (#550) or moved to
-        // another display (#605).
+        // held no longer stands, whether it was hidden (#550), moved to
+        // another display (#605), or changed deck/layout/tile bindings.
         let shown = shown.filter(|(at, target)| {
             *at == point
                 && match target {
-                    DropTarget::OtherWorkspace { workspace, .. } => {
+                    DropTarget::OtherWorkspace { workspace, drop } => {
                         self.shown_at(point, &outputs) == Some(*workspace)
+                            && target_snapshot.as_ref().is_some_and(
+                                |(snap_ws, snap_deck, snap_layout)| {
+                                    *snap_ws == *workspace
+                                        && *snap_deck == self.workspaces.deck(*workspace)
+                                        && snap_layout
+                                            == self.workspaces.engine(*workspace).layout()
+                                },
+                            )
+                            && match drop {
+                                CrossDisplayDrop::Tile { target, .. } => self
+                                    .workspaces
+                                    .engine(*workspace)
+                                    .slot_for_window(target)
+                                    .is_some(),
+                                CrossDisplayDrop::DisplayEdge(_) | CrossDisplayDrop::Default => {
+                                    true
+                                }
+                            }
                     }
                     DropTarget::IgnoredFullscreen => false,
                     _ => !source_is_monocle,
@@ -179,6 +209,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 drop,
             } => {
                 if preview {
+                    let target_snapshot = Some((
+                        target_ws,
+                        self.workspaces.deck(target_ws),
+                        self.workspaces.engine(target_ws).layout().clone(),
+                    ));
                     let (preview_failed, previewed_target, drop_outline) = self
                         .preview_cross_display_drop(
                             &window,
@@ -202,6 +237,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                                     drop,
                                 },
                             )),
+                            target_snapshot,
                             previewed_target,
                             drop_outline,
                             started_in_fullscreen,
@@ -293,29 +329,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
     }
 
-    pub(super) fn take_and_restore_previewed_target(
-        &mut self,
-        dragged: &crate::PhysicalWindowId,
-        preview: bool,
-        outputs: &macos::DisplayOutputs,
-        cancelled: &AtomicBool,
-    ) -> usize {
-        let Some(overlay) = self.gesture.take() else {
-            return 0;
-        };
-        let OverlayKind::Drag {
-            previewed_target: Some(target),
-            ..
-        } = overlay.kind
-        else {
-            return 0;
-        };
-        if target == overlay.workspace {
-            return 0;
-        }
-        self.restore_previewed_workspace(target, dragged, preview, outputs, cancelled)
-    }
-
     fn take_fullscreen_drag_state(
         &mut self,
         window: &crate::PhysicalWindowId,
@@ -349,22 +362,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     });
                 (pointer_bounds, failed)
             }
-            Some(other) => {
-                let failed = match other.kind {
-                    OverlayKind::Drag {
-                        previewed_target: Some(prev),
-                        ..
-                    } if prev != other.workspace => self.restore_previewed_workspace(
-                        prev,
-                        &other.window,
-                        preview,
-                        outputs,
-                        cancelled,
-                    ),
-                    _ => 0,
-                };
-                (bounds, failed)
-            }
+            Some(other) => (
+                bounds,
+                self.restore_superseded_overlay(
+                    other,
+                    (!preview).then_some(source),
+                    preview,
+                    outputs,
+                    cancelled,
+                ),
+            ),
             None => (bounds, 0),
         }
     }
@@ -479,6 +486,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         crate::layout_tree::LayoutTree,
         Option<PointerBounds>,
         Option<ShownDrop>,
+        Option<TargetSnapshot>,
         Option<WorkspaceId>,
         usize,
     ) {
@@ -491,6 +499,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         layout,
                         mut pointer_bounds,
                         shown,
+                        target_snapshot,
                         previewed_target,
                         ..
                     },
@@ -508,27 +517,36 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let shown = shown.filter(|_| pointer_bounds == shown_with);
                 let current = self.workspaces.engine(source).layout();
                 if *current != layout {
-                    return (current.clone(), pointer_bounds, None, previewed_target, 0);
+                    return (
+                        current.clone(),
+                        pointer_bounds,
+                        None,
+                        None,
+                        previewed_target,
+                        0,
+                    );
                 }
-                (layout, pointer_bounds, shown, previewed_target, 0)
+                (
+                    layout,
+                    pointer_bounds,
+                    shown,
+                    target_snapshot,
+                    previewed_target,
+                    0,
+                )
             }
             Some(other) => {
-                let failed = match other.kind {
-                    OverlayKind::Drag {
-                        previewed_target: Some(prev),
-                        ..
-                    } if prev != other.workspace => self.restore_previewed_workspace(
-                        prev,
-                        &other.window,
-                        preview,
-                        outputs,
-                        cancelled,
-                    ),
-                    _ => 0,
-                };
+                let failed = self.restore_superseded_overlay(
+                    other,
+                    Some(source),
+                    preview,
+                    outputs,
+                    cancelled,
+                );
                 (
                     self.workspaces.engine(source).layout().clone(),
                     bounds,
+                    None,
                     None,
                     None,
                     failed,
@@ -537,6 +555,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             None => (
                 self.workspaces.engine(source).layout().clone(),
                 bounds,
+                None,
                 None,
                 None,
                 0,
@@ -584,6 +603,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .find(|tile| {
                         tile.workspace != source
                             && tile.window != *window
+                            && self
+                                .scope
+                                .manages_selector(self.workspaces.assignment(tile.workspace))
                             && tile.frame.contains(point.0, point.1)
                     })
                     .map(|tile| tile.workspace)
@@ -599,7 +621,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         DropTarget::None
     }
 
-    /// The workspace shown on the display under `point`, if any.
+    /// The managed workspace shown on the display under `point`, if any.
     pub(in crate::app) fn shown_at(
         &self,
         point: (i32, i32),
@@ -608,7 +630,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let display = outputs.display_at(point)?;
         self.visible_workspaces(outputs)
             .into_iter()
-            .find(|resolved| resolved.display_id == display.id)
+            .find(|resolved| {
+                resolved.display_id == display.id && self.scope.manages_selector(&resolved.selector)
+            })
             .map(|resolved| resolved.workspace)
     }
 
@@ -673,6 +697,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     layout: pre_drag_layout,
                     pointer_bounds: effective_bounds,
                     shown: Some(shown),
+                    target_snapshot: None,
                     previewed_target: None,
                     drop_outline,
                     started_in_fullscreen,
