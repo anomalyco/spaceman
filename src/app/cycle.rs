@@ -36,6 +36,7 @@ pub(super) const OMISSION_SETTLE: Duration = Duration::from_secs(2);
 struct ReconcileDisplayContext<'a> {
     observation: &'a crate::NativeObservation,
     affinity_policy: &'a FrozenAffinityPolicy,
+    pre_focus: Option<&'a crate::PhysicalWindowId>,
     server_frames: Option<&'a HashMap<u32, crate::Rect>>,
     onscreen_frames: Option<&'a HashMap<u32, crate::Rect>>,
     cancelled: &'a AtomicBool,
@@ -293,6 +294,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // on screen no earlier than the snapshot that may have omitted it.
         let onscreen_snapshot = self.backend.onscreen_window_frames();
         let mut close_recheck = affinity_policy.handoff_recheck;
+        let pre_focus = focused_is_frontmost
+            .then(|| self.effective_focus(focused.clone()))
+            .flatten();
         for resolved in &visible {
             if !self.scope.manages_selector(&resolved.selector) {
                 continue;
@@ -302,6 +306,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 ReconcileDisplayContext {
                     observation: &observation,
                     affinity_policy: &affinity_policy,
+                    pre_focus: pre_focus.as_ref(),
                     server_frames: server_snapshot.as_ref(),
                     onscreen_frames: onscreen_snapshot.as_ref(),
                     cancelled,
@@ -411,6 +416,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let ReconcileDisplayContext {
             observation,
             affinity_policy,
+            pre_focus,
             server_frames,
             onscreen_frames,
             cancelled,
@@ -527,105 +533,77 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             server_frames,
             onscreen_frames,
         );
-        let (reconciliation, restored_space) = if let Some((reconciliation, spacing_changed)) = self
+        let (restored_decisions, added_decisions, restored_space) = if let Some(restored) = self
             .try_restore_departed_space(
                 resolved,
-                ticket,
-                departing_space.is_some(),
-                &scoped_observation,
-                &settings,
-                server_frames,
-                onscreen_frames,
+                space_return::SpaceReturnContext {
+                    ticket,
+                    departing: departing_space.is_some(),
+                    scoped_observation: &scoped_observation,
+                    settings: &settings,
+                    non_tab_windows: &non_tab_windows,
+                    pre_focus,
+                    server_frames,
+                    onscreen_frames,
+                },
             )? {
-            if spacing_changed {
+            if restored.spacing_changed {
                 settings.frame_tolerance = 0;
             }
-            (reconciliation, true)
+            (restored.restored_decisions, restored.added_decisions, true)
         } else {
-            let recalled_tiles: HashMap<
-                crate::PhysicalWindowId,
-                crate::window_memory::RememberedTile,
-            > = scoped_observation
-                .applications
-                .iter()
-                .filter_map(|app| match app {
-                    crate::AppObservation::Complete { windows, .. } => Some(windows),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|window| {
-                    Some((
-                        window.id.clone(),
-                        self.recalled_tile(&window.id, workspace)?,
-                    ))
-                })
-                .collect();
-            let known_bundles: HashMap<AppInstanceId, String> = if recalled_tiles.is_empty() {
-                HashMap::new()
-            } else {
-                self.workspaces
-                    .engine(workspace)
-                    .model()
-                    .workspace
-                    .slots
-                    .iter()
-                    .filter_map(|slot| {
-                        let app = &slot.identity_window().app;
-                        Some((app.clone(), self.bundle_id(app)?.to_owned()))
-                    })
-                    .collect()
-            };
-            let engine = self.workspaces.engine_mut(workspace);
-            engine.set_non_tab_windows(non_tab_windows);
-            engine.set_recalled_tiles(recalled_tiles, known_bundles);
-            let reconciliation = engine
-                .accept(ticket, &scoped_observation, &settings)
-                .map_err(|error| format!("stale workspace cycle: {error:?}"))?;
-            (reconciliation, false)
+            let reconciliation = self.accept_scoped_observation(
+                workspace,
+                ticket,
+                &scoped_observation,
+                &settings,
+                non_tab_windows,
+            )?;
+            (Vec::new(), reconciliation.decisions, false)
         };
         self.commit_departing_space(departing_space);
         self.settle_native_fullscreen_positions(workspace, fullscreen_positions, server_frames);
-        self.log_binding_decisions(workspace, &reconciliation.decisions, affinity_policy);
+        self.log_binding_decisions(workspace, &restored_decisions, affinity_policy);
+        self.log_binding_decisions(workspace, &added_decisions, affinity_policy);
+        for decision in &added_decisions {
+            let Decision::WindowInserted { window, .. } = decision else {
+                continue;
+            };
+            let affinity = affinity_policy.windows.get(window).copied();
+            let source = match affinity {
+                Some(FrozenWindowAffinity::ExplicitRoute(_)) => PlacementSource::Rule,
+                Some(FrozenWindowAffinity::Inferred(_)) => PlacementSource::Recall,
+                Some(
+                    FrozenWindowAffinity::CurrentDisplay
+                    | FrozenWindowAffinity::FocusedEmptyDisplay(_),
+                )
+                | None => PlacementSource::Active,
+                Some(_) => continue,
+            };
+            if let Some(owner) = self.workspaces.workspace_of(window) {
+                self.note_placement(window, source, owner);
+            }
+            if matches!(affinity, Some(FrozenWindowAffinity::FocusedEmptyDisplay(_))) {
+                self.focus.set_empty_choice(None);
+                self.record_focused_workspace(workspace);
+                if self.backend.focused_window().as_ref() != Some(window) {
+                    let reported = self.backend.focused_window();
+                    let _: bool = self.request_focus(window, [reported]);
+                }
+            }
+        }
+        let inserted: Vec<_> = added_decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                Decision::WindowInserted { window, .. } => Some(window),
+                _ => None,
+            })
+            .collect();
         if !restored_space {
-            for decision in &reconciliation.decisions {
-                let Decision::WindowInserted { window, .. } = decision else {
-                    continue;
-                };
-                let affinity = affinity_policy.windows.get(window).copied();
-                let source = match affinity {
-                    Some(FrozenWindowAffinity::ExplicitRoute(_)) => PlacementSource::Rule,
-                    Some(FrozenWindowAffinity::Inferred(_)) => PlacementSource::Recall,
-                    Some(
-                        FrozenWindowAffinity::CurrentDisplay
-                        | FrozenWindowAffinity::FocusedEmptyDisplay(_),
-                    )
-                    | None => PlacementSource::Active,
-                    Some(_) => continue,
-                };
-                if let Some(owner) = self.workspaces.workspace_of(window) {
-                    self.note_placement(window, source, owner);
-                }
-                if matches!(affinity, Some(FrozenWindowAffinity::FocusedEmptyDisplay(_))) {
-                    self.focus.set_empty_choice(None);
-                    self.record_focused_workspace(workspace);
-                    if self.backend.focused_window().as_ref() != Some(window) {
-                        let reported = self.backend.focused_window();
-                        let _: bool = self.request_focus(window, [reported]);
-                    }
-                }
-            }
-            let inserted: Vec<_> = reconciliation
-                .decisions
-                .iter()
-                .filter_map(|decision| match decision {
-                    Decision::WindowInserted { window, .. } => Some(window),
-                    _ => None,
-                })
-                .collect();
             self.settle_fullscreen_set_aside(workspace, &fullscreen_before, &inserted);
-            if !inserted.is_empty() && self.workspaces.deck(workspace).is_monocle() {
-                *fullscreen_hud = Some(workspace);
-            }
+        }
+        if !inserted.is_empty() && self.workspaces.deck(workspace).is_monocle() {
+            *fullscreen_hud = Some(workspace);
         }
         let bound: HashSet<_> = self
             .workspaces

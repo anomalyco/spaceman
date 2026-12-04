@@ -9,11 +9,11 @@
 //! Right before a Space slide releases a workspace's tiles on a display, their
 //! slot bindings, layout tree, weights, Fullscreen Layout mode and focused-tile
 //! intent are saved in memory under `(workspace, display_id)`. When a Space
-//! slide brings the exact same live windows back onto that workspace and
-//! display with no missing or extra windows and no uncertain observations, the
-//! saved layout is restored in place; if any window closed, moved to another
-//! Space, floated, joined another workspace, or a new window appeared, the
-//! snapshot is discarded and ordinary tiling runs.
+//! slide brings every saved window back onto that workspace and display with no
+//! missing windows and no uncertain observations, the saved layout is restored
+//! first and any newly arrived windows are placed through normal tiling rules
+//! (#878); if any saved window closed, moved to another Space, floated, or
+//! joined another workspace, the snapshot is discarded and ordinary tiling runs.
 //!
 //! A cycle that runs mid-swipe, before the swipe's hold starts, can see the
 //! returning windows beside the departing desktop's still-visible tiles. It
@@ -28,11 +28,13 @@
 //! windows arrive from off screen beside the departing tiles saves the same
 //! provisional layout before tiling them together (#857).
 //!
-//! A Control+arrow return brings the exact same windows on screen moments
-//! before macOS reports the Space change, so no hold covers the cycle that
-//! sees them and the previous slide no longer counts as just settled. That
-//! cycle keeps the saved layout for the pass after the report instead of
-//! discarding it, for at most [`PRE_REPORT_HOLD`] (#862).
+//! A Control+arrow return brings the saved windows on screen moments before
+//! macOS reports the Space change, so no hold covers the cycle that sees them
+//! and the previous slide no longer counts as just settled. That cycle keeps
+//! the saved layout for the pass after the report instead of discarding it, for
+//! at most [`PRE_REPORT_HOLD`] (#862).
+
+mod departure;
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
@@ -44,8 +46,8 @@ const MAX_DEPARTED_SPACES_PER_KEY: usize = 16;
 /// the one to keep while the slide that brought them finishes (#848, #857).
 const PROVISIONAL_FRESH: Duration = Duration::from_secs(4);
 
-/// How long a saved layout whose exact windows came back on screen before
-/// macOS reported the Space change waits for that report to settle (#862).
+/// How long a saved layout whose windows came back on screen before macOS
+/// reported the Space change waits for that report to settle (#862).
 const PRE_REPORT_HOLD: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
@@ -64,6 +66,23 @@ pub(in crate::app) struct PendingSpaceDeparture {
     snapshot: DepartedSpaceSnapshot,
 }
 
+pub(super) struct SpaceReturnContext<'a> {
+    pub(super) ticket: crate::CycleTicket,
+    pub(super) departing: bool,
+    pub(super) scoped_observation: &'a crate::NativeObservation,
+    pub(super) settings: &'a Settings,
+    pub(super) non_tab_windows: &'a HashSet<crate::PhysicalWindowId>,
+    pub(super) pre_focus: Option<&'a crate::PhysicalWindowId>,
+    pub(super) server_frames: Option<&'a HashMap<u32, crate::Rect>>,
+    pub(super) onscreen_frames: Option<&'a HashMap<u32, crate::Rect>>,
+}
+
+pub(super) struct SpaceRestore {
+    pub(super) restored_decisions: Vec<Decision>,
+    pub(super) added_decisions: Vec<Decision>,
+    pub(super) spacing_changed: bool,
+}
+
 struct DepartedSpaceSnapshot {
     windows: HashSet<crate::PhysicalWindowId>,
     engine: EngineSpaceSnapshot,
@@ -73,9 +92,44 @@ struct DepartedSpaceSnapshot {
     minimum_sizes: HashMap<crate::PhysicalWindowId, (i32, i32)>,
     constrained: HashMap<crate::PhysicalWindowId, (crate::Rect, crate::Rect)>,
     saved_at: Instant,
-    /// When a cycle first saw these exact windows back on screen with no
+    /// When a cycle first saw these saved windows back on screen with no
     /// slide just settled, keeping the layout for the coming report (#862).
     awaiting_report_since: Option<Instant>,
+    /// Newly arrived windows already bound beside `windows` by an early
+    /// pre-settle pass on this return (#842, #862, #878).
+    pre_settled_extras: HashSet<crate::PhysicalWindowId>,
+}
+
+impl DepartedSpaceSnapshot {
+    fn claims_bound(&self, window: &crate::PhysicalWindowId) -> bool {
+        self.windows.contains(window) || self.pre_settled_extras.contains(window)
+    }
+
+    fn sync_pre_settled_extras(&mut self, currently_bound: &HashSet<crate::PhysicalWindowId>) {
+        if self.windows.is_subset(currently_bound) {
+            self.pre_settled_extras
+                .retain(|window| currently_bound.contains(window));
+        } else {
+            self.pre_settled_extras.clear();
+        }
+    }
+
+    fn note_pre_settled_extras(
+        &mut self,
+        observed_here: &HashSet<crate::PhysicalWindowId>,
+        currently_bound: &HashSet<crate::PhysicalWindowId>,
+    ) {
+        if self.windows.is_subset(observed_here) {
+            self.pre_settled_extras.extend(
+                observed_here
+                    .iter()
+                    .filter(|window| {
+                        !self.windows.contains(*window) && !currently_bound.contains(*window)
+                    })
+                    .cloned(),
+            );
+        }
+    }
 }
 
 impl DepartedSpaces {
@@ -94,6 +148,9 @@ impl DepartedSpaces {
     pub(in crate::app) fn forget_window(&mut self, window: &crate::PhysicalWindowId) {
         self.by_target.retain(|_, snapshots| {
             snapshots.retain(|snapshot| !snapshot.windows.contains(window));
+            for snapshot in snapshots.iter_mut() {
+                snapshot.pre_settled_extras.remove(window);
+            }
             !snapshots.is_empty()
         });
         self.provisional
@@ -151,6 +208,28 @@ fn eligible_for_workspace(
     }
 }
 
+fn scope_to_windows(
+    observation: &crate::NativeObservation,
+    keep: &HashSet<crate::PhysicalWindowId>,
+) -> crate::NativeObservation {
+    let mut scoped = observation.clone();
+    for app in &mut scoped.applications {
+        if let crate::AppObservation::Complete {
+            focused, windows, ..
+        } = app
+        {
+            windows.retain(|window| keep.contains(&window.id));
+            if focused
+                .as_ref()
+                .is_some_and(|focused| !windows.iter().any(|window| &window.id == focused))
+            {
+                *focused = None;
+            }
+        }
+    }
+    scoped
+}
+
 fn complete_windows(observation: &crate::NativeObservation) -> HashSet<crate::PhysicalWindowId> {
     observation
         .applications
@@ -165,186 +244,6 @@ fn complete_windows(observation: &crate::NativeObservation) -> HashSet<crate::Ph
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
-    /// Snapshot `resolved`'s settled tiles right before a macOS Space slide
-    /// releases them onto the desktop just left.
-    pub(super) fn capture_departing_space(
-        &mut self,
-        resolved: &ResolvedWorkspace,
-        scoped_observation: &crate::NativeObservation,
-        settings: &Settings,
-        server_frames: Option<&HashMap<u32, crate::Rect>>,
-        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
-    ) -> Option<PendingSpaceDeparture> {
-        if scoped_observation.mouse_down || !self.space_slide_just_settled() {
-            return None;
-        }
-        let (server_frames, onscreen_frames) = (server_frames?, onscreen_frames?);
-        let key = (resolved.workspace, resolved.display_id.clone());
-        let provisional = self
-            .space_transition
-            .departed_layouts
-            .provisional
-            .remove(&key);
-        let observed_here = complete_windows(scoped_observation);
-        if let Some(departure) = self.capture_settled_departure(
-            resolved,
-            scoped_observation,
-            settings,
-            &observed_here,
-            server_frames,
-            onscreen_frames,
-        ) {
-            return Some(departure);
-        }
-        // A mid-swipe cycle tiled the returning windows beside these tiles
-        // (or retired them early) before the hold started, so the engine no
-        // longer holds the departing layout alone; commit the one saved right
-        // before that cycle (#845).
-        let snapshot = provisional?;
-        let now = self.backend.now();
-        if now >= snapshot.saved_at + PROVISIONAL_FRESH {
-            return None;
-        }
-        if !snapshot.windows.iter().all(|window| {
-            eligible_for_workspace(&self.workspaces, window, resolved.workspace)
-                && !self.parked.contains_key(window)
-        }) {
-            return None;
-        }
-        if snapshot.windows.iter().all(|window| {
-            self.departed_off_screen(
-                window,
-                scoped_observation,
-                &observed_here,
-                server_frames,
-                onscreen_frames,
-            )
-        }) {
-            log_event!(
-                "space slide: workspace {} on {} saved departing layout from before a mid-swipe cycle",
-                resolved.workspace,
-                resolved.display_id
-            );
-            return Some(PendingSpaceDeparture {
-                workspace: resolved.workspace,
-                display_id: resolved.display_id.clone(),
-                snapshot,
-            });
-        }
-        // Another mid-swipe cycle still sees the departing tiles; the engine
-        // is already mixed, so this save cannot be redone. Keep it while those
-        // tiles stay bound and fresh for the pass that sees them leave (#848).
-        let bound: HashSet<_> = self
-            .workspaces
-            .engine(resolved.workspace)
-            .bound_windows()
-            .into_iter()
-            .collect();
-        if snapshot.windows.is_subset(&bound) {
-            self.space_transition
-                .departed_layouts
-                .provisional
-                .insert(key, snapshot);
-        }
-        None
-    }
-
-    /// Whether `window`, a tile of the desktop just left, is now off screen on
-    /// it: alive, unobserved, known to the window server but not on screen,
-    /// and neither parked, set aside, nor in native fullscreen.
-    fn departed_off_screen(
-        &mut self,
-        window: &crate::PhysicalWindowId,
-        scoped_observation: &crate::NativeObservation,
-        observed_here: &HashSet<crate::PhysicalWindowId>,
-        server_frames: &HashMap<u32, crate::Rect>,
-        onscreen_frames: &HashMap<u32, crate::Rect>,
-    ) -> bool {
-        let app_unavailable = scoped_observation.applications.iter().any(|app| {
-            matches!(app, crate::AppObservation::Unavailable { app, .. } if *app == window.app)
-        });
-        !(app_unavailable
-            || observed_here.contains(window)
-            || !server_frames.contains_key(&window.window_id)
-            || onscreen_frames.contains_key(&window.window_id)
-            || self.parked.contains_key(window)
-            || self.backend.confirms_set_aside(window)
-            || self.backend.confirms_native_fullscreen(window)
-            || !self.backend.is_process_running(&window.app))
-    }
-
-    fn capture_settled_departure(
-        &mut self,
-        resolved: &ResolvedWorkspace,
-        scoped_observation: &crate::NativeObservation,
-        settings: &Settings,
-        observed_here: &HashSet<crate::PhysicalWindowId>,
-        server_frames: &HashMap<u32, crate::Rect>,
-        onscreen_frames: &HashMap<u32, crate::Rect>,
-    ) -> Option<PendingSpaceDeparture> {
-        let workspace = resolved.workspace;
-        let engine = self.workspaces.engine(workspace).space_snapshot()?;
-        for (_, window) in &engine.slots {
-            if !self.departed_off_screen(
-                window,
-                scoped_observation,
-                observed_here,
-                server_frames,
-                onscreen_frames,
-            ) {
-                return None;
-            }
-        }
-        Some(PendingSpaceDeparture {
-            workspace,
-            display_id: resolved.display_id.clone(),
-            snapshot: self.departure_snapshot(workspace, engine, settings),
-        })
-    }
-
-    fn departure_snapshot(
-        &self,
-        workspace: WorkspaceId,
-        engine: EngineSpaceSnapshot,
-        settings: &Settings,
-    ) -> DepartedSpaceSnapshot {
-        let windows: HashSet<_> = engine
-            .slots
-            .iter()
-            .map(|(_, window)| window.clone())
-            .collect();
-        let minimum_sizes = windows
-            .iter()
-            .filter_map(|window| {
-                self.minimum_sizes
-                    .get(window)
-                    .copied()
-                    .map(|min| (window.clone(), min))
-            })
-            .collect();
-        let constrained_table = &self.constrained[workspace.index()];
-        let constrained = windows
-            .iter()
-            .filter_map(|window| {
-                constrained_table
-                    .get(window)
-                    .copied()
-                    .map(|pair| (window.clone(), pair))
-            })
-            .collect();
-        DepartedSpaceSnapshot {
-            windows,
-            engine,
-            deck: self.workspaces.deck(workspace),
-            last_focused: self.workspaces.last_focused_tile(workspace),
-            spacing: settings.spacing,
-            minimum_sizes,
-            constrained,
-            saved_at: self.backend.now(),
-            awaiting_report_since: None,
-        }
-    }
-
     fn prune_departed_spaces(&mut self, server_frames: Option<&HashMap<u32, crate::Rect>>) {
         let backend = &mut self.backend;
         let workspaces = &self.workspaces;
@@ -367,20 +266,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Restore a saved Space layout on `(resolved.workspace, resolved.display_id)`
-    /// when a settled Space return presents the exact same set of live windows;
-    /// discard any saved layout whose windows reappeared with changes.
-    /// `departing` says this cycle already captured the desktop just left.
-    #[expect(clippy::too_many_arguments, reason = "one cycle's Space evidence")]
+    /// when a settled Space return keeps every saved window on that desktop,
+    /// placing any newly arrived windows afterward (#878); discard any saved
+    /// layout that lost a window.
     pub(super) fn try_restore_departed_space(
         &mut self,
         resolved: &ResolvedWorkspace,
-        ticket: crate::CycleTicket,
-        departing: bool,
-        scoped_observation: &crate::NativeObservation,
-        settings: &Settings,
-        server_frames: Option<&HashMap<u32, crate::Rect>>,
-        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
-    ) -> Result<Option<(crate::Reconciliation, bool)>, String> {
+        context: SpaceReturnContext<'_>,
+    ) -> Result<Option<SpaceRestore>, String> {
+        let SpaceReturnContext {
+            ticket,
+            departing,
+            scoped_observation,
+            settings,
+            non_tab_windows,
+            pre_focus,
+            server_frames,
+            onscreen_frames,
+        } = context;
         if !departing {
             self.save_departure_before_arrivals(
                 resolved,
@@ -415,7 +318,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         else {
             return Ok(None);
         };
-        let matching: Vec<_> = snapshots
+        let mut matching: Vec<_> = snapshots
             .extract_if(.., |snapshot| !snapshot.windows.is_disjoint(&observed_here))
             .collect();
         if snapshots.is_empty() {
@@ -428,28 +331,32 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(None);
         }
         let workspace = resolved.workspace;
-        // A desktop swipe shows the returning windows before the tiles of the
-        // desktop being left go off screen, and a cycle can run then before
-        // the swipe's hold starts. That mix is not a changed window set: keep
-        // the saved layout for the settled pass instead of discarding it and
-        // tiling the returning windows afresh in observation order (#842).
-        let departing_on_screen = self
+        let currently_bound: HashSet<_> = self
             .workspaces
             .engine(workspace)
             .model()
             .workspace
             .slots
             .iter()
-            .any(|slot| {
-                let existing = slot.identity_window();
-                !matching
-                    .iter()
-                    .any(|snapshot| snapshot.windows.contains(existing))
-                    && !self.parked.contains_key(existing)
-                    && (observed_here.contains(existing)
-                        || onscreen_frames
-                            .is_some_and(|onscreen| onscreen.contains_key(&existing.window_id)))
-            });
+            .map(|slot| slot.identity_window().clone())
+            .collect();
+        for snapshot in &mut matching {
+            snapshot.sync_pre_settled_extras(&currently_bound);
+        }
+        // A desktop swipe shows the returning windows before the tiles of the
+        // desktop being left go off screen, and a cycle can run then before
+        // the swipe's hold starts. That mix is not a changed window set: keep
+        // the saved layout for the settled pass instead of discarding it and
+        // tiling the returning windows afresh in observation order (#842).
+        let departing_on_screen = currently_bound.iter().any(|existing| {
+            !matching
+                .iter()
+                .any(|snapshot| snapshot.claims_bound(existing))
+                && !self.parked.contains_key(existing)
+                && (observed_here.contains(existing)
+                    || onscreen_frames
+                        .is_some_and(|onscreen| onscreen.contains_key(&existing.window_id)))
+        });
         // An unrelated app's unavailable observation must not skip this save:
         // this cycle still tiles the returning windows beside the departing
         // ones, and no later cycle can save the departing layout alone (#850).
@@ -463,6 +370,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 || self.departing_tiles_left(workspace, &matching, &observed_here, onscreen_frames)
             {
                 self.save_provisional_departure(resolved, &matching, settings);
+            }
+            for snapshot in &mut matching {
+                snapshot.note_pre_settled_extras(&observed_here, &currently_bound);
             }
             self.space_transition
                 .departed_layouts
@@ -480,28 +390,22 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             );
             return Ok(None);
         };
-        let no_slot_conflict = self
-            .workspaces
-            .engine(workspace)
-            .model()
-            .workspace
-            .slots
-            .iter()
-            .all(|slot| {
-                let existing = slot.identity_window();
-                snapshot.windows.contains(existing)
-                    || (!self.parked.contains_key(existing)
-                        && !observed_here.contains(existing)
+        let no_slot_conflict = currently_bound.iter().all(|existing| {
+            !self.parked.contains_key(existing)
+                && (snapshot.claims_bound(existing)
+                    || (!observed_here.contains(existing)
                         && onscreen_frames
-                            .is_some_and(|onscreen| !onscreen.contains_key(&existing.window_id)))
-            });
-        if !slide_settled && snapshot.windows == observed_here && no_slot_conflict {
-            // The exact same windows came back before macOS reported the
-            // Space change (a Control+arrow return): keep the layout for the
-            // pass after the report rather than tiling them afresh (#862).
+                            .is_some_and(|onscreen| !onscreen.contains_key(&existing.window_id))))
+        });
+        let all_saved_returned = snapshot.windows.is_subset(&observed_here);
+        if !slide_settled && all_saved_returned && no_slot_conflict {
+            // Every saved window came back before macOS reported the Space
+            // change (a Control+arrow return): keep the layout for the pass
+            // after the report rather than tiling them afresh (#862, #878).
             let now = self.backend.now();
             let since = *snapshot.awaiting_report_since.get_or_insert(now);
             if now < since + PRE_REPORT_HOLD {
+                snapshot.note_pre_settled_extras(&observed_here, &currently_bound);
                 log_event!(
                     "space slide: workspace {workspace} on {} kept departed Space layout until the Space change is reported",
                     resolved.display_id
@@ -515,7 +419,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Ok(None);
             }
         }
-        if !slide_settled || snapshot.windows != observed_here || !no_slot_conflict {
+        if !slide_settled || !all_saved_returned || !no_slot_conflict {
             log_event!(
                 "space slide: workspace {workspace} on {} discarded departed Space layout (windows changed)",
                 resolved.display_id
@@ -524,11 +428,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
 
         let count = snapshot.windows.len();
+        let has_added = observed_here.len() > count;
         let spacing_changed = snapshot.spacing != settings.spacing;
+        let restored_obs =
+            has_added.then(|| scope_to_windows(scoped_observation, &snapshot.windows));
         let reconciliation = self
             .workspaces
             .engine_mut(workspace)
-            .accept_space_restore(ticket, scoped_observation, settings, snapshot.engine)
+            .accept_space_restore(
+                ticket,
+                restored_obs.as_ref().unwrap_or(scoped_observation),
+                settings,
+                snapshot.engine,
+            )
             .map_err(|error| format!("stale workspace cycle: {error:?}"))?;
         self.workspaces
             .restore_last_focused_tile(workspace, snapshot.last_focused);
@@ -547,158 +459,39 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             "space slide: workspace {workspace} on {} restored {count} tile(s)",
             resolved.display_id
         );
-        Ok(Some((reconciliation, spacing_changed)))
-    }
-
-    /// Save the departing tiles' layout before this mid-swipe cycle tiles the
-    /// returning windows beside them, if the engine still holds only those
-    /// tiles; a later mid-swipe cycle sees them already mixed and keeps the
-    /// first save (#845).
-    fn save_provisional_departure(
-        &mut self,
-        resolved: &ResolvedWorkspace,
-        returning: &[DepartedSpaceSnapshot],
-        settings: &Settings,
-    ) {
-        let workspace = resolved.workspace;
-        let Some(engine) = self.workspaces.engine(workspace).space_snapshot() else {
-            return;
+        let added_decisions = if has_added {
+            if let Some(focused) = pre_focus.filter(|window| snapshot.windows.contains(*window)) {
+                self.workspaces
+                    .engine_mut(workspace)
+                    .remember_insertion_focus(focused);
+                if self.workspaces.deck(workspace).is_monocle() {
+                    self.workspaces.remember_focus(workspace, focused);
+                }
+            }
+            self.workspaces
+                .engine_mut(workspace)
+                .fit_minimums(settings, &self.minimum_sizes);
+            let extra_ticket = self.workspaces.engine_mut(workspace).begin_cycle();
+            let mut extra_observation = scoped_observation.clone();
+            extra_observation.cycle = extra_ticket.cycle;
+            extra_observation
+                .applications
+                .retain(|app| !matches!(app, crate::AppObservation::Terminated { .. }));
+            self.accept_scoped_observation(
+                workspace,
+                extra_ticket,
+                &extra_observation,
+                settings,
+                non_tab_windows.clone(),
+            )?
+            .decisions
+        } else {
+            Vec::new()
         };
-        let departing_only = engine.slots.iter().all(|(_, window)| {
-            !self.parked.contains_key(window)
-                && !returning
-                    .iter()
-                    .any(|snapshot| snapshot.windows.contains(window))
-        });
-        if !departing_only {
-            return;
-        }
-        let snapshot = self.departure_snapshot(workspace, engine, settings);
-        self.space_transition
-            .departed_layouts
-            .provisional
-            .insert((workspace, resolved.display_id.clone()), snapshot);
-    }
-
-    /// Save the departing tiles' layout before this cycle tiles windows beside
-    /// them that a Space slide is bringing on screen, when the arriving
-    /// desktop has no saved layout of its own to trigger the save in
-    /// `try_restore_departed_space` (#857). Arrivals must be untracked windows
-    /// the window server last saw off screen; a save from a few moments ago
-    /// that the engine has only grown past since is kept, as #848 requires.
-    fn save_departure_before_arrivals(
-        &mut self,
-        resolved: &ResolvedWorkspace,
-        scoped_observation: &crate::NativeObservation,
-        settings: &Settings,
-        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
-    ) {
-        let Some(onscreen_frames) = onscreen_frames else {
-            return;
-        };
-        if scoped_observation.mouse_down {
-            return;
-        }
-        let workspace = resolved.workspace;
-        let bound: HashSet<_> = self
-            .workspaces
-            .engine(workspace)
-            .bound_windows()
-            .into_iter()
-            .collect();
-        if bound.is_empty() {
-            return;
-        }
-        let scratchpad = self.workspaces.scratchpad();
-        let mut arrivals = complete_windows(scoped_observation)
-            .into_iter()
-            .filter(|window| !bound.contains(window))
-            .peekable();
-        if arrivals.peek().is_none() {
-            return;
-        }
-        let from_other_space = arrivals.all(|window| {
-            self.settled_offscreen(window.window_id)
-                && onscreen_frames.contains_key(&window.window_id)
-                && !self.parked.contains_key(&window)
-                && !scratchpad.contains(&window)
-                && self.workspaces.workspace_of_any(&window).is_none()
-        });
-        if !from_other_space {
-            return;
-        }
-        let key = (workspace, resolved.display_id.clone());
-        let now = self.backend.now();
-        if self
-            .space_transition
-            .departed_layouts
-            .provisional
-            .get(&key)
-            .is_some_and(|saved| {
-                now < saved.saved_at + PROVISIONAL_FRESH && saved.windows.is_subset(&bound)
-            })
-        {
-            return;
-        }
-        self.save_provisional_departure(resolved, &[], settings);
-    }
-
-    /// Whether every tile of `workspace` outside the `returning` layouts is
-    /// neither observed nor on screen.
-    fn departing_tiles_left(
-        &self,
-        workspace: WorkspaceId,
-        returning: &[DepartedSpaceSnapshot],
-        observed_here: &HashSet<crate::PhysicalWindowId>,
-        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
-    ) -> bool {
-        let Some(onscreen_frames) = onscreen_frames else {
-            return false;
-        };
-        self.workspaces
-            .engine(workspace)
-            .bound_windows()
-            .iter()
-            .filter(|window| {
-                !returning
-                    .iter()
-                    .any(|snapshot| snapshot.windows.contains(*window))
-            })
-            .all(|window| {
-                !observed_here.contains(window) && !onscreen_frames.contains_key(&window.window_id)
-            })
-    }
-
-    pub(super) fn commit_departing_space(&mut self, departing: Option<PendingSpaceDeparture>) {
-        let Some(PendingSpaceDeparture {
-            workspace,
-            display_id,
-            snapshot,
-        }) = departing
-        else {
-            return;
-        };
-        let bound_now: HashSet<_> = self
-            .workspaces
-            .engine(workspace)
-            .bound_windows()
-            .into_iter()
-            .collect();
-        if !snapshot.windows.is_disjoint(&bound_now) {
-            return;
-        }
-        self.space_transition
-            .departed_layouts
-            .remove_intersecting(None, &snapshot.windows);
-        let snapshots = self
-            .space_transition
-            .departed_layouts
-            .by_target
-            .entry((workspace, display_id))
-            .or_default();
-        snapshots.push(snapshot);
-        if snapshots.len() > MAX_DEPARTED_SPACES_PER_KEY {
-            snapshots.remove(0);
-        }
+        Ok(Some(SpaceRestore {
+            restored_decisions: reconciliation.decisions,
+            added_decisions,
+            spacing_changed,
+        }))
     }
 }
