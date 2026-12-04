@@ -52,18 +52,63 @@ pub fn application_support_path(file: &str) -> Option<PathBuf> {
         .map(|directory| directory.join(file))
 }
 
-#[cfg(test)]
-pub(crate) const FIRST_RUN_STATE_MARKERS: [&str; 7] = FIRST_RUN_MARKERS;
+pub const PAUSED_AFTER_SKIP_FILE: &str = "paused-after-skip";
 
-const FIRST_RUN_MARKERS: [&str; 7] = [
+#[cfg(test)]
+pub(crate) const FIRST_RUN_STATE_MARKERS: [&str; 8] = FIRST_RUN_MARKERS;
+
+const FIRST_RUN_MARKERS: [&str; 8] = [
     "onboarding-complete",
     "onboarding-step",
+    PAUSED_AFTER_SKIP_FILE,
     "workspace-state.json",
     "parked-windows.json",
     "window-memory.json",
     crate::journal::JOURNAL_FILE,
     crate::journal::ROTATED_JOURNAL_FILE,
 ];
+
+/// Whether the user skipped or dismissed the first-run setup tour before arranging, keeping
+/// Spaceman paused across launches until they resume and confirm their arrangement.
+#[must_use]
+pub fn paused_after_skip() -> bool {
+    application_support_path(PAUSED_AFTER_SKIP_FILE)
+        .and_then(|path| path.parent().map(paused_after_skip_at))
+        .unwrap_or(false)
+}
+
+#[must_use]
+pub fn paused_after_skip_at(directory: &Path) -> bool {
+    directory.join(PAUSED_AFTER_SKIP_FILE).is_file()
+}
+
+pub fn record_paused_after_skip() {
+    if let Some(path) = application_support_path(PAUSED_AFTER_SKIP_FILE)
+        && let Some(directory) = path.parent()
+        && let Err(error) = record_paused_after_skip_at(directory)
+    {
+        crate::agent_log::write_line(&format!(
+            "could not record {PAUSED_AFTER_SKIP_FILE}: {error}\n"
+        ));
+    }
+}
+
+pub fn record_paused_after_skip_at(directory: &Path) -> Result<(), String> {
+    crate::state_file::write_atomic_owner_only(&directory.join(PAUSED_AFTER_SKIP_FILE), b"1\n")
+        .map_err(|error| error.to_string())
+}
+
+pub fn clear_paused_after_skip() {
+    if let Some(path) = application_support_path(PAUSED_AFTER_SKIP_FILE)
+        && let Some(directory) = path.parent()
+    {
+        clear_paused_after_skip_at(directory);
+    }
+}
+
+pub fn clear_paused_after_skip_at(directory: &Path) {
+    drop(std::fs::remove_file(directory.join(PAUSED_AFTER_SKIP_FILE)));
+}
 
 const FIRST_RUN_CTRL_ALT_CONFIG: &str =
     "# Spaceman configuration.\nversion = 1\n\n[shortcuts]\nmodifier = \"ctrl+alt\"\n";

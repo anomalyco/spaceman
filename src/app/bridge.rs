@@ -62,6 +62,7 @@ pub enum UiAction {
     /// Open the release's download, for a copy that can't update itself.
     DownloadUpdate,
     ToggleLaunchAtLogin,
+    SetLaunchAtLogin(bool),
     SetHud(bool),
     SetSwipeMode(Option<crate::swipe::Fingers>),
     SetSwipeThreshold(crate::swipe::SwipeThreshold),
@@ -96,6 +97,7 @@ impl From<UiAction> for Action {
             UiAction::ConfirmUpdateSwitch => Self::ConfirmUpdateSwitch,
             UiAction::DownloadUpdate => Self::DownloadUpdate,
             UiAction::ToggleLaunchAtLogin => Self::ToggleLaunchAtLogin,
+            UiAction::SetLaunchAtLogin(enabled) => Self::SetLaunchAtLogin(enabled),
             UiAction::SetHud(enabled) => Self::SetHud(enabled),
             UiAction::SetSwipeMode(mode) => Self::SetSwipeMode(mode),
             UiAction::SetSwipeThreshold(threshold) => Self::SetSwipeThreshold(threshold),
@@ -778,6 +780,11 @@ mod tests {
 
         bridge.send(UiAction::ToggleAutomatic);
         assert_eq!(receiver.try_recv().ok(), Some(Action::ToggleAutomatic));
+        bridge.send(UiAction::SetLaunchAtLogin(true));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::SetLaunchAtLogin(true))
+        );
         bridge.send(UiAction::OpenSettings);
         assert_eq!(receiver.try_recv().ok(), Some(Action::OpenSettings));
         bridge.send(UiAction::SwitchWorkspace(WorkspaceId::THREE));

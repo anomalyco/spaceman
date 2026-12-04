@@ -80,9 +80,11 @@ pub enum SnapshotError {
 impl std::fmt::Display for SnapshotError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AccessibilityPermissionRequired => {
-                formatter.write_str("Accessibility permission is required for live snapshots")
-            }
+            Self::AccessibilityPermissionRequired => write!(
+                formatter,
+                "{} permission is required for live snapshots",
+                crate::permission_guide::list_name()
+            ),
             Self::MainThreadRequired => formatter.write_str("snapshot must run on the main thread"),
             Self::MainScreenUnavailable => formatter.write_str("the main display is unavailable"),
             Self::WindowListUnavailable => {

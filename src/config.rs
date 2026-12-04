@@ -18,7 +18,9 @@ pub(crate) use paths::seed_first_run_config;
 #[cfg(test)]
 pub(crate) use paths::{FIRST_RUN_STATE_MARKERS, seed_first_run_config_at};
 pub use paths::{
-    application_support_path, config_path, load_path, managed_display_env, modified, now,
+    PAUSED_AFTER_SKIP_FILE, application_support_path, clear_paused_after_skip,
+    clear_paused_after_skip_at, config_path, load_path, managed_display_env, modified, now,
+    paused_after_skip, paused_after_skip_at, record_paused_after_skip, record_paused_after_skip_at,
 };
 pub use write::{
     ConfigLock, lock_config, resolve_write_target, save_workspace_monitor_at, write_config_atomic,

@@ -68,6 +68,8 @@ pub(super) struct AppLoopInit {
     pub(super) trusted: bool,
     /// A first-run setup tour is open and holds automatic tiling until it ends.
     pub(super) setup_tour_open: bool,
+    /// The user skipped or dismissed setup before arranging, keeping launches paused.
+    pub(super) paused_after_skip: bool,
     pub(super) controls: Receiver<ControlRequest>,
     pub(super) control_server: control::Server,
     pub(super) bridge: UiBridge,
@@ -174,8 +176,9 @@ impl MainThreadAgent {
             .pause_on_builtin_display
             .then(macos::display_topology)
             .flatten();
+        let startup_tiling = TilingStartup::new(init.setup_tour_open, init.paused_after_skip);
         let start_auto_paused = trusted
-            && !init.setup_tour_open
+            && !startup_tiling.prevents_startup()
             && builtin_display
                 .should_start_auto_paused(init.pause_on_builtin_display, initial_topology);
         let port = input::CarbonPort::new(
@@ -189,14 +192,15 @@ impl MainThreadAgent {
             init.shortcuts,
             init.window_overlay,
         );
-        let hotkey_error = if start_auto_paused {
+        let hotkey_error = if !trusted {
+            Some(permission_guide::required_error())
+        } else if start_auto_paused || (init.paused_after_skip && !init.setup_tour_open) {
             None
-        } else if trusted {
-            input.start().err()
         } else {
-            Some("Accessibility permission is required".into())
+            input.start().err()
         };
-        let automatic = input.has_shortcuts() && !init.setup_tour_open && !start_auto_paused;
+        let automatic =
+            input.has_shortcuts() && !startup_tiling.prevents_startup() && !start_auto_paused;
         let mut worker = WorkerDispatch::new(init.commands);
 
         status_item::set_automatic(automatic);
@@ -249,7 +253,7 @@ impl MainThreadAgent {
             last_display_topology_check: Instant::now(),
             display_topology_dirty: false,
             awaiting_accessibility: !trusted,
-            startup_tiling: TilingStartup::new(init.setup_tour_open),
+            startup_tiling,
             accessibility_requested: false,
             last_accessibility_poll: initial_refresh,
             return_from_settings: permission_guide::ReturnFromSettings::default(),
