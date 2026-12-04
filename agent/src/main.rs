@@ -195,6 +195,25 @@ impl Ui {
         self.tour = Some(onboarding::Tour::manual(self));
     }
 
+    /// Opens the Arrange preview board when resuming from a post-skip pause, keeping any
+    /// already-open non-manual Arrange preview intact so tile edits are preserved.
+    pub fn open_arrange_preview(&mut self) {
+        self.sheet = None;
+        self.menu = None;
+        self.drag = None;
+        self.hud_preview = None;
+        self.overlay_preview = None;
+        self.switcher_preview = None;
+        self.flush_pending_reload();
+        let keep_existing = self.tour.as_ref().is_some_and(|tour| {
+            !tour.flow.manual() && tour.flow.step() == onboarding::Step::Arrange
+        });
+        if !keep_existing {
+            self.tour = Some(onboarding::Tour::resume_arrange(self));
+            onboarding::sync_now(self);
+        }
+    }
+
     /// A pane change the user asked for (a sidebar click, a `⌘` digit, a link to another pane).
     /// It lands in one frame: the old pane is gone and the new one is drawn whole and settled,
     /// with no cross-dissolve and none of its controls' entrances (keycaps rolling in,
@@ -278,6 +297,10 @@ impl Ui {
 
     pub fn toggle_launch_at_login(&self) {
         self.send_action(UiAction::ToggleLaunchAtLogin);
+    }
+
+    pub fn set_launch_at_login(&self, enabled: bool) {
+        self.send_action(UiAction::SetLaunchAtLogin(enabled));
     }
 
     pub fn check_for_updates(&self) {

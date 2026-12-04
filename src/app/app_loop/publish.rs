@@ -88,6 +88,7 @@ impl MainThreadAgent {
         self.accessibility = trusted;
         status_item::set_accessibility(trusted);
         if trusted && !was_trusted {
+            clear_accessibility_required_error(&mut self.last_error);
             let guide_was_active = permission_guide::active();
             permission_guide::close();
             if self.accessibility_requested || guide_was_active {
@@ -108,6 +109,10 @@ impl MainThreadAgent {
                 }
                 TilingStart::AfterSetup => {
                     status_item::set_status("Setup in progress · tiling starts when you finish");
+                }
+                TilingStart::PausedAfterSkip => {
+                    self.awaiting_accessibility = false;
+                    status_item::set_status(self.paused_status());
                 }
             }
         }

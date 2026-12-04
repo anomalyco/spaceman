@@ -87,6 +87,7 @@ fn brand_new_install_on_us_layout_leaves_option_default_without_writing_config()
 fn existing_install_state_markers_including_journal_prevent_first_run_modifier_seeding() {
     assert!(FIRST_RUN_STATE_MARKERS.contains(&JOURNAL_FILE));
     assert!(FIRST_RUN_STATE_MARKERS.contains(&ROTATED_JOURNAL_FILE));
+    assert!(FIRST_RUN_STATE_MARKERS.contains(&crate::config::PAUSED_AFTER_SKIP_FILE));
 
     for marker in FIRST_RUN_STATE_MARKERS {
         let dir = TempSupportDir::new(marker);
@@ -117,4 +118,26 @@ fn dangling_config_symlink_is_never_overwritten_on_first_run() {
             .file_type()
             .is_symlink()
     );
+}
+
+#[test]
+fn paused_after_skip_marker_round_trips_as_owner_only_and_clears_idempotently() {
+    let dir = TempSupportDir::new("paused-after-skip");
+    assert!(!crate::config::paused_after_skip_at(&dir.0));
+    crate::config::clear_paused_after_skip_at(&dir.0);
+
+    crate::config::record_paused_after_skip_at(&dir.0).unwrap();
+    assert!(crate::config::paused_after_skip_at(&dir.0));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = dir.0.join(crate::config::PAUSED_AFTER_SKIP_FILE);
+        let mode = std::fs::metadata(marker).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "paused-after-skip must be owner-only (0600)");
+    }
+
+    crate::config::clear_paused_after_skip_at(&dir.0);
+    assert!(!crate::config::paused_after_skip_at(&dir.0));
+    crate::config::clear_paused_after_skip_at(&dir.0);
 }

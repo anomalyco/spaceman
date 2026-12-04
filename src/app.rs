@@ -88,6 +88,7 @@ pub struct HostCallbacks {
     pub open_settings: Box<dyn FnMut() -> Result<(), String>>,
     pub open_target: Box<dyn FnMut(OpenTarget) -> Result<(), String>>,
     pub open_setup: Box<dyn FnMut() -> Result<(), String>>,
+    pub open_arrange: Box<dyn FnMut() -> Result<(), String>>,
     pub save_hud: Box<dyn FnMut(bool) -> Result<(), String>>,
     /// Signals the main run loop's fast-path `CFRunLoopSource` when a global hotkey fires.
     pub wake_main_loop: Arc<dyn Fn() + Send + Sync>,
@@ -271,6 +272,8 @@ pub(crate) enum Action {
     /// Pointer dropped a window on a workspace or its float shelf in the open Desk Switcher.
     SwitcherDrop(UiSwitcherDrop),
     ToggleAutomatic,
+    /// Explicit headless resume (`spaceman ctl resume`), clearing any post-skip pause marker.
+    ResumeAutomatic,
     /// The first-run setup tour finished, so its hold on tiling ends.
     FinishSetup,
     /// The first-run setup tour ended without starting tiling: its hold ends, paused.
@@ -296,6 +299,7 @@ pub(crate) enum Action {
     DownloadUpdate,
     Terminate,
     ToggleLaunchAtLogin,
+    SetLaunchAtLogin(bool),
     Restart,
     Quit,
 }
@@ -740,6 +744,7 @@ impl PreparedAgent {
                 pause_on_builtin_display: self.pause_on_builtin_display,
                 trusted,
                 setup_tour_open,
+                paused_after_skip: crate::config::paused_after_skip(),
                 controls: self.controls,
                 control_server: self.control_server,
                 bridge: self.bridge,
@@ -747,6 +752,7 @@ impl PreparedAgent {
                     open_settings: Box::new(|| Ok(())),
                     open_target: Box::new(|_| Ok(())),
                     open_setup: Box::new(|| Ok(())),
+                    open_arrange: Box::new(|| Ok(())),
                     save_hud: Box::new(|_| Ok(())),
                     wake_main_loop: hotkey_wake,
                 },
@@ -754,7 +760,7 @@ impl PreparedAgent {
             launch_status,
         );
         if !trusted {
-            status_item::set_status("Paused · Accessibility required");
+            status_item::set_status(&permission_guide::paused_status());
             if let Err(error) = (callbacks.open_settings)() {
                 status_item::set_status(&format!("Could not open Settings: {error}"));
             }

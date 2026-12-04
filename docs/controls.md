@@ -186,7 +186,9 @@ The menu-bar item shows active workspace/layout glyphs (`Settings › General �
 
 - `Setup Tour…` (shown while Accessibility permission is missing)
 - Per-display active and occupied workspaces (while tiling), with app icons and shortcut hints
-- `Pause Tiling` / `Resume Tiling`
+- `Pause Tiling` / `Resume Tiling` (when first-run setup was skipped before arranging, `Resume
+  Tiling` and Settings' `Automatic tiling` switch open the `Your workspaces` preview first;
+  `spaceman ctl resume` resumes directly and clears `paused-after-skip`)
 - `Workspace HUD` (toggles `settings.hud`; right-clicking an app icon inside the visible HUD capsule
   edits its `Float`/`Tile`, `Pin`/`Unpin`, or `Always open on Workspace N` rule)
 - `Launch at Login` (or `Launch at Login (Approval Required...)` to open Login Items settings)
