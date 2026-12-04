@@ -198,6 +198,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !suppressed {
             self.clear_suppressed_focus();
             // Only an accepted report reorders the Desk Switcher's history.
+            if focused.is_some() {
+                self.focus.note_focus_at(self.backend.now());
+            }
             if focused_is_frontmost && let Some(reported) = focused.as_ref() {
                 self.note_mru_focus(reported);
             }
@@ -249,6 +252,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // on another display. Option+Tab goes back from here.
                 self.record_focused_workspace(workspace);
             }
+        }
+        if focused.is_none() {
+            self.settle_empty_desktop_click(&visible, &outputs);
         }
         for resolved in &visible {
             self.workspaces

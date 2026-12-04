@@ -35,6 +35,7 @@ impl MainThreadAgent {
             // once the slide settles (#334).
             self.last_activity = Instant::now();
             self.set_drag_outline(None);
+            self.clear_focus_cues();
             if self.worker.is_interruptible_busy() {
                 self.cancelled.store(true, Ordering::Release);
             }
@@ -62,7 +63,9 @@ impl MainThreadAgent {
                 .is_ok_and(|outputs| macos::mission_control_active(&outputs.screens()));
         if expose_active {
             self.gesture_tracker.clear();
+            self.worker_gesture_in_flight = false;
             self.set_drag_outline(None);
+            self.clear_focus_cues();
             if self.worker.is_interruptible_busy() {
                 self.cancelled.store(true, Ordering::Release);
             }
@@ -98,6 +101,7 @@ impl MainThreadAgent {
                 self.queue_worker_input(QueuedInput::Gesture(gesture));
             }
             self.events.invalidate();
+            self.sync_focus_cues();
         } else if !expose_active
             && mouse_down
             && !self.worker.is_busy()
@@ -110,8 +114,13 @@ impl MainThreadAgent {
                 pointer,
             )
         {
-            self.worker
-                .send_with_outputs(|outputs| WorkerCommand::Gesture(gesture, true, outputs));
+            if self
+                .worker
+                .send_with_outputs(|outputs| WorkerCommand::Gesture(gesture, true, outputs))
+            {
+                self.worker_gesture_in_flight = true;
+            }
+            self.sync_focus_cues();
         }
         self.tick_hover(mouse_down || self.mouse_was_down);
         self.mouse_was_down = mouse_down;
@@ -199,10 +208,12 @@ impl MainThreadAgent {
             && let Some(input) = self.pending_inputs.front().cloned()
         {
             self.cancelled.store(false, Ordering::Release);
+            let is_gesture = matches!(input, QueuedInput::Gesture(_));
             if self.worker.send_with_outputs(|outputs| match input {
                 QueuedInput::Action(action) => WorkerCommand::Action(action, outputs),
                 QueuedInput::Gesture(gesture) => WorkerCommand::Gesture(gesture, false, outputs),
             }) {
+                self.worker_gesture_in_flight = is_gesture;
                 self.pending_inputs.pop();
             }
         }

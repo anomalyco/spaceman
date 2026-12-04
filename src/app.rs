@@ -71,9 +71,9 @@ pub use app_loop::{MainThreadAgent, TickOutcome};
 pub use arrange::undo_partial_restore_message;
 pub use bridge::{
     HUD_MAX_DISPLAYS, HUD_MAX_FLOATING, HUD_MAX_TILES, HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT,
-    UiAction, UiAgentSnapshot, UiBridge, UiDragOutline, UiHudDisplay, UiHudEvent, UiHudKind,
-    UiHudLayout, UiHudScrub, UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews,
-    UiSecureInput, UiUpdateStatus, UiWindowOverlayNews, hud_preview_rect,
+    UiAction, UiAgentSnapshot, UiBridge, UiDragOutline, UiFocusBorder, UiFocusCues, UiHudDisplay,
+    UiHudEvent, UiHudKind, UiHudLayout, UiHudScrub, UiHudTile, UiHudToast, UiHudWorkspace,
+    UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus, UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
     UiSwitcherApp, UiSwitcherDisplay, UiSwitcherDrop, UiSwitcherFloat, UiSwitcherSelection,
@@ -293,6 +293,7 @@ pub(crate) enum Action {
     SetSwipeMode(Option<Fingers>),
     SetSwipeThreshold(SwipeThreshold),
     SetPauseOnBuiltinDisplay(bool),
+    SetFocusLab(crate::config::LabFeature, bool),
     CheckForUpdates,
     InstallUpdate,
     ConfirmUpdateSwitch,
@@ -535,6 +536,8 @@ enum WorkerResult {
         debug: Box<RuntimeDebug>,
         /// The Desk Switcher's view after the command, failed ones included.
         switcher: Box<UiSwitcherSnapshot>,
+        /// Visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays`.
+        focus_cues: Box<UiFocusCues>,
     },
     Restored {
         failed: usize,
@@ -567,6 +570,8 @@ pub struct PreparedAgent {
     window_overlay: bool,
     command_tab: bool,
     swipe_scrub: bool,
+    focus_border: bool,
+    dim_inactive_displays: bool,
     pause_on_builtin_display: bool,
     controls: Receiver<ControlRequest>,
     control_server: control::Server,
@@ -603,6 +608,8 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let window_overlay = config.labs().window_overlay;
     let command_tab = config.labs().command_tab;
     let swipe_scrub = config.labs().swipe_scrub;
+    let focus_border = config.labs().focus_border;
+    let dim_inactive_displays = config.labs().dim_inactive_displays;
     let pause_on_builtin_display = config.pause_on_builtin_display();
     let shortcuts = config.shortcuts().clone();
     let mut configured_workspaces = Workspaces::default();
@@ -667,6 +674,8 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             window_overlay,
             command_tab,
             swipe_scrub,
+            focus_border,
+            dim_inactive_displays,
             pause_on_builtin_display,
             controls,
             control_server,
@@ -741,6 +750,8 @@ impl PreparedAgent {
                 window_overlay: self.window_overlay,
                 command_tab: self.command_tab,
                 swipe_scrub: self.swipe_scrub,
+                focus_border: self.focus_border,
+                dim_inactive_displays: self.dim_inactive_displays,
                 pause_on_builtin_display: self.pause_on_builtin_display,
                 trusted,
                 setup_tour_open,

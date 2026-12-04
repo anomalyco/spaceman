@@ -378,10 +378,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let focused = self
             .effective_focus(reported.clone())
             .filter(|_| !self.empty_choice_stands(reported.as_ref()));
+        let focus_cues = self.focus_cues(outputs, reported.as_ref(), focused.as_ref());
         WorkerResult::Status {
             result,
             switcher: Box::new(self.switcher_snapshot(outputs, focused.as_ref())),
             debug: Box::new(debug),
+            focus_cues: Box::new(focus_cues),
         }
     }
 

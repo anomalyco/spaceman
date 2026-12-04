@@ -13,6 +13,7 @@ mod deep_link;
 #[cfg(test)]
 mod design_tokens;
 mod drag_overlay;
+mod focus_overlay;
 #[cfg(target_os = "macos")]
 mod host;
 mod hud;
@@ -67,6 +68,7 @@ pub struct Ui {
     hud_driver: Option<hud::HudDriver>,
     window_overlay: Option<window_overlay::WindowOverlayDriver>,
     drag_overlay: Option<drag_overlay::DragOverlayDriver>,
+    focus_overlay: Option<focus_overlay::FocusOverlayDriver>,
     switcher_driver: Option<switcher::SwitcherDriver>,
     pub hud_preview: Option<hud::HudPreview>,
     /// The window overlay's Playground stage.
@@ -125,6 +127,7 @@ impl Ui {
             hud_driver: None,
             window_overlay: None,
             drag_overlay: None,
+            focus_overlay: None,
             switcher_driver: None,
             hud_preview: None,
             overlay_preview: None,
@@ -555,6 +558,11 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     {
         driver.apply(drag_outline);
     }
+    if let Some(focus_cues) = news.focus_cues
+        && let Some(driver) = &ui.focus_overlay
+    {
+        driver.apply(focus_cues);
+    }
     if let Some(inventory) = news.inventory {
         changed |= onboarding::inventory(ui, inventory);
     }
@@ -700,6 +708,7 @@ pub(crate) fn live_app(
     });
     let overlay = window_overlay::install(&mut app, &send);
     let drag_overlay = drag_overlay::install(&mut app);
+    let focus_overlay = focus_overlay::install(&mut app);
     let switcher_bridge = hud_bridge.clone();
     let switcher_send: switcher::CommandSink = Arc::new(move |action| match action {
         switcher::SwitcherAction::Hover(selection) => {
@@ -725,6 +734,7 @@ pub(crate) fn live_app(
         ui.hud_driver = Some(hud_driver);
         ui.window_overlay = Some(overlay);
         ui.drag_overlay = Some(drag_overlay);
+        ui.focus_overlay = Some(focus_overlay);
         ui.switcher_driver = Some(switcher_driver);
         false
     });

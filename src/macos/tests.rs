@@ -920,11 +920,21 @@ fn hover_skips_full_display_dock_backdrop_and_transparent_overlays() {
         Some("Browser"),
     );
 
-    // (a) Full-display Dock backdrop and transparent overlay do not hide the app window.
+    // (a) Full-display Dock backdrop, transparent overlays, and Spaceman's own click-through
+    // focus/dim overlays at CLICK_THROUGH_OVERLAY_LEVEL do not hide the app window (#729, #886).
+    let focus_overlay = stacked(
+        own,
+        99,
+        super::CLICK_THROUGH_OVERLAY_LEVEL,
+        1.0,
+        display,
+        Some("Spaceman"),
+    );
     assert_eq!(
         hover_target(
             &[
                 transparent.clone(),
+                focus_overlay,
                 dock_backdrop.clone(),
                 tile_front.clone(),
                 tile_back.clone(),

@@ -199,6 +199,12 @@ impl InputQueue {
         self.0.is_empty()
     }
 
+    pub(super) fn has_gesture(&self) -> bool {
+        self.0
+            .iter()
+            .any(|input| matches!(input, QueuedInput::Gesture(_)))
+    }
+
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
@@ -297,6 +303,14 @@ impl GestureTracker {
 
     pub(super) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Whether the pointer has actually started moving or resizing a window (as opposed to an
+    /// ordinary click, text selection, or slider drag inside a window).
+    pub(super) fn is_dragging(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|gesture| gesture.chosen.is_some())
     }
 
     pub(super) fn has_drop_preview(&self) -> bool {

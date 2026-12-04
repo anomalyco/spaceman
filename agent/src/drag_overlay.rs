@@ -161,6 +161,7 @@ pub fn install<S: 'static>(app: &mut rune::App<S>) -> DragOverlayDriver {
             prewarm: false,
             ..Default::default()
         })
+        .macos_level(spaceman::macos::CLICK_THROUGH_OVERLAY_LEVEL as isize)
         .animate_reveal()
         .release_gpu_when_hidden()
         .poll(overlay_poll);

@@ -98,6 +98,13 @@ pub fn window_server_frame(id: &PhysicalWindowId) -> Option<Rect> {
 pub(super) const EXPOSE_DOCK_LAYER: i64 = 18;
 /// `WindowManager` draws its Mission Control and App Exposé shield here on macOS 27+.
 pub(super) const EXPOSE_SHIELD_LAYER: i64 = 19;
+/// macOS window level for Spaceman's non-activating, click-through visual overlays
+/// (focus border, inactive-display dim, drag drop-zone outline): `NSFloatingWindowLevel (3) + 1`.
+/// Sits above normal (0) and floating (3) app windows while staying below modal panels (8),
+/// Dock (20), Spotlight (23), Menu Bar (24), Workspace HUD / Window Overlay (25), and Desk
+/// Switcher (26), and is skipped by `hover_target` so Focus follows mouse passes through.
+pub const CLICK_THROUGH_OVERLAY_LEVEL: i64 = 4;
+
 /// `kCGDockWindowLevel`: the Dock window sits at layer 20.
 const DOCK_LAYER: i64 = 20;
 /// `kCGPopUpMenuWindowLevel`: open menus, from the menu bar or a context menu.
@@ -245,11 +252,16 @@ pub fn mission_control_active(screens: &[Rect]) -> bool {
     active
 }
 
-/// Transparent overlays (`alpha <= 0`) and macOS 26/27's full-display Dock
-/// backdrop at layer 20 do not intercept pointer focus (#729). Narrow Dock
-/// strips, menus, popovers, Spotlight and Spaceman's own windows still block.
-fn skip_hover_overlay(window: &StackedWindow<'_>) -> bool {
+/// Transparent overlays (`alpha <= 0`), Spaceman's own click-through visual
+/// overlays at [CLICK_THROUGH_OVERLAY_LEVEL], and macOS 26/27's full-display
+/// Dock backdrop at layer 20 do not intercept pointer focus (#729, #886). Narrow
+/// Dock strips, menus, popovers, Spotlight and Spaceman's interactive windows
+/// (HUD, Settings, Window Overlay, Desk Switcher) still block.
+fn skip_hover_overlay(window: &StackedWindow<'_>, own_pid: i32) -> bool {
     if !is_visible_alpha(window.alpha) {
+        return true;
+    }
+    if window.pid == own_pid && window.layer == CLICK_THROUGH_OVERLAY_LEVEL {
         return true;
     }
     window.layer == DOCK_LAYER
@@ -281,9 +293,9 @@ fn hover_target_unchecked(
     {
         return None;
     }
-    let front = stack
-        .iter()
-        .find(|window| window.frame.contains(point.0, point.1) && !skip_hover_overlay(window))?;
+    let front = stack.iter().find(|window| {
+        window.frame.contains(point.0, point.1) && !skip_hover_overlay(window, own_pid)
+    })?;
     (front.layer == 0 && front.pid != own_pid).then_some(front.id)
 }
 

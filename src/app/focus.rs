@@ -12,6 +12,7 @@ use crate::workspace::WorkspaceId;
 use crate::{AppInstanceId, PhysicalWindowId};
 
 mod chosen;
+mod cues;
 mod hover;
 mod requests;
 mod target;
@@ -105,6 +106,9 @@ pub(super) struct FocusTracker {
     last_warp: Option<(i32, i32)>,
     /// Managed windows by accepted focus, across workspaces: the Desk Switcher's order.
     mru: crate::window_mru::WindowMru,
+    /// When focus (or an explicit workspace choice / consumed desktop click) was last
+    /// established, so passive empty-desktop click detection only reacts to newer clicks.
+    last_focus_at: Option<Instant>,
 }
 
 impl FocusRequest {
@@ -451,6 +455,14 @@ impl FocusTracker {
 
     pub(super) const fn history(&self) -> WorkspaceHistory {
         self.history
+    }
+
+    pub(super) const fn last_focus_at(&self) -> Option<Instant> {
+        self.last_focus_at
+    }
+
+    pub(super) fn note_focus_at(&mut self, now: Instant) {
+        self.last_focus_at = Some(now);
     }
 
     pub(super) const fn mru(&self) -> &crate::window_mru::WindowMru {

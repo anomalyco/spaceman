@@ -67,6 +67,7 @@ pub enum UiAction {
     SetSwipeMode(Option<crate::swipe::Fingers>),
     SetSwipeThreshold(crate::swipe::SwipeThreshold),
     SetPauseOnBuiltinDisplay(bool),
+    SetFocusLab(crate::config::LabFeature, bool),
     SwitchWorkspace(WorkspaceId),
     Retile,
     MarkWrong,
@@ -102,6 +103,7 @@ impl From<UiAction> for Action {
             UiAction::SetSwipeMode(mode) => Self::SetSwipeMode(mode),
             UiAction::SetSwipeThreshold(threshold) => Self::SetSwipeThreshold(threshold),
             UiAction::SetPauseOnBuiltinDisplay(enabled) => Self::SetPauseOnBuiltinDisplay(enabled),
+            UiAction::SetFocusLab(feature, enabled) => Self::SetFocusLab(feature, enabled),
             UiAction::SwitchWorkspace(workspace) => {
                 Self::Worker(WorkerAction::SelectWorkspace(workspace))
             }
@@ -410,6 +412,24 @@ pub struct UiDragOutline {
     pub frame: Rect,
 }
 
+/// Active-window highlight ring geometry for `[labs] focus_border` (#886).
+/// Contains only display ID and screen/window bounds (never window titles).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiFocusBorder {
+    pub display_id: String,
+    pub screen: Rect,
+    pub frame: Rect,
+}
+
+/// Live visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays` (#886).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiFocusCues {
+    /// Highlight ring around the focused window, when `focus_border` is enabled.
+    pub border: Option<UiFocusBorder>,
+    /// Display IDs of inactive displays to dim, when `dim_inactive_displays` is enabled.
+    pub dimmed_displays: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiNews {
     pub snapshot: Option<UiAgentSnapshot>,
@@ -420,6 +440,8 @@ pub struct UiNews {
     /// Drag drop-zone outline update: `Some(Some(outline))` shows or moves it,
     /// `Some(None)` hides it, and `None` means unchanged since the last poll.
     pub drag_outline: Option<Option<UiDragOutline>>,
+    /// Focus border / inactive-display dim update; `None` means unchanged since the last poll.
+    pub focus_cues: Option<UiFocusCues>,
     /// The `⌘Tab` switcher opened, moved or closed.
     pub switcher: Option<UiSwitcherState>,
     /// The open windows the setup tour asked for, title-free.
@@ -438,6 +460,7 @@ struct SharedState {
     pending_toast: Option<UiHudToast>,
     pending_window_overlay: Option<UiWindowOverlayNews>,
     pending_drag_outline: Option<Option<UiDragOutline>>,
+    pending_focus_cues: Option<UiFocusCues>,
     pending_switcher: Option<UiSwitcherState>,
     pending_inventory: Option<Inventory>,
     pending_undo_kept: Option<usize>,
@@ -476,6 +499,7 @@ impl UiBridge {
             || shared.pending_toast.is_some()
             || shared.pending_window_overlay.is_some()
             || shared.pending_drag_outline.is_some()
+            || shared.pending_focus_cues.is_some()
             || shared.pending_switcher.is_some()
             || shared.pending_inventory.is_some()
             || shared.pending_undo_kept.is_some()
@@ -500,6 +524,7 @@ impl UiBridge {
             toast: shared.pending_toast.take(),
             window_overlay: shared.pending_window_overlay.take(),
             drag_outline: shared.pending_drag_outline.take(),
+            focus_cues: shared.pending_focus_cues.take(),
             switcher: shared.pending_switcher.take(),
             inventory: shared.pending_inventory.take(),
             undo_kept: shared.pending_undo_kept.take(),
@@ -613,6 +638,20 @@ impl UiBridge {
         }
     }
 
+    pub(super) fn publish_focus_cues(&self, cues: UiFocusCues) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_focus_cues = Some(cues);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
     pub(super) fn publish_inventory(&self, inventory: Inventory) {
         let waker = {
             let mut shared = self
@@ -707,6 +746,7 @@ mod tests {
                 toast: None,
                 window_overlay: None,
                 drag_outline: None,
+                focus_cues: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
@@ -730,6 +770,7 @@ mod tests {
                 toast: None,
                 window_overlay: None,
                 drag_outline: None,
+                focus_cues: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
@@ -753,6 +794,7 @@ mod tests {
                 toast: None,
                 window_overlay: None,
                 drag_outline: None,
+                focus_cues: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
@@ -771,6 +813,7 @@ mod tests {
                 toast: Some(toast),
                 window_overlay: None,
                 drag_outline: None,
+                focus_cues: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
