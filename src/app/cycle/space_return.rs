@@ -106,30 +106,27 @@ impl DepartedSpaceSnapshot {
     }
 
     fn sync_pre_settled_extras(&mut self, currently_bound: &HashSet<crate::PhysicalWindowId>) {
-        if self.windows.is_subset(currently_bound) {
+        if !self.windows.is_disjoint(currently_bound) {
             self.pre_settled_extras
                 .retain(|window| currently_bound.contains(window));
         } else {
             self.pre_settled_extras.clear();
         }
     }
+}
 
-    fn note_pre_settled_extras(
-        &mut self,
-        observed_here: &HashSet<crate::PhysicalWindowId>,
-        currently_bound: &HashSet<crate::PhysicalWindowId>,
-    ) {
-        if self.windows.is_subset(observed_here) {
-            self.pre_settled_extras.extend(
-                observed_here
-                    .iter()
-                    .filter(|window| {
-                        !self.windows.contains(*window) && !currently_bound.contains(*window)
-                    })
-                    .cloned(),
-            );
-        }
-    }
+fn note_pre_settled_extras(
+    pre_settled_extras: &mut HashSet<crate::PhysicalWindowId>,
+    observed_here: &HashSet<crate::PhysicalWindowId>,
+    claimed_saved: &HashSet<crate::PhysicalWindowId>,
+    currently_bound: &HashSet<crate::PhysicalWindowId>,
+) {
+    pre_settled_extras.extend(
+        observed_here
+            .iter()
+            .filter(|window| !claimed_saved.contains(*window) && !currently_bound.contains(*window))
+            .cloned(),
+    );
 }
 
 impl DepartedSpaces {
@@ -371,8 +368,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 self.save_provisional_departure(resolved, &matching, settings);
             }
+            let claimed_saved: HashSet<_> = matching
+                .iter()
+                .flat_map(|snapshot| snapshot.windows.iter().cloned())
+                .collect();
             for snapshot in &mut matching {
-                snapshot.note_pre_settled_extras(&observed_here, &currently_bound);
+                note_pre_settled_extras(
+                    &mut snapshot.pre_settled_extras,
+                    &observed_here,
+                    &claimed_saved,
+                    &currently_bound,
+                );
             }
             self.space_transition
                 .departed_layouts
@@ -405,7 +411,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let now = self.backend.now();
             let since = *snapshot.awaiting_report_since.get_or_insert(now);
             if now < since + PRE_REPORT_HOLD {
-                snapshot.note_pre_settled_extras(&observed_here, &currently_bound);
+                if !departing {
+                    self.save_provisional_departure(
+                        resolved,
+                        std::slice::from_ref(&snapshot),
+                        settings,
+                    );
+                }
+                note_pre_settled_extras(
+                    &mut snapshot.pre_settled_extras,
+                    &observed_here,
+                    &snapshot.windows,
+                    &currently_bound,
+                );
                 log_event!(
                     "space slide: workspace {workspace} on {} kept departed Space layout until the Space change is reported",
                     resolved.display_id

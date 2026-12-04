@@ -203,7 +203,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             !self.parked.contains_key(window)
                 && !returning
                     .iter()
-                    .any(|snapshot| snapshot.windows.contains(window))
+                    .any(|snapshot| snapshot.claims_bound(window))
         });
         if !departing_only {
             return;
