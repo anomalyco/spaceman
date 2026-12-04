@@ -47,6 +47,52 @@ impl FullscreenTiles {
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
+    pub(super) fn accept_scoped_observation(
+        &mut self,
+        workspace: WorkspaceId,
+        ticket: crate::CycleTicket,
+        scoped_observation: &crate::NativeObservation,
+        settings: &Settings,
+        non_tab_windows: HashSet<crate::PhysicalWindowId>,
+    ) -> Result<crate::Reconciliation, String> {
+        let recalled_tiles: HashMap<crate::PhysicalWindowId, RememberedTile> = scoped_observation
+            .applications
+            .iter()
+            .filter_map(|app| match app {
+                crate::AppObservation::Complete { windows, .. } => Some(windows),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|window| {
+                Some((
+                    window.id.clone(),
+                    self.recalled_tile(&window.id, workspace)?,
+                ))
+            })
+            .collect();
+        let known_bundles: HashMap<AppInstanceId, String> = if recalled_tiles.is_empty() {
+            HashMap::new()
+        } else {
+            self.workspaces
+                .engine(workspace)
+                .model()
+                .workspace
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let app = &slot.identity_window().app;
+                    Some((app.clone(), self.bundle_id(app)?.to_owned()))
+                })
+                .collect()
+        };
+        let engine = self.workspaces.engine_mut(workspace);
+        engine.set_non_tab_windows(non_tab_windows);
+        engine.set_recalled_tiles(recalled_tiles, known_bundles);
+        engine
+            .accept(ticket, scoped_observation, settings)
+            .map_err(|error| format!("stale workspace cycle: {error:?}"))
+    }
+
     /// Where `window`, joining `workspace` in this cycle, should be tiled: its
     /// relaunch placement, or the place it left for native fullscreen.
     pub(super) fn recalled_tile(

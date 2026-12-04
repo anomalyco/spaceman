@@ -1,11 +1,13 @@
-//! #826: returning to a macOS desktop by trackpad or keyboard keeps the
+//! #826 / #878: returning to a macOS desktop by trackpad or keyboard keeps the
 //! workspace's existing tile order, nested Dwindle splits, split weights, and
-//! Fullscreen Layout mode when the exact same live windows return, and falls
-//! back to normal tiling when a window closed, moved to another Space, or a
-//! new window joined. Reported by @coygeek.
+//! Fullscreen Layout mode whenever every saved window returns (placing any
+//! newly arrived windows afterward), and falls back to normal tiling when a
+//! saved window closed, moved to another Space, or stopped tiling.
+//! Reported by @coygeek.
 
 use super::super::*;
 
+mod added_window;
 mod departing_split;
 mod first_visit;
 mod keyboard_pre_report;
@@ -471,52 +473,8 @@ fn window_closed_while_away_discards_snapshot_and_falls_back_to_normal_tiling() 
 }
 
 #[test]
-fn new_window_or_moved_window_discards_snapshot_and_tiles_normally() {
-    // Case 1: a brand-new window D1 appeared on Desktop 1 while away.
-    let mut rig = setup_826();
-    let d1 = app_win(4, 401);
-    swipe_to_c1(&mut rig, true);
-
-    let d1_spawn = crate::Rect {
-        x: 300,
-        y: 200,
-        width: 700,
-        height: 500,
-    };
-    rig.rt.backend.frames.insert(d1.clone(), d1_spawn);
-    let (a1_f, a2_f, b1_f) = (
-        rig.rt.backend.frames[&rig.a1],
-        rig.rt.backend.frames[&rig.a2],
-        rig.rt.backend.frames[&rig.b1],
-    );
-    transition_to_desktop(
-        &mut rig.rt,
-        std::slice::from_ref(&rig.c1),
-        Some(&d1),
-        vec![
-            app_obs(
-                "com.example.AppA",
-                &rig.a1.app,
-                None,
-                &[(&rig.a1, a1_f), (&rig.a2, a2_f)],
-            ),
-            app_obs("com.example.AppB", &rig.b1.app, None, &[(&rig.b1, b1_f)]),
-            app_obs("com.example.AppD", &d1.app, Some(&d1), &[(&d1, d1_spawn)]),
-        ],
-        &[rig.a1.clone(), rig.a2.clone(), rig.b1.clone(), d1.clone()],
-        true,
-    );
-    assert_eq!(
-        rig.rt
-            .workspaces
-            .engine(WorkspaceId::ONE)
-            .bound_windows()
-            .len(),
-        4
-    );
-    assert_eq!(rig.rt.backend.frames[&rig.a1], FULL_LEFT);
-
-    // Case 2: B1 moved to another Space while away, so only A1 and A2 return.
+fn moved_or_replaced_saved_window_discards_snapshot_and_tiles_normally() {
+    // Case 1: B1 moved to another Space while away, so only A1 and A2 return.
     let mut rig = setup_826();
     swipe_to_c1(&mut rig, true);
     let (a1_f, a2_f) = (
@@ -542,6 +500,41 @@ fn new_window_or_moved_window_discards_snapshot_and_tiles_normally() {
     );
     assert_eq!(rig.rt.backend.frames[&rig.a1], FULL_LEFT);
     assert_eq!(rig.rt.backend.frames[&rig.a2], FULL_RIGHT);
+
+    // Case 2: B1 moved to another Space while away AND brand-new D1 appeared
+    // (`!saved.windows.is_subset(&returning)` despite matching tile count 3).
+    let mut rig = setup_826();
+    let d1 = app_win(4, 401);
+    swipe_to_c1(&mut rig, true);
+    let d1_spawn = crate::Rect {
+        x: 300,
+        y: 200,
+        width: 700,
+        height: 500,
+    };
+    rig.rt.backend.frames.insert(d1.clone(), d1_spawn);
+    let (a1_f, a2_f) = (
+        rig.rt.backend.frames[&rig.a1],
+        rig.rt.backend.frames[&rig.a2],
+    );
+    transition_to_desktop(
+        &mut rig.rt,
+        std::slice::from_ref(&rig.c1),
+        Some(&d1),
+        vec![
+            app_obs("com.example.AppD", &d1.app, Some(&d1), &[(&d1, d1_spawn)]),
+            app_obs(
+                "com.example.AppA",
+                &rig.a1.app,
+                None,
+                &[(&rig.a1, a1_f), (&rig.a2, a2_f)],
+            ),
+        ],
+        &[rig.a1.clone(), rig.a2.clone(), d1.clone()],
+        true,
+    );
+    assert_eq!(rig.rt.backend.frames[&d1], FULL_LEFT);
+    assert_eq!(rig.rt.workspaces.workspace_of(&rig.b1), None);
 }
 
 #[test]
