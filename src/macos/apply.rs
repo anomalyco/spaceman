@@ -392,18 +392,17 @@ fn interpret_main_preflight(
     }
 }
 
-fn raise_fronted_window(id: &PhysicalWindowId) -> bool {
+fn raise_fronted_window(id: &PhysicalWindowId) -> Result<(), WindowAccessError> {
     with_managed_window_result(id, |window| {
         // SAFETY: `window` is a live `AXUIElement` and `"AXRaise"` is a standard AX action.
         let raised = unsafe { window.perform_action(&CFString::from_static_str("AXRaise")) };
         let _: AXError = set_attribute(window, "AXFocused", CFBoolean::new(true));
-        if raised == AXError::Success {
-            Ok(())
-        } else {
-            Err(WindowAccessError::Unavailable)
+        match raised {
+            AXError::Success => Ok(()),
+            AXError::InvalidUIElement => Err(WindowAccessError::Gone),
+            _ => Err(WindowAccessError::Unavailable),
         }
     })
-    .is_ok()
 }
 
 /// Resolve the target window and mark it `AXMain` before asking SkyLight to
@@ -415,7 +414,7 @@ fn single_window_sequence(
     evict_stale_app: impl FnOnce(),
     prepare_window: impl FnOnce() -> bool,
     activate_single_window: impl FnOnce() -> bool,
-    raise: impl FnOnce() -> bool,
+    raise: impl FnOnce() -> Result<(), WindowAccessError>,
 ) -> SingleWindowFocus {
     if !incarnation_matches() {
         evict_stale_app();
@@ -427,10 +426,10 @@ fn single_window_sequence(
     if !activate_single_window() {
         return SingleWindowFocus::Unavailable;
     }
-    if raise() {
-        SingleWindowFocus::Focused
-    } else {
-        SingleWindowFocus::WindowUnavailable
+    match raise() {
+        Ok(()) => SingleWindowFocus::Focused,
+        Err(WindowAccessError::Gone) => SingleWindowFocus::WindowUnavailable,
+        Err(WindowAccessError::Unavailable) => SingleWindowFocus::Unavailable,
     }
 }
 
@@ -924,7 +923,7 @@ mod tests {
                 },
                 || {
                     calls.borrow_mut().push("raise");
-                    true
+                    Ok(())
                 },
             ),
             SingleWindowFocus::Focused
@@ -991,10 +990,27 @@ mod tests {
         );
         assert_eq!(*calls.borrow(), ["prepare", "skylight"]);
 
-        // Window gone during post-SkyLight AXRaise reports WindowUnavailable.
+        // Window gone during post-SkyLight AXRaise reports WindowUnavailable (no fallback).
         assert_eq!(
-            single_window_sequence(|| true, || {}, || true, || true, || false),
+            single_window_sequence(
+                || true,
+                || {},
+                || true,
+                || true,
+                || Err(WindowAccessError::Gone),
+            ),
             SingleWindowFocus::WindowUnavailable
+        );
+        // Transient post-SkyLight AXRaise failure (e.g. busy app after restore) falls back.
+        assert_eq!(
+            single_window_sequence(
+                || true,
+                || {},
+                || true,
+                || true,
+                || Err(WindowAccessError::Unavailable),
+            ),
+            SingleWindowFocus::Unavailable
         );
 
         assert_eq!(

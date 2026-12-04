@@ -147,6 +147,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if stale.is_empty() {
             return;
         }
+        // Off-screen surfaces (embedded XPC extension views moving alongside a parked host window,
+        // hidden apps, or windows on another macOS Space) cannot be rescued from this Space; skip
+        // them without caching them as ignored so switching to their Space still rescues them.
+        let Some(onscreen) = self.backend.onscreen_window_frames() else {
+            return;
+        };
+        stale.retain(|(id, ..)| onscreen.contains_key(id));
+        if stale.is_empty() {
+            return;
+        }
         // Rescue in creation order, so the cascade matches the order recall assigns.
         stale.sort_by_key(|(id, ..)| *id);
         let ids = stale.iter().map(|(id, ..)| *id).collect();
