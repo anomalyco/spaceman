@@ -21,7 +21,7 @@ mod window_attributes;
 use std::collections::{HashMap, HashSet};
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
 use objc2_core_foundation::CFArray;
 use objc2_core_graphics::{
@@ -429,7 +429,8 @@ pub fn is_process_incarnation_running(id: &AppInstanceId) -> bool {
 
 /// The running application instance owning each of `window_ids`, per the window server.
 /// Windows it no longer lists, windows off the normal layer (always-on-top windows, which
-/// observation ignores), or whose process is not a running application, are left out.
+/// observation ignores), windows of background/XPC processes (`Prohibited`), Spaceman's own
+/// process, or processes that are not a running application, are left out.
 #[must_use]
 pub fn window_owners(window_ids: &HashSet<u32>) -> HashMap<u32, AppInstanceId> {
     autoreleasepool(|_| {
@@ -442,6 +443,11 @@ pub fn window_owners(window_ids: &HashSet<u32>) -> HashMap<u32, AppInstanceId> {
             .filter_map(|window| {
                 let application =
                     NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)?;
+                if application.activationPolicy() == NSApplicationActivationPolicy::Prohibited
+                    || is_own_application(&application)
+                {
+                    return None;
+                }
                 Some((window.id, app_instance_with_pid(&application, window.pid)))
             })
             .collect()
