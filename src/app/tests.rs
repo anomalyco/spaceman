@@ -1,6 +1,7 @@
 mod arrange;
 mod benchmarks;
 mod cross_display;
+mod cross_display_drag;
 mod dispatch;
 mod display_disconnect;
 mod drag_path;

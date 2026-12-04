@@ -97,7 +97,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         kind: UiHudKind,
         from: Option<WorkspaceId>,
         outputs: &macos::DisplayOutputs,
-    ) -> UiHudEvent {
+    ) -> Box<UiHudEvent> {
         let visible = self.visible_workspaces(outputs);
         let displays = outputs
             .displays()
@@ -128,11 +128,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             })
             .collect();
-        UiHudEvent {
+        Box::new(UiHudEvent {
             workspace,
             kind,
             displays,
-        }
+        })
     }
 
     /// `workspace` for the HUD, its tiles in `preview` space.

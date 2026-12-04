@@ -10,12 +10,14 @@ pub(super) struct CycleStatus {
     pub(super) close_recheck: Option<Instant>,
     pub(super) space_hold_until: Option<Instant>,
     pub(super) active: Vec<WorkspaceId>,
-    pub(super) layouts: Vec<status_item::WorkspaceLayout>,
-    pub(super) menu: Vec<status_item::DisplayWorkspaces>,
+    pub(super) layouts: Box<[status_item::WorkspaceLayout]>,
+    pub(super) menu: Box<[status_item::DisplayWorkspaces]>,
     pub(super) failed: usize,
-    pub(super) hud: Option<UiHudEvent>,
+    pub(super) hud: Option<Box<UiHudEvent>>,
     /// What the window overlay shows, when it asked.
-    pub(super) window_overlay: Option<UiWindowOverlay>,
+    pub(super) window_overlay: Option<Box<UiWindowOverlay>>,
+    /// Drop-slot outline for an active tile drag preview, if any.
+    pub(super) drag_outline: Option<UiDragOutline>,
 }
 
 pub(super) struct LayoutStatus {
@@ -167,14 +169,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         // Once the button is up, a gesture whose mouse-up never arrived (an
         // unreadable final frame, #395) is over: its previews are undone once
-        // no Space slide or Mission Control hold is active.
-        if let WorkerCommand::Action(action, outputs) = &command
-            && !self.backend.mouse_down()
-            && !matches!(action, WorkerAction::Retile)
-            && (!matches!(action, WorkerAction::FocusHovered { .. })
-                || self.active_space_hold(outputs).is_none())
-        {
-            self.abandon_gesture(Some(outputs), cancelled);
+        // no Space slide or Mission Control hold is active. While held, explicit
+        // actions restore previewed siblings first so switches never park a
+        // temporary preview frame, while keeping the gesture's release context.
+        if let WorkerCommand::Action(action, outputs) = &command {
+            if !self.backend.mouse_down() {
+                if !matches!(action, WorkerAction::Retile)
+                    && (!matches!(action, WorkerAction::FocusHovered { .. })
+                        || self.active_space_hold(outputs).is_none())
+                {
+                    self.abandon_gesture(Some(outputs), cancelled);
+                }
+            } else if !matches!(
+                action,
+                WorkerAction::Retile
+                    | WorkerAction::FocusHovered { .. }
+                    | WorkerAction::MarkWrong(_)
+            ) {
+                self.suspend_gesture_preview(outputs, cancelled);
+            }
         }
         let (result, outputs) = match command {
             WorkerCommand::Action(action, outputs) => (

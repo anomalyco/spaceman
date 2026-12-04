@@ -5,6 +5,7 @@ mod float;
 mod float_drop;
 mod gesture;
 mod sizing;
+pub(super) use drag::{CrossDisplayDrop, apply_cross_display_drop};
 #[cfg(test)]
 pub(super) use drag::{DISPLAY_EDGE_DROP_BAND, display_edge_bands, display_row_bands};
 pub(super) use gesture::GestureOverlay;

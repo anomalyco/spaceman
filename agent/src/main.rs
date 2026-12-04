@@ -9,8 +9,10 @@ static ALLOCATOR: procwatch::alloc::Counting = procwatch::alloc::Counting::syste
 mod activity;
 mod apps;
 mod controls;
+mod deep_link;
 #[cfg(test)]
 mod design_tokens;
+mod drag_overlay;
 #[cfg(target_os = "macos")]
 mod host;
 mod hud;
@@ -64,6 +66,7 @@ pub struct Ui {
     window: Option<rune::AppHandle<Ui>>,
     hud_driver: Option<hud::HudDriver>,
     window_overlay: Option<window_overlay::WindowOverlayDriver>,
+    drag_overlay: Option<drag_overlay::DragOverlayDriver>,
     switcher_driver: Option<switcher::SwitcherDriver>,
     pub hud_preview: Option<hud::HudPreview>,
     /// The window overlay's Playground stage.
@@ -121,6 +124,7 @@ impl Ui {
             window: None,
             hud_driver: None,
             window_overlay: None,
+            drag_overlay: None,
             switcher_driver: None,
             hud_preview: None,
             overlay_preview: None,
@@ -216,57 +220,6 @@ impl Ui {
             // And the running built-in floats.
             self.default_floats_at = None;
         }
-    }
-
-    /// Opens Settings onto a validated `spaceman://` deep-link target.
-    ///
-    /// Security invariant: only changes UI pane selection and highlight state;
-    /// never mutates `self.doc` or enables any setting/Lab.
-    pub fn open_target(&mut self, target: spaceman::deep_link::OpenTarget) {
-        onboarding::dismiss(self);
-        self.hud_preview = None;
-        self.overlay_preview = None;
-        self.switcher_preview = None;
-        let pane = match target.pane {
-            Some(deep_pane) => match Pane::from_deep_link(deep_pane) {
-                Some(pane) if pane.visible(self.doc.labs()) => pane,
-                Some(pane) => {
-                    let line = format!(
-                        "spaceman: deep link pane '{}' is behind an off [labs] switch; opening General\n",
-                        pane.key()
-                    );
-                    drop(std::io::Write::write_all(
-                        &mut std::io::stderr().lock(),
-                        line.as_bytes(),
-                    ));
-                    Pane::General
-                }
-                None => {
-                    let line = format!(
-                        "spaceman: deep link pane '{}' is not registered in this build; opening General\n",
-                        deep_pane.as_str()
-                    );
-                    drop(std::io::Write::write_all(
-                        &mut std::io::stderr().lock(),
-                        line.as_bytes(),
-                    ));
-                    Pane::General
-                }
-            },
-            None => {
-                if let Some(note) = &target.diagnostic {
-                    let line = format!("spaceman: deep link: {note}\n");
-                    drop(std::io::Write::write_all(
-                        &mut std::io::stderr().lock(),
-                        line.as_bytes(),
-                    ));
-                }
-                Pane::General
-            }
-        };
-        self.select_pane(pane);
-        self.highlight_lab = target.highlight_lab;
-        self.highlight_feature = target.highlight_feature;
     }
 
     /// Releases the first-run setup tour's hold on automatic tiling.
@@ -574,6 +527,11 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     {
         driver.apply(overlay);
     }
+    if let Some(drag_outline) = news.drag_outline
+        && let Some(driver) = &ui.drag_overlay
+    {
+        driver.apply(drag_outline);
+    }
     if let Some(inventory) = news.inventory {
         changed |= onboarding::inventory(ui, inventory);
     }
@@ -646,26 +604,6 @@ fn on_reopen(ui: &mut Ui, _has_visible_windows: bool, _tx: &mut Tx) -> bool {
     true
 }
 
-#[cfg(target_os = "macos")]
-fn on_open_url(ui: &mut Ui, link: &str, tx: &mut Tx) {
-    match spaceman::deep_link::parse_url(link) {
-        Ok(parsed) => {
-            tx.instant();
-            ui.open_target(parsed.resolve());
-            if let Some(window) = &ui.window {
-                host::bring_window_forward(window);
-            }
-        }
-        Err(error) => {
-            let line = format!("spaceman: ignored deep link ({error})\n");
-            drop(std::io::Write::write_all(
-                &mut std::io::stderr().lock(),
-                line.as_bytes(),
-            ));
-        }
-    }
-}
-
 fn spec() -> AppSpec<Ui> {
     AppSpec {
         title: "Spaceman",
@@ -732,12 +670,13 @@ pub(crate) fn live_app(
     let mut app = base_app()
         .init(move || Ui::load_live(doc, bridge, initial_tour, accessibility, initial_target))
         .on_reopen(on_reopen)
-        .on_open_url(on_open_url);
+        .on_open_url(deep_link::on_open_url);
     let overlay_bridge = hud_bridge.clone();
     let send: window_overlay::CommandSink = Arc::new(move |command| {
         overlay_bridge.send(UiAction::WindowOverlay(command));
     });
     let overlay = window_overlay::install(&mut app, &send);
+    let drag_overlay = drag_overlay::install(&mut app);
     let switcher_bridge = hud_bridge.clone();
     let switcher_send: switcher::CommandSink = Arc::new(move |action| match action {
         switcher::SwitcherAction::Hover(selection) => {
@@ -762,6 +701,7 @@ pub(crate) fn live_app(
     app.handle().update_if(move |ui, _| {
         ui.hud_driver = Some(hud_driver);
         ui.window_overlay = Some(overlay);
+        ui.drag_overlay = Some(drag_overlay);
         ui.switcher_driver = Some(switcher_driver);
         false
     });

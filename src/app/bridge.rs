@@ -399,6 +399,15 @@ pub enum UiWindowOverlayNews {
     Hide,
 }
 
+/// Title-free drop-slot outline shown in the non-activating drag overlay while
+/// previewing a tile drag, in global screen coordinates paired with its display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiDragOutline {
+    pub display_id: String,
+    pub screen: Rect,
+    pub frame: Rect,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiNews {
     pub snapshot: Option<UiAgentSnapshot>,
@@ -406,6 +415,9 @@ pub struct UiNews {
     pub hud_scrub: Option<UiHudScrub>,
     pub toast: Option<UiHudToast>,
     pub window_overlay: Option<UiWindowOverlayNews>,
+    /// Drag drop-zone outline update: `Some(Some(outline))` shows or moves it,
+    /// `Some(None)` hides it, and `None` means unchanged since the last poll.
+    pub drag_outline: Option<Option<UiDragOutline>>,
     /// The `⌘Tab` switcher opened, moved or closed.
     pub switcher: Option<UiSwitcherState>,
     /// The open windows the setup tour asked for, title-free.
@@ -423,6 +435,7 @@ struct SharedState {
     pending_hud_scrub: Option<UiHudScrub>,
     pending_toast: Option<UiHudToast>,
     pending_window_overlay: Option<UiWindowOverlayNews>,
+    pending_drag_outline: Option<Option<UiDragOutline>>,
     pending_switcher: Option<UiSwitcherState>,
     pending_inventory: Option<Inventory>,
     pending_undo_kept: Option<usize>,
@@ -460,6 +473,7 @@ impl UiBridge {
             || shared.pending_hud_scrub.is_some()
             || shared.pending_toast.is_some()
             || shared.pending_window_overlay.is_some()
+            || shared.pending_drag_outline.is_some()
             || shared.pending_switcher.is_some()
             || shared.pending_inventory.is_some()
             || shared.pending_undo_kept.is_some()
@@ -483,6 +497,7 @@ impl UiBridge {
             hud_scrub: shared.pending_hud_scrub.take(),
             toast: shared.pending_toast.take(),
             window_overlay: shared.pending_window_overlay.take(),
+            drag_outline: shared.pending_drag_outline.take(),
             switcher: shared.pending_switcher.take(),
             inventory: shared.pending_inventory.take(),
             undo_kept: shared.pending_undo_kept.take(),
@@ -575,6 +590,20 @@ impl UiBridge {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.pending_window_overlay = Some(news);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_drag_outline(&self, outline: Option<UiDragOutline>) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_drag_outline = Some(outline);
             shared.waker.clone()
         };
         if let Some(waker) = waker {
@@ -675,6 +704,7 @@ mod tests {
                 hud_scrub: None,
                 toast: None,
                 window_overlay: None,
+                drag_outline: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
@@ -697,6 +727,7 @@ mod tests {
                 hud_scrub: None,
                 toast: None,
                 window_overlay: None,
+                drag_outline: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
@@ -719,6 +750,7 @@ mod tests {
                 hud_scrub: None,
                 toast: None,
                 window_overlay: None,
+                drag_outline: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
@@ -736,6 +768,7 @@ mod tests {
                 hud_scrub: None,
                 toast: Some(toast),
                 window_overlay: None,
+                drag_outline: None,
                 switcher: None,
                 inventory: None,
                 undo_kept: None,
@@ -793,6 +826,30 @@ mod tests {
             Some(UiWindowOverlayNews::Hide)
         );
         assert_eq!(bridge.take_news().window_overlay, None);
+
+        let outline = UiDragOutline {
+            display_id: "main".into(),
+            screen: Rect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            frame: Rect {
+                x: 1280,
+                y: 30,
+                width: 1280,
+                height: 1410,
+            },
+        };
+        bridge.publish_drag_outline(Some(outline.clone()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 7);
+        assert_eq!(bridge.take_news().drag_outline, Some(Some(outline)));
+        assert_eq!(bridge.take_news().drag_outline, None);
+        bridge.publish_drag_outline(None);
+        assert_eq!(wakes.load(Ordering::SeqCst), 8);
+        assert_eq!(bridge.take_news().drag_outline, Some(None));
+        assert_eq!(bridge.take_news().drag_outline, None);
     }
 
     #[test]
