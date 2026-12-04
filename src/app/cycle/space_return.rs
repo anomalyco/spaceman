@@ -14,6 +14,9 @@
 //! first and any newly arrived windows are placed through normal tiling rules
 //! (#878); if any saved window closed, moved to another Space, floated, or
 //! joined another workspace, the snapshot is discarded and ordinary tiling runs.
+//! A tile moved in Mission Control onto the desktop being switched to, before
+//! the departing desktop retiled, is dropped from the save as if it had closed
+//! so the remaining tiles keep their order on return (#887).
 //!
 //! A cycle that runs mid-swipe, before the swipe's hold starts, can see the
 //! returning windows beside the departing desktop's still-visible tiles. It
