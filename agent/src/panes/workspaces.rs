@@ -158,9 +158,9 @@ pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let shortcuts = ui.doc.shortcuts();
     let per_display = ui.doc.per_display_workspaces();
     let mode_copy = if per_display {
-        "Each connected display has its own workspaces 1–10"
+        "Each connected display gets its own 1–10"
     } else {
-        "Share workspaces 1–10 across displays (1–5 on Main, 6–10 on Secondary)"
+        "One shared set of workspaces 1–10 across displays"
     };
     let mode_toggle = controls::toggle_row(
         p,

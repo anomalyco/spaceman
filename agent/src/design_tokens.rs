@@ -30,6 +30,7 @@ fn checked(path: &str) -> bool {
         || path.starts_with("src/hud")
         || path.starts_with("src/window_overlay")
         || path.starts_with("src/drag_overlay")
+        || path.starts_with("src/focus_overlay")
         || path.starts_with("src/switcher")
         || path == "src/panes/layout/preview.rs"
         || path == "src/playground.rs";

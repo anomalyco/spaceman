@@ -62,6 +62,7 @@ impl MainThreadAgent {
             // The hold went to a shortcut or was let go: what was read for it is stale.
             self.window_overlay.warm = None;
         }
+        self.sync_focus_cues();
     }
 
     fn request_window_overlay(&mut self) {

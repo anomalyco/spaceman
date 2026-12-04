@@ -63,6 +63,8 @@ pub(super) struct AppLoopInit {
     pub(super) window_overlay: bool,
     pub(super) command_tab: bool,
     pub(super) swipe_scrub: bool,
+    pub(super) focus_border: bool,
+    pub(super) dim_inactive_displays: bool,
     /// `settings.pause_on_builtin_display` as loaded at startup; the config probe keeps it current.
     pub(super) pause_on_builtin_display: bool,
     pub(super) trusted: bool,
@@ -109,6 +111,11 @@ pub struct MainThreadAgent {
     /// What the worker read for the Window overlay Lab.
     window_overlay: window_overlay::WindowOverlay,
     last_drag_outline: Option<UiDragOutline>,
+    focus_border: bool,
+    dim_inactive_displays: bool,
+    latest_focus_cues: UiFocusCues,
+    published_focus_cues: UiFocusCues,
+    worker_gesture_in_flight: bool,
     command_tab: command_tab::CommandTab,
     swipe_scrub: bool,
     active_scrub: Option<scrub::ActiveScrub>,
@@ -244,6 +251,11 @@ impl MainThreadAgent {
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
             last_drag_outline: None,
+            focus_border: init.focus_border,
+            dim_inactive_displays: init.dim_inactive_displays,
+            latest_focus_cues: UiFocusCues::default(),
+            published_focus_cues: UiFocusCues::default(),
+            worker_gesture_in_flight: false,
             command_tab: command_tab::CommandTab::new(init.command_tab),
             swipe_scrub: init.swipe_scrub,
             active_scrub: None,
@@ -337,7 +349,9 @@ impl MainThreadAgent {
                     self.release_hotkeys();
                     self.pending_inputs.clear();
                     self.gesture_tracker.clear();
+                    self.worker_gesture_in_flight = false;
                     self.set_drag_outline(None);
+                    self.clear_focus_cues();
                     self.builtin_display.clear_auto_pause();
                     status_item::set_automatic(false);
                     self.automatic = false;
@@ -369,10 +383,13 @@ impl MainThreadAgent {
                     result,
                     debug,
                     switcher,
+                    focus_cues,
                 } if self.automatic => {
                     self.worker.finish_command();
+                    self.worker_gesture_in_flight = false;
                     self.cancelled.store(false, Ordering::Release);
                     self.latest_debug = Some(*debug);
+                    self.latest_focus_cues = *focus_cues;
                     self.bridge.publish_switcher(*switcher);
                     self.clear_settled_scrub_commit();
                     self.refresh_switcher();
@@ -437,12 +454,15 @@ impl MainThreadAgent {
                             .ok()
                             .and_then(|status| status.window_overlay.as_deref()),
                     );
+                    self.sync_focus_cues();
                     self.ui_dirty = true;
                     show_result(result, status_text.as_deref());
                 }
                 WorkerResult::Status { result, debug, .. } => {
                     self.worker.finish_command();
+                    self.worker_gesture_in_flight = false;
                     self.set_drag_outline(None);
+                    self.clear_focus_cues();
                     self.latest_debug = Some(*debug);
                     if let Err(error) = result
                         && record_paused_worker_error(&mut self.last_error, error)
@@ -591,7 +611,9 @@ impl MainThreadAgent {
         self.retile_before_input = false;
         self.space_hold_until = None;
         self.gesture_tracker.clear();
+        self.worker_gesture_in_flight = false;
         self.set_drag_outline(None);
+        self.clear_focus_cues();
         self.ui_dirty = true;
         self.worker.request_restore(kind);
         status_item::set_automatic(false);

@@ -7,6 +7,41 @@ impl MainThreadAgent {
         if self.last_drag_outline != outline {
             self.last_drag_outline = outline.clone();
             self.bridge.publish_drag_outline(outline);
+            self.sync_focus_cues();
+        }
+    }
+
+    pub(super) fn clear_focus_cues(&mut self) {
+        self.latest_focus_cues = UiFocusCues::default();
+        self.sync_focus_cues();
+    }
+
+    pub(super) fn sync_focus_cues(&mut self) {
+        let suppressed = !self.automatic
+            || self.exit_intent.is_some()
+            || self.input.overlay_hold().is_shown()
+            || self.command_tab_open();
+        let effective = if suppressed {
+            UiFocusCues::default()
+        } else {
+            let gesture_busy = self.gesture_tracker.is_dragging()
+                || self.worker_gesture_in_flight
+                || self.last_drag_outline.is_some()
+                || self.pending_inputs.has_gesture();
+            UiFocusCues {
+                border: (self.focus_border && !gesture_busy)
+                    .then(|| self.latest_focus_cues.border.clone())
+                    .flatten(),
+                dimmed_displays: if self.dim_inactive_displays {
+                    self.latest_focus_cues.dimmed_displays.clone()
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+        if self.published_focus_cues != effective {
+            self.published_focus_cues = effective.clone();
+            self.bridge.publish_focus_cues(effective);
         }
     }
 
@@ -54,6 +89,25 @@ impl MainThreadAgent {
                     }
                     if let Some(on) = probe.swipe_scrub {
                         self.swipe_scrub = on;
+                    }
+                    let mut focus_cues_changed = false;
+                    if let Some(on) = probe.focus_border
+                        && self.focus_border != on
+                    {
+                        self.focus_border = on;
+                        focus_cues_changed = true;
+                    }
+                    if let Some(on) = probe.dim_inactive_displays
+                        && self.dim_inactive_displays != on
+                    {
+                        self.dim_inactive_displays = on;
+                        focus_cues_changed = true;
+                    }
+                    if focus_cues_changed {
+                        if self.focus_border || self.dim_inactive_displays {
+                            self.events.invalidate();
+                        }
+                        self.sync_focus_cues();
                     }
                     self.sync_swipe_monitor();
                     if let Some(icon) = probe.menu_bar_icon {

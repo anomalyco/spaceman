@@ -233,6 +233,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// launch seeds the previous workspace from the focused display's persisted
     /// lane history, so Option+Tab works straight away as it did before.
     pub(in crate::app) fn record_focused_workspace(&mut self, workspace: WorkspaceId) {
+        self.focus.note_focus_at(self.backend.now());
         let workspaces = &self.workspaces;
         self.focus.record_workspace(workspace, || {
             workspaces.previous_for(workspaces.assignment(workspace))

@@ -20,6 +20,10 @@ pub(crate) struct RawLabs {
     pub(crate) command_tab: bool,
     #[serde(default)]
     pub(crate) swipe_scrub: bool,
+    #[serde(default)]
+    pub(crate) focus_border: bool,
+    #[serde(default)]
+    pub(crate) dim_inactive_displays: bool,
 
     // --- Retired Labs (accepted on read for backward compatibility, never serialized) ---
     #[serde(default)]
@@ -56,6 +60,8 @@ impl From<RawLabs> for LabsConfig {
             window_overlay: raw.window_overlay,
             command_tab: raw.command_tab,
             swipe_scrub: raw.swipe_scrub,
+            focus_border: raw.focus_border,
+            dim_inactive_displays: raw.dim_inactive_displays,
         }
     }
 }
@@ -83,6 +89,10 @@ pub struct LabsConfig {
     /// Trackpad workspace swipes glide the Workspace HUD's marker across workspaces while
     /// fingers stay down and commit one workspace switch on release (#831).
     pub swipe_scrub: bool,
+    /// Highlight ring around the focused window (#886).
+    pub focus_border: bool,
+    /// Subtle dark wash over inactive displays when multiple displays are connected (#886).
+    pub dim_inactive_displays: bool,
 }
 
 impl LabsConfig {
@@ -96,6 +106,8 @@ impl LabsConfig {
             window_overlay: enabled(LabFeature::WindowOverlay),
             command_tab: enabled(LabFeature::CommandTab),
             swipe_scrub: enabled(LabFeature::SwipeScrub),
+            focus_border: enabled(LabFeature::FocusBorder),
+            dim_inactive_displays: enabled(LabFeature::DimInactiveDisplays),
         }
     }
 
@@ -109,6 +121,8 @@ impl LabsConfig {
             LabFeature::WindowOverlay => self.window_overlay,
             LabFeature::CommandTab => self.command_tab,
             LabFeature::SwipeScrub => self.swipe_scrub,
+            LabFeature::FocusBorder => self.focus_border,
+            LabFeature::DimInactiveDisplays => self.dim_inactive_displays,
         }
     }
 }
@@ -128,17 +142,23 @@ pub enum LabFeature {
     CommandTab,
     /// Trackpad swipes scrub across workspaces in the HUD and switch on release.
     SwipeScrub,
+    /// Highlight ring around the focused window (#886).
+    FocusBorder,
+    /// Subtle dark wash over inactive displays when multiple displays are connected (#886).
+    DimInactiveDisplays,
 }
 
 impl LabFeature {
     /// Every switch, in the order `[labs]` lists them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Scratchpad,
         Self::Activity,
         Self::FocusFollowsMouse,
         Self::WindowOverlay,
         Self::CommandTab,
         Self::SwipeScrub,
+        Self::FocusBorder,
+        Self::DimInactiveDisplays,
     ];
 
     /// The `[labs]` key that turns this feature on.
@@ -151,6 +171,8 @@ impl LabFeature {
             Self::WindowOverlay => "window_overlay",
             Self::CommandTab => "command_tab",
             Self::SwipeScrub => "swipe_scrub",
+            Self::FocusBorder => "focus_border",
+            Self::DimInactiveDisplays => "dim_inactive_displays",
         }
     }
 

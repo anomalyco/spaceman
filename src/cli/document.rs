@@ -48,6 +48,10 @@ pub(crate) struct LabsDoc {
     pub command_tab: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swipe_scrub: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_border: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_inactive_displays: Option<bool>,
 
     // Retired Labs kept deserializable so legacy config.toml files parse and unrelated CLI
     // edits preserve untouched keys (notably legacy `four_finger_swipe`).
@@ -83,6 +87,8 @@ impl LabsDoc {
             && self.window_overlay.is_none()
             && self.command_tab.is_none()
             && self.swipe_scrub.is_none()
+            && self.focus_border.is_none()
+            && self.dim_inactive_displays.is_none()
             && self.portrait_edge_rows.is_none()
             && self.physical_displays.is_none()
             && self.recent_focus.is_none()
@@ -105,6 +111,8 @@ impl LabsDoc {
             window_overlay: self.window_overlay,
             command_tab: self.command_tab,
             swipe_scrub: self.swipe_scrub,
+            focus_border: self.focus_border,
+            dim_inactive_displays: self.dim_inactive_displays,
             ..Self::default()
         };
         (!active.is_empty()).then_some(active)
@@ -133,6 +141,8 @@ impl LabsDoc {
             LabFeature::WindowOverlay => self.window_overlay,
             LabFeature::CommandTab => self.command_tab,
             LabFeature::SwipeScrub => self.swipe_scrub,
+            LabFeature::FocusBorder => self.focus_border,
+            LabFeature::DimInactiveDisplays => self.dim_inactive_displays,
         }
     }
 
@@ -144,6 +154,8 @@ impl LabsDoc {
             LabFeature::WindowOverlay => &mut self.window_overlay,
             LabFeature::CommandTab => &mut self.command_tab,
             LabFeature::SwipeScrub => &mut self.swipe_scrub,
+            LabFeature::FocusBorder => &mut self.focus_border,
+            LabFeature::DimInactiveDisplays => &mut self.dim_inactive_displays,
         }
     }
 }

@@ -38,8 +38,8 @@ pub use apply::{
     set_parked_position, set_position_only, set_restore_frame, warp_pointer, window_rule_probe,
 };
 pub use ax::{
-    hover_window_at, mission_control_active, onscreen_window_frames, onscreen_window_order,
-    window_server_frame, window_server_frames, windows_at_point,
+    CLICK_THROUGH_OVERLAY_LEVEL, hover_window_at, mission_control_active, onscreen_window_frames,
+    onscreen_window_order, window_server_frame, window_server_frames, windows_at_point,
 };
 pub use display_link::{DisplayFrame, DisplayLink, DisplayLinkError};
 pub use displays::{

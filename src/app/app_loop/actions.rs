@@ -205,6 +205,20 @@ impl MainThreadAgent {
                     self.set_pause_on_builtin_display(enabled);
                     self.ui_dirty = true;
                 }
+                Action::SetFocusLab(feature, enabled) => {
+                    match feature {
+                        crate::config::LabFeature::FocusBorder => self.focus_border = enabled,
+                        crate::config::LabFeature::DimInactiveDisplays => {
+                            self.dim_inactive_displays = enabled;
+                        }
+                        _ => {}
+                    }
+                    if enabled {
+                        self.events.invalidate();
+                    }
+                    self.sync_focus_cues();
+                    self.ui_dirty = true;
+                }
                 Action::CheckForUpdates => {
                     self.clear_update_failed_error();
                     self.updater.check_now();
