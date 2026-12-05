@@ -17,32 +17,37 @@ concurrency:
 jobs:
   macos:
     name: macOS checks
-    # macOS minutes bill at 10x, so run this only for releases or on demand.
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-14
+    # macOS minutes bill at 10x, so run on releases, dispatch, and bot/agent PRs (which lack a macOS Rust toolchain).
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && (github.actor == 'opencodejr[bot]' || startsWith(github.head_ref, 'agent/')))
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.0
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-audit
-      - name: Check release metadata
-        run: scripts/validate-release.sh --metadata-only
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Check
-        run: cargo check --locked --all-targets
-      - name: Test
-        run: cargo test --locked --all-targets
+      - name: Check code shape
+        run: scripts/file-size.sh && scripts/folder-shape.sh
+      - name: Check release metadata
+        run: scripts/validate-release.sh --metadata-only
+      - name: Check installer tests
+        run: python3 scripts/tests/install_app.py
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace --all-targets
       - name: Audit dependencies
         run: cargo audit
       - name: No compromised eMudhra CA roots
-        run: cargo build --locked && scripts/check-ca-roots.sh target/debug/spaceman
+        run: cargo build --locked --workspace --bins && scripts/check-ca-roots.sh target/debug/spaceman target/debug/spaceman-agent
       - name: Replay fixture
         run: cargo run --locked -- replay fixtures/ghostty-tab-replacement.json
       - name: Check example configuration
@@ -63,3 +68,4 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun audit
       - run: bun run build
+      - run: bun test
