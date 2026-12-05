@@ -106,10 +106,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut failed = 0;
         if cancelled.load(Ordering::Acquire) {
-            return Err("workspace operation cancelled".into());
+            return Err(WorkerError::Cancelled);
         }
         self.focus.note_pointer(self.backend.pointer_location());
         if let Some(until) = self.active_space_hold(&outputs) {
@@ -222,7 +222,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     // follow again; a switch that fails for any other reason keeps
                     // focus suppressed so it can't loop, unless a macOS Space
                     // slide explains the failure.
-                    if matches!(&followed, Err(error) if error.ends_with("cancelled")) {
+                    if matches!(&followed, Err(WorkerError::Cancelled)) {
                         self.clear_suppressed_focus();
                     } else if followed.is_err() {
                         self.focus.follow_failed(follow_started);
@@ -259,19 +259,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.park_inactive(&outputs, &visible, server_frames, cancelled, &mut failed);
         self.recover_stranded_visible(&outputs, &visible, server_frames, cancelled, &mut failed);
         if cancelled.load(Ordering::Acquire) {
-            return Err("workspace operation cancelled".into());
+            return Err(WorkerError::Cancelled);
         }
         let mut observation = self
             .backend
             .snapshot_unless_cancelled(0, &outputs, cancelled)
             .map_err(|error| format!("Observation error: {error}"))?
-            .ok_or("workspace operation cancelled")?;
+            .ok_or(WorkerError::Cancelled)?;
         if self.recover_observed_unowned_parked(&observation)? {
             observation = self
                 .backend
                 .snapshot_unless_cancelled(0, &outputs, cancelled)
                 .map_err(|error| format!("Observation error: {error}"))?
-                .ok_or("workspace operation cancelled")?;
+                .ok_or(WorkerError::Cancelled)?;
             if self.has_observed_unowned_parked(&observation) {
                 return Err("Recovery pending for observed unowned parked window(s)".into());
             }

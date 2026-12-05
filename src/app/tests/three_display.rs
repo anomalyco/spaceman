@@ -42,10 +42,6 @@ fn trio() -> macos::DisplayOutputs {
     .unwrap()
 }
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn win(id: u32) -> crate::PhysicalWindowId {
     crate::PhysicalWindowId {
         app: AppInstanceId {

@@ -81,7 +81,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         follow: bool,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         self.ensure_managed_workspace(target)?;
         // Capture who had focus when the command arrived, before waiting for an
         // earlier detach whose settlement may switch workspaces or focus the
@@ -153,7 +153,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 if let Some(keyed) = keyed {
                     self.hand_back_keyed(keyed, &window);
                 }
-                Err(format!("Move Tab to New Window failed: {error}"))
+                Err(format!("Move Tab to New Window failed: {error}").into())
             }
             macos::TabDetachResult::Detached => {
                 log_event!("move tab: detached a tab of {window:?} for workspace {target}");
@@ -245,7 +245,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<Option<(crate::PhysicalWindowId, crate::PhysicalWindowId)>, String> {
+    ) -> Result<Option<(crate::PhysicalWindowId, crate::PhysicalWindowId)>, WorkerError> {
         let mut was_cancelled = false;
         while let Some(pending) = self.tab_detach.as_ref() {
             let expires_at = pending.expires_at;
@@ -411,7 +411,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         mut status: CycleStatus,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let Some(pending) = self.tab_detach.take() else {
             return Ok(status);
         };

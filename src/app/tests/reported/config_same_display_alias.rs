@@ -7,7 +7,7 @@ fn execute(
     rt: &mut WorkspaceRuntime<FakeBackend>,
     action: WorkerAction,
     outputs: &macos::DisplayOutputs,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, WorkerError> {
     let Some(WorkerResult::Status { result, .. }) = rt.execute(
         WorkerCommand::Action(action, outputs.clone()),
         &AtomicBool::new(false),
@@ -100,10 +100,6 @@ fn configured_rig(
     }
     execute(&mut rt, WorkerAction::Retile, displays).unwrap();
     rt
-}
-
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
 }
 
 fn alias_config(monitor: &str, layout: &str, inner: u32) -> Config {

@@ -2,15 +2,6 @@
 
 use super::*;
 
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 fn display(id: &str, name: &str, frame: crate::Rect, is_main: bool) -> macos::DisplayOutput {
     macos::DisplayOutput {
         id: id.into(),

@@ -104,7 +104,7 @@ pub(crate) fn subcommand(executable: &str, name: &str) -> Option<String> {
         "ctl" => ctl_help(executable),
         #[cfg(target_os = "macos")]
         "open" => format!(
-            "Open Spaceman Settings on a specific pane, feature, or Lab via control.sock.\n\nUsage:\n  {executable} open <url-or-target>\n\nExamples:\n  {executable} open spaceman://settings/workspaces\n  {executable} open spaceman://labs/scrolling-strip\n  {executable} open spaceman://features/gaps\n  {executable} open rules\n\nNotes:\n  - Deep links only open Settings and highlight a target; they never mutate config.toml."
+            "Open Spaceman Settings on a specific pane, feature, or Lab via control.sock.\n\nUsage:\n  {executable} open <url-or-target>\n\nExamples:\n  {executable} open spaceman://settings/workspaces\n  {executable} open spaceman://labs/swipe-scrub\n  {executable} open spaceman://features/gaps\n  {executable} open rules\n\nNotes:\n  - Deep links only open Settings and highlight a target; they never mutate config.toml."
         ),
         "config-check" => format!(
             "Validate a Spaceman configuration file.\n\nUsage:\n  {executable} config-check <config.toml>"

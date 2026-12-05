@@ -91,7 +91,7 @@ impl MainThreadAgent {
                 }
                 ControlCommand::Restart => self.queue_action(Action::Restart, "restart queued"),
                 ControlCommand::Pause if self.automatic => {
-                    self.queue_action(Action::ToggleAutomatic, "pause queued")
+                    self.queue_action(Action::Ui(UiAction::ToggleAutomatic), "pause queued")
                 }
                 ControlCommand::Pause => Ok("already paused".into()),
                 ControlCommand::Resume if self.worker.is_restoring_or_pending() => {
@@ -101,7 +101,9 @@ impl MainThreadAgent {
                 ControlCommand::Resume => {
                     self.queue_action(Action::ResumeAutomatic, "resume queued")
                 }
-                ControlCommand::Quit => self.queue_action(Action::Quit, "quit queued"),
+                ControlCommand::Quit => {
+                    self.queue_action(Action::Ui(UiAction::Quit), "quit queued")
+                }
                 ControlCommand::RestoreCommandTab => self.restore_command_tab(),
             };
             request.respond(response);

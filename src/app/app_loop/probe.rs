@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    config::{Config, MenuBarIcon},
+    config::{Config, LabsConfig, MenuBarIcon},
     login_item,
     shortcuts::Shortcuts,
     swipe::{Fingers, SwipeThreshold},
@@ -15,6 +15,42 @@ use crate::{
 /// trip to `smd`; Spaceman's own toggle reports its result directly, so the
 /// probe only has to notice changes made in System Settings.
 const LOGIN_STATUS_TTL: Duration = Duration::from_secs(30);
+
+/// Main-thread settings read from `config.toml` at startup and whenever the
+/// background probe notices a modified file. Passed as one struct from
+/// `PreparedAgent` → `AppLoopInit` → `Probe` → `MainThreadAgent`.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct RuntimeSettingsSnapshot {
+    pub(in crate::app) hud: bool,
+    pub(in crate::app) shortcuts: Shortcuts,
+    pub(in crate::app) trackpad_swipe: bool,
+    pub(in crate::app) swipe_fingers: Fingers,
+    pub(in crate::app) swipe_threshold: SwipeThreshold,
+    pub(in crate::app) trackpad_swipe_suppress_scroll: bool,
+    pub(in crate::app) menu_bar_icon: MenuBarIcon,
+    pub(in crate::app) labs: LabsConfig,
+    pub(in crate::app) pause_on_builtin_display: bool,
+}
+
+impl RuntimeSettingsSnapshot {
+    pub(in crate::app) fn from_config(config: &Config) -> Self {
+        Self {
+            hud: config.hud(),
+            shortcuts: config.shortcuts().clone(),
+            trackpad_swipe: config.trackpad_swipe(),
+            swipe_fingers: config.swipe_fingers(),
+            swipe_threshold: config.trackpad_swipe_threshold(),
+            trackpad_swipe_suppress_scroll: config.trackpad_swipe_suppress_scroll(),
+            menu_bar_icon: config.menu_bar_icon(),
+            labs: config.labs(),
+            pause_on_builtin_display: config.pause_on_builtin_display(),
+        }
+    }
+
+    fn load() -> Option<Self> {
+        Config::load().ok().map(|config| Self::from_config(&config))
+    }
+}
 
 /// Settings the agent polls but only the user changes. Reading them means an XPC
 /// round trip to `smd` and file-system calls, each of which can stall for a
@@ -30,74 +66,8 @@ pub(super) struct Probe {
     /// menu status line.
     pub(super) login_change_requested: bool,
     pub(super) config_stamp: Option<SystemTime>,
-    /// The HUD setting read for `config_stamp`, when that config loaded.
-    pub(super) hud: Option<bool>,
-    /// `[shortcuts]` read for `config_stamp`, when that config loaded.
-    pub(super) shortcuts: Option<Shortcuts>,
-    /// `Config::trackpad_swipe` read for `config_stamp`, when that config loaded.
-    pub(super) trackpad_swipe: Option<bool>,
-    /// The workspace swipe's finger count read for `config_stamp`, when that config loaded.
-    pub(super) swipe_fingers: Option<Fingers>,
-    /// `Config::trackpad_swipe_threshold` read for `config_stamp`, when that config loaded.
-    pub(super) swipe_threshold: Option<SwipeThreshold>,
-    /// `Config::trackpad_swipe_suppress_scroll` read for `config_stamp`, when that config loaded.
-    pub(super) trackpad_swipe_suppress_scroll: Option<bool>,
-    /// `Config::menu_bar_icon` read for `config_stamp`, when that config loaded.
-    pub(super) menu_bar_icon: Option<MenuBarIcon>,
-    /// `[labs] focus_follows_mouse` read for `config_stamp`, when that config loaded.
-    pub(super) focus_follows_mouse: Option<bool>,
-    /// `[labs] window_overlay` read for `config_stamp`, when that config loaded.
-    pub(super) window_overlay: Option<bool>,
-    /// `[labs] command_tab` read for `config_stamp`, when that config loaded.
-    pub(super) command_tab: Option<bool>,
-    /// `[labs] swipe_scrub` read for `config_stamp`, when that config loaded.
-    pub(super) swipe_scrub: Option<bool>,
-    /// `[labs] focus_border` read for `config_stamp`, when that config loaded.
-    pub(super) focus_border: Option<bool>,
-    /// `[labs] dim_inactive_displays` read for `config_stamp`, when that config loaded.
-    pub(super) dim_inactive_displays: Option<bool>,
-    /// `settings.pause_on_builtin_display` read for `config_stamp`, when that config loaded.
-    pub(super) pause_on_builtin_display: Option<bool>,
-}
-
-/// What the probe reads from a `config.toml` that loads.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ConfigRead {
-    pub(super) hud: bool,
-    pub(super) shortcuts: Shortcuts,
-    pub(super) trackpad_swipe: bool,
-    pub(super) swipe_fingers: Fingers,
-    pub(super) swipe_threshold: SwipeThreshold,
-    pub(super) trackpad_swipe_suppress_scroll: bool,
-    pub(super) menu_bar_icon: MenuBarIcon,
-    pub(super) focus_follows_mouse: bool,
-    pub(super) window_overlay: bool,
-    pub(super) command_tab: bool,
-    pub(super) swipe_scrub: bool,
-    pub(super) focus_border: bool,
-    pub(super) dim_inactive_displays: bool,
-    pub(super) pause_on_builtin_display: bool,
-}
-
-impl ConfigRead {
-    fn load() -> Option<Self> {
-        Config::load().ok().map(|config| Self {
-            hud: config.hud(),
-            shortcuts: config.shortcuts().clone(),
-            trackpad_swipe: config.trackpad_swipe(),
-            swipe_fingers: config.swipe_fingers(),
-            swipe_threshold: config.trackpad_swipe_threshold(),
-            trackpad_swipe_suppress_scroll: config.trackpad_swipe_suppress_scroll(),
-            menu_bar_icon: config.menu_bar_icon(),
-            focus_follows_mouse: config.labs().focus_follows_mouse,
-            window_overlay: config.labs().window_overlay,
-            command_tab: config.labs().command_tab,
-            swipe_scrub: config.labs().swipe_scrub,
-            focus_border: config.labs().focus_border,
-            dim_inactive_displays: config.labs().dim_inactive_displays,
-            pause_on_builtin_display: config.pause_on_builtin_display(),
-        })
-    }
+    /// The settings read for `config_stamp`, when that config loaded.
+    pub(super) config: Option<RuntimeSettingsSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,7 +107,7 @@ impl Prober {
 /// What the probe thread last read.
 #[derive(Default)]
 struct ProbeState {
-    config: Option<(Option<SystemTime>, Option<ConfigRead>)>,
+    config: Option<(Option<SystemTime>, Option<RuntimeSettingsSnapshot>)>,
     login: Option<(Instant, Result<login_item::Status, String>)>,
 }
 
@@ -152,29 +122,14 @@ impl ProbeState {
         forced: bool,
         mutation_result: Option<Result<login_item::Status, String>>,
         config_stamp: Option<SystemTime>,
-        load_config: impl FnOnce() -> Option<ConfigRead>,
+        load_config: impl FnOnce() -> Option<RuntimeSettingsSnapshot>,
         login_status: impl FnOnce() -> Result<login_item::Status, String>,
     ) -> Option<Probe> {
         let (config_changed, read) = match self.config.take() {
             Some((stamp, read)) if stamp == config_stamp => (false, read),
             _ => (true, load_config()),
         };
-        let hud = read.as_ref().map(|read| read.hud);
-        let shortcuts = read.as_ref().map(|read| read.shortcuts.clone());
-        let trackpad_swipe = read.as_ref().map(|read| read.trackpad_swipe);
-        let swipe_fingers = read.as_ref().map(|read| read.swipe_fingers);
-        let swipe_threshold = read.as_ref().map(|read| read.swipe_threshold);
-        let trackpad_swipe_suppress_scroll = read
-            .as_ref()
-            .map(|read| read.trackpad_swipe_suppress_scroll);
-        let menu_bar_icon = read.as_ref().map(|read| read.menu_bar_icon);
-        let focus_follows_mouse = read.as_ref().map(|read| read.focus_follows_mouse);
-        let window_overlay = read.as_ref().map(|read| read.window_overlay);
-        let command_tab = read.as_ref().map(|read| read.command_tab);
-        let swipe_scrub = read.as_ref().map(|read| read.swipe_scrub);
-        let focus_border = read.as_ref().map(|read| read.focus_border);
-        let dim_inactive_displays = read.as_ref().map(|read| read.dim_inactive_displays);
-        let pause_on_builtin_display = read.as_ref().map(|read| read.pause_on_builtin_display);
+        let config = read.clone();
         self.config = Some((config_stamp, read));
         let login_change_requested = mutation_result.is_some();
         let mut launch_at_login = None;
@@ -210,20 +165,7 @@ impl ProbeState {
             launch_at_login,
             login_change_requested,
             config_stamp,
-            hud,
-            shortcuts,
-            trackpad_swipe,
-            swipe_fingers,
-            swipe_threshold,
-            trackpad_swipe_suppress_scroll,
-            menu_bar_icon,
-            focus_follows_mouse,
-            window_overlay,
-            command_tab,
-            swipe_scrub,
-            focus_border,
-            dim_inactive_displays,
-            pause_on_builtin_display,
+            config,
         })
     }
 }
@@ -246,7 +188,7 @@ pub(super) fn spawn(interval: Duration) -> Prober {
                         forced,
                         mutation_result.take(),
                         crate::config::modified(),
-                        ConfigRead::load,
+                        RuntimeSettingsSnapshot::load,
                         login_item::status,
                     )
                 });
@@ -382,17 +324,16 @@ mod tests {
         );
         let probe = probe.expect("config changed");
         assert_eq!(probe.launch_at_login, None);
-        assert_eq!(probe.hud, Some(false));
-        assert_eq!(probe.shortcuts, Some(Shortcuts::default()));
-        assert_eq!(probe.trackpad_swipe, Some(true));
-        assert_eq!(probe.swipe_fingers, Some(Fingers::Three));
-        assert_eq!(probe.swipe_threshold, Some(SwipeThreshold::SHORT));
-        assert_eq!(probe.trackpad_swipe_suppress_scroll, Some(true));
-        assert_eq!(probe.menu_bar_icon, Some(MenuBarIcon::Full));
-        assert_eq!(probe.focus_follows_mouse, Some(false));
-        assert_eq!(probe.window_overlay, Some(false));
-        assert_eq!(probe.command_tab, Some(false));
-        assert_eq!(probe.pause_on_builtin_display, Some(false));
+        let cfg = probe.config.expect("config snapshot present");
+        assert!(!cfg.hud);
+        assert_eq!(cfg.shortcuts, Shortcuts::default());
+        assert!(cfg.trackpad_swipe);
+        assert_eq!(cfg.swipe_fingers, Fingers::Three);
+        assert_eq!(cfg.swipe_threshold, SwipeThreshold::SHORT);
+        assert!(cfg.trackpad_swipe_suppress_scroll);
+        assert_eq!(cfg.menu_bar_icon, MenuBarIcon::Full);
+        assert_eq!(cfg.labs, LabsConfig::default());
+        assert!(!cfg.pause_on_builtin_display);
         assert!(!probe.login_change_requested);
     }
 
@@ -461,8 +402,8 @@ mod tests {
         assert_eq!(after_ttl, None);
     }
 
-    fn read(hud: bool) -> ConfigRead {
-        ConfigRead {
+    fn read(hud: bool) -> RuntimeSettingsSnapshot {
+        RuntimeSettingsSnapshot {
             hud,
             shortcuts: Shortcuts::default(),
             trackpad_swipe: true,
@@ -474,12 +415,7 @@ mod tests {
             },
             trackpad_swipe_suppress_scroll: true,
             menu_bar_icon: MenuBarIcon::Full,
-            focus_follows_mouse: false,
-            window_overlay: false,
-            command_tab: false,
-            swipe_scrub: false,
-            focus_border: false,
-            dim_inactive_displays: false,
+            labs: LabsConfig::default(),
             pause_on_builtin_display: false,
         }
     }

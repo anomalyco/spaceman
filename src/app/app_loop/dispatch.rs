@@ -171,6 +171,11 @@ impl WorkerDispatch {
         if self.gone {
             return false;
         }
+        debug_assert!(
+            !self.is_busy(),
+            "WorkerDispatch::send called while worker is already busy: {:?}",
+            self.lifecycle
+        );
         let interruptible = command.interruptible();
         if self.commands.send(command).is_err() {
             self.lifecycle = WorkerLifecycle::Idle;

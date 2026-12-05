@@ -288,7 +288,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         action: WorkerAction,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let origin = super::commands::CommandOrigin::of(&action);
         match action {
             WorkerAction::Retile => {

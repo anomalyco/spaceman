@@ -17,7 +17,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: DisplayTarget,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if let Some(result) =
             self.move_per_display_workspace(target.clone(), outputs.clone(), cancelled)
         {
@@ -69,7 +69,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Err(format!(
                 "Display {} is outside the managed display scope",
                 target_display.name
-            ));
+            )
+            .into());
         }
         let target_display_id = target_display.id.clone();
         let target_display_name = target_display.name.clone();
@@ -138,7 +139,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     source_output,
                     outputs: &outputs,
                 });
-                return Err("workspace move cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             if !self.parked.contains_key(window) {
                 continue;
@@ -169,7 +170,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     });
                     return Err(format!(
                         "Workspace {moved_ws} stayed on {source_display_name} because the replacement workspace could not restore all of its windows"
-                    ));
+                    ).into());
                 }
             }
         }
@@ -185,11 +186,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 outputs: &outputs,
             });
             if cancelled.load(Ordering::Acquire) {
-                return Err("workspace move cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             return Err(format!(
                 "Workspace {moved_ws} stayed on {source_display_name} because replacement windows did not finish restoring"
-            ));
+            ).into());
         }
 
         // A window minimized or hidden while the replacement was away stays
@@ -213,11 +214,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     outputs: &outputs,
                 });
                 if cancelled.load(Ordering::Acquire) {
-                    return Err("workspace move cancelled".into());
+                    return Err(WorkerError::Cancelled);
                 }
                 return Err(format!(
                     "Workspace {moved_ws} stayed on {source_display_name} because replacement windows could not be laid out"
-                ));
+                ).into());
             }
             failed += source_layout.failed;
         }
@@ -237,11 +238,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 outputs: &outputs,
             });
             if cancelled.load(Ordering::Acquire) {
-                return Err("workspace move cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             return Err(format!(
                 "Workspace {moved_ws} stayed on {source_display_name} because its windows could not be laid out on {target_display_name}"
-            ));
+            ).into());
         }
         failed += moved_layout.failed;
 
@@ -262,7 +263,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     source_output,
                     outputs: &outputs,
                 });
-                return Err("workspace move cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             let frame = match self.backend.frame(window) {
                 Ok(frame) => self.backend.window_server_frame(window).unwrap_or(frame),
@@ -283,7 +284,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     });
                     return Err(format!(
                         "Workspace {moved_ws} stayed on {source_display_name} because a floating window could not be moved"
-                    ));
+                    ).into());
                 }
             };
             // A float taller than a display it was carried to has its center
@@ -312,7 +313,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     });
                     return Err(format!(
                         "Workspace {moved_ws} stayed on {source_display_name} because a floating window could not be moved"
-                    ));
+                    ).into());
                 }
             }
         }
@@ -331,7 +332,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     source_output,
                     outputs: &outputs,
                 });
-                return Err("workspace move cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             match self.park_window(window, target_output, &outputs) {
                 macos::ApplyOutcome::Applied => parked_displaced.push(window.clone()),
@@ -358,7 +359,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     });
                     return Err(format!(
                         "Workspace {moved_ws} stayed on {source_display_name} because a window could not be parked"
-                    ));
+                    ).into());
                 }
             }
         }
@@ -386,7 +387,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             });
             return Err(format!(
                 "Workspace {moved_ws} stayed on {source_display_name} because config could not be saved: {error}"
-            ));
+            ).into());
         }
 
         self.config

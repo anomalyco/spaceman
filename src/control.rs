@@ -276,10 +276,24 @@ fn parse_line(line: &str) -> Result<Command, String> {
             let link = deep_link::parse_input(target).map_err(|error| error.to_string())?;
             return Ok(Command::Open(link));
         }
-        ["open-settings"] => return Ok(Command::App(Action::OpenSettings)),
-        ["open-accessibility"] => return Ok(Command::App(Action::OpenAccessibility)),
-        ["check-for-updates"] => return Ok(Command::App(Action::CheckForUpdates)),
-        ["toggle-launch-at-login"] => return Ok(Command::App(Action::ToggleLaunchAtLogin)),
+        ["open-settings"] => {
+            return Ok(Command::App(Action::Ui(crate::app::UiAction::OpenSettings)));
+        }
+        ["open-accessibility"] => {
+            return Ok(Command::App(Action::Ui(
+                crate::app::UiAction::OpenAccessibility,
+            )));
+        }
+        ["check-for-updates"] => {
+            return Ok(Command::App(Action::Ui(
+                crate::app::UiAction::CheckForUpdates,
+            )));
+        }
+        ["toggle-launch-at-login"] => {
+            return Ok(Command::App(Action::Ui(
+                crate::app::UiAction::ToggleLaunchAtLogin,
+            )));
+        }
         ["pause"] => return Ok(Command::Pause),
         ["resume"] => return Ok(Command::Resume),
         ["restart"] => return Ok(Command::Restart),

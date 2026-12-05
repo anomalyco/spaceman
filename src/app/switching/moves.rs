@@ -11,7 +11,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         // The window a focus command just targeted, though Accessibility may
         // still report the one focus left (#397).
         let window = self
@@ -32,7 +32,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         // The window a focus command just targeted, though Accessibility may
         // still report the one focus left (#397).
         let window = self
@@ -68,7 +68,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut windows = self.windows_for_bundle(bundle_id);
         if windows.is_empty() {
             self.cycle(outputs.clone(), cancelled)?;
@@ -137,7 +137,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if let Some(error) = refused {
             return Err(error);
         }
-        status.ok_or_else(|| format!("No managed window found for {bundle_id}"))
+        status
+            .ok_or_else(|| WorkerError::Message(format!("No managed window found for {bundle_id}")))
     }
 
     /// Every window of the bundle Spaceman owns: its tiles, then its floats.
@@ -161,7 +162,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         self.move_window_with_drop(window, target, None, outputs, cancelled)
     }
 
@@ -172,7 +173,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         drop: Option<super::super::commands::CrossDisplayDrop>,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         match self.move_window_outcome(
             window,
             target,
@@ -195,7 +196,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         self.move_window_with_focus(
             window,
             target,
@@ -214,7 +215,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
         origin: CommandOrigin,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         match self.move_window_outcome(
             window,
             target,
@@ -238,7 +239,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
         origin: CommandOrigin,
-    ) -> Result<MoveWindowOutcome, String> {
+    ) -> Result<MoveWindowOutcome, WorkerError> {
         self.ensure_managed_workspace(target)?;
         let source = if let Some(source) = self.workspaces.workspace_of_any(&window) {
             source

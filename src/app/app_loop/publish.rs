@@ -45,6 +45,40 @@ impl MainThreadAgent {
         }
     }
 
+    fn apply_settings(&mut self, settings: RuntimeSettingsSnapshot) {
+        self.hud = settings.hud;
+        status_item::set_hud(settings.hud);
+        self.apply_shortcuts(settings.shortcuts);
+        self.trackpad_swipe = settings.trackpad_swipe;
+        self.swipe_fingers = settings.swipe_fingers;
+        self.set_swipe_threshold(settings.swipe_threshold);
+        self.trackpad_swipe_suppress_scroll = settings.trackpad_swipe_suppress_scroll;
+        if settings.labs.swipe_scrub && !self.swipe_scrub {
+            self.events.invalidate();
+        }
+        self.swipe_scrub = settings.labs.swipe_scrub;
+        let focus_cues_changed = self.focus_border != settings.labs.focus_border
+            || self.dim_inactive_displays != settings.labs.dim_inactive_displays;
+        self.focus_border = settings.labs.focus_border;
+        self.dim_inactive_displays = settings.labs.dim_inactive_displays;
+        if focus_cues_changed {
+            if self.focus_border || self.dim_inactive_displays {
+                self.events.invalidate();
+            }
+            self.sync_focus_cues();
+        }
+        self.sync_swipe_monitor();
+        status_item::set_visible(settings.menu_bar_icon != crate::config::MenuBarIcon::Off);
+        self.focus_follows_mouse = settings.labs.focus_follows_mouse;
+        self.hover.interrupt();
+        self.input.set_overlay_lab(settings.labs.window_overlay);
+        self.set_command_tab_lab(settings.labs.command_tab);
+        if !self.command_tab_lab_enabled() && !self.swipe_scrub {
+            self.bridge.clear_switcher();
+        }
+        self.set_pause_on_builtin_display(settings.pause_on_builtin_display);
+    }
+
     pub(super) fn maybe_publish_ui(&mut self) {
         let mut config_changed = false;
         let mut probe_received = false;
@@ -64,69 +98,8 @@ impl MainThreadAgent {
             if probe.config_stamp != self.config_stamp {
                 config_changed = true;
                 self.config_stamp = probe.config_stamp;
-                if let Some(hud) = probe.hud {
-                    self.hud = hud;
-                    status_item::set_hud(hud);
-                }
-                if let Some(shortcuts) = probe.shortcuts {
-                    self.apply_shortcuts(shortcuts);
-                }
-                if let Some(on) = probe.trackpad_swipe {
-                    self.trackpad_swipe = on;
-                }
-                if let Some(fingers) = probe.swipe_fingers {
-                    self.swipe_fingers = fingers;
-                }
-                if let Some(threshold) = probe.swipe_threshold {
-                    self.set_swipe_threshold(threshold);
-                }
-                if let Some(on) = probe.trackpad_swipe_suppress_scroll {
-                    self.trackpad_swipe_suppress_scroll = on;
-                }
-                if let Some(on) = probe.swipe_scrub {
-                    if on && !self.swipe_scrub {
-                        self.events.invalidate();
-                    }
-                    self.swipe_scrub = on;
-                }
-                let mut focus_cues_changed = false;
-                if let Some(on) = probe.focus_border
-                    && self.focus_border != on
-                {
-                    self.focus_border = on;
-                    focus_cues_changed = true;
-                }
-                if let Some(on) = probe.dim_inactive_displays
-                    && self.dim_inactive_displays != on
-                {
-                    self.dim_inactive_displays = on;
-                    focus_cues_changed = true;
-                }
-                if focus_cues_changed {
-                    if self.focus_border || self.dim_inactive_displays {
-                        self.events.invalidate();
-                    }
-                    self.sync_focus_cues();
-                }
-                self.sync_swipe_monitor();
-                if let Some(icon) = probe.menu_bar_icon {
-                    status_item::set_visible(icon != crate::config::MenuBarIcon::Off);
-                }
-                if let Some(on) = probe.focus_follows_mouse {
-                    self.focus_follows_mouse = on;
-                    self.hover.interrupt();
-                }
-                if let Some(on) = probe.window_overlay {
-                    self.input.set_overlay_lab(on);
-                }
-                if let Some(on) = probe.command_tab {
-                    self.set_command_tab_lab(on);
-                }
-                if !self.command_tab_lab_enabled() && !self.swipe_scrub {
-                    self.bridge.clear_switcher();
-                }
-                if let Some(on) = probe.pause_on_builtin_display {
-                    self.set_pause_on_builtin_display(on);
+                if let Some(settings) = probe.config {
+                    self.apply_settings(settings);
                 }
             }
         }
