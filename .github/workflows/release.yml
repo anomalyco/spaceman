@@ -115,6 +115,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: 1.100.0
+      - name: Test workspace
+        run: cargo test --locked --workspace --all-targets
       - name: Build Spaceman.app
         env:
           SPACEMAN_RELEASE_UNSIGNED: "1"
