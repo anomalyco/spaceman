@@ -63,16 +63,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // stays on screen. `previous` is hidden by this switch and keeps its
         // own departure memory below.
         let reported = self.backend.focused_window();
-        let departing_focus = self.effective_focus(reported);
+        let departing_focus = self.effective_focus(reported.clone());
         self.remember_departing_visible_focus(departing_focus, workspace, previous, &outputs);
         if previous == workspace {
             // A repeat press steps from the window the previous press focused,
             // which Accessibility may not report yet. Every other request
             // trusts the reported focus exactly as before.
             let focused = if repeat == RepeatSwitch::CycleFocus {
-                self.current_focus()
+                if self.holds_empty_choice(reported.as_ref()) {
+                    None
+                } else {
+                    self.resolve_focus(reported)
+                }
             } else {
-                self.backend.focused_window()
+                reported
             };
             // A repeat press of the shortcut for the workspace already up and
             // focused walks its tiles. With focus somewhere else (another
@@ -123,7 +127,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // HUD, swipe, back-and-forth) remembers the tile focus is reported on.
         // Keep the raw report separately so focus_workspace_entry still guards
         // the stale window AX reports.
-        let reported_focused_before = self.backend.focused_window();
+        let reported_focused_before = reported;
         let focused_before = if repeat == RepeatSwitch::CycleFocus {
             self.resolve_focus(reported_focused_before.clone())
         } else {

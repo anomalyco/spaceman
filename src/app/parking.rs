@@ -277,7 +277,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         self.backend.frame(&window),
                         Err(macos::WindowAccessError::Gone)
                     )
-                    && self.retire_confirmed_gone_window(workspace, &window)
+                    && self.retire_confirmed_gone_window_with(
+                        workspace,
+                        &window,
+                        Some(server_frames),
+                    )
                 {
                     continue;
                 }
@@ -292,7 +296,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     frame
                 }
                 Err(macos::WindowAccessError::Gone) => {
-                    if self.confirm_gone(&window) {
+                    if self.confirm_gone_with(&window, Some(server_frames)) {
                         log_event!(
                             "forget {:?} (workspace {}): window closed",
                             window,

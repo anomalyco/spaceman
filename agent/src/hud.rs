@@ -275,6 +275,7 @@ pub fn install<S: 'static>(
     style: HudStyle,
     position: HudPosition,
     sink: Arc<dyn HudSink>,
+    shared_apps: apps::SharedCatalog,
 ) -> HudDriver {
     let panels: Vec<Panel> = PANEL_NAMES
         .iter()
@@ -318,7 +319,7 @@ pub fn install<S: 'static>(
     HudDriver {
         panels: Arc::new(Mutex::new(Panels {
             panels,
-            apps: apps::Catalog::default(),
+            apps: apps::Catalog::with_shared(shared_apps),
         })),
     }
 }

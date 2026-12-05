@@ -458,6 +458,8 @@ enum WorkerCommand {
     UndoArrangement(Option<macos::DisplayOutputs>),
     /// Read the open windows, title-free, for the setup tour's plan.
     Inventory(macos::DisplayOutputs),
+    /// On-demand `spaceman ctl debug` snapshot.
+    Debug(Option<macos::DisplayOutputs>),
     Stop,
 }
 
@@ -474,6 +476,7 @@ impl WorkerCommand {
             Self::RestoreAll(_) => "restore all",
             Self::UndoArrangement(_) => "undo arrangement",
             Self::Inventory(_) => "inventory",
+            Self::Debug(_) => "debug",
             Self::Stop => "stop",
         }
     }
@@ -533,20 +536,18 @@ impl ExitIntent {
 enum WorkerResult {
     Status {
         result: Result<CycleStatus, String>,
-        debug: Box<RuntimeDebug>,
-        /// The Desk Switcher's view after the command, failed ones included.
-        switcher: Box<UiSwitcherSnapshot>,
+        /// The Desk Switcher's view after the command, present only while
+        /// `[labs] command_tab` or `[labs] swipe_scrub` is enabled (and omitted
+        /// during drag previews).
+        switcher: Option<Box<UiSwitcherSnapshot>>,
         /// Visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays`.
         focus_cues: Box<UiFocusCues>,
     },
     Restored {
         failed: usize,
-        /// The runtime after restoration, so paused `debug` never reports a
-        /// window as parked once its recovery record is gone (#548). `None`
-        /// only before any display has been seen.
-        debug: Option<Box<RuntimeDebug>>,
     },
     Inventory(Box<crate::onboarding_plan::Inventory>),
+    Debug(Option<Box<RuntimeDebug>>),
 }
 
 /// Startup state initialized before the Rune event loop starts: single-agent

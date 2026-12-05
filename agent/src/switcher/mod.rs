@@ -175,6 +175,7 @@ pub fn install<S: 'static>(
     app: &mut rune::App<S>,
     prewarm: bool,
     send: &CommandSink,
+    shared_apps: apps::SharedCatalog,
 ) -> SwitcherDriver {
     let spec = OverlaySpec {
         name: "Spaceman Desk Switcher",
@@ -210,7 +211,7 @@ pub fn install<S: 'static>(
     SwitcherDriver {
         inner: Arc::new(Mutex::new(DriverInner {
             handle,
-            apps: apps::Catalog::default(),
+            apps: apps::Catalog::with_shared(shared_apps),
             display: None,
         })),
         open: Arc::new(AtomicBool::new(false)),

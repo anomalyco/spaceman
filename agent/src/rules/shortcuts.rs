@@ -15,10 +15,9 @@ use super::{
 
 impl Doc {
     /// `[shortcuts]` as Spaceman reads it, or the built-ins while the file has an error.
+    /// Cached on `Doc` and invalidated automatically on any document mutation.
     pub fn shortcuts(&self) -> Shortcuts {
-        spaceman::config::Config::parse(&self.source())
-            .map(|config| config.shortcuts().clone())
-            .unwrap_or_default()
+        self.doc.shortcuts()
     }
 
     /// Whether `[shortcuts]` customizes any shortcut shown in Settings › Shortcuts.

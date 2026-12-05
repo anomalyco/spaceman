@@ -411,17 +411,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// hidden until summoned again), let go of hidden windows that closed or came back on screen
     /// by other means, and bring everything back when the Lab is turned off. A window that
     /// closed, tiled, or moved while shown already left the scratchpad with its residency.
-    pub(super) fn sync_scratchpad(&mut self, outputs: &macos::DisplayOutputs) {
+    /// Reconciles scratchpad visibility with the active workspaces, returning
+    /// `true` if any window was restored or parked.
+    pub(super) fn sync_scratchpad(&mut self, outputs: &macos::DisplayOutputs) -> bool {
         let scratchpad = self.workspaces.scratchpad();
         if scratchpad.is_empty() {
-            return;
+            return false;
         }
         if !self.config.labs().scratchpad {
             let hidden = scratchpad.hidden();
+            let restored_any = !hidden.is_empty();
             self.clear_scratchpad();
             log_event!("scratchpad: Lab off; restoring {} window(s)", hidden.len());
             self.restore_windows(hidden);
-            return;
+            return restored_any;
         }
         let visible: HashSet<_> = self
             .visible_workspaces(outputs)
@@ -477,5 +480,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if hid && let Err(error) = self.persist_workspace_state_if_changed() {
             log_event!("scratchpad: could not persist workspace state: {error}");
         }
+        hid
     }
 }

@@ -239,10 +239,14 @@ impl MainThreadAgent {
                     }
                 },
                 Action::ToggleLaunchAtLogin => {
-                    self.apply_launch_at_login(login_item::toggle());
+                    if !self.probe.toggle_login() {
+                        self.apply_launch_at_login(Err("settings probe unavailable".into()));
+                    }
                 }
                 Action::SetLaunchAtLogin(enabled) => {
-                    self.apply_launch_at_login(login_item::set(enabled));
+                    if !self.probe.set_login(enabled) {
+                        self.apply_launch_at_login(Err("settings probe unavailable".into()));
+                    }
                 }
                 Action::Restart | Action::Quit | Action::InstallUpdate | Action::Terminate => {
                     let intent = match action {
@@ -310,7 +314,7 @@ impl MainThreadAgent {
         }
     }
 
-    fn apply_launch_at_login(&mut self, result: Result<login_item::Status, String>) {
+    pub(super) fn apply_launch_at_login(&mut self, result: Result<login_item::Status, String>) {
         self.launch_at_login = UiLaunchAtLogin::from_result(result.clone());
         self.ui_dirty = true;
         match result {

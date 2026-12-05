@@ -99,6 +99,17 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) space_transition: space_transition::SpaceTransitionState,
     /// Workspace-switch launches awaiting their initial window or debounce expiry.
     pub(super) pending_launches: HashMap<String, switching::PendingLaunch>,
+    /// Transient per-cycle snapshot reused by `focus_cues` in `published_status`
+    /// so steady-state cycles avoid duplicate CG window-list and MC queries.
+    pub(super) cycle_cues_cache: Option<CycleCuesCache>,
+}
+
+pub(super) struct CycleCuesCache {
+    /// On-screen frames captured during `run_cycle`, kept only when no layout,
+    /// scratchpad, or tab-detach writes moved windows afterward.
+    pub(super) onscreen_frames: Option<HashMap<u32, crate::Rect>>,
+    /// `active_space_hold` already verified Mission Control was not active.
+    pub(super) mission_control_clear: bool,
 }
 
 impl WorkspaceRuntime<MacWorkspaceBackend> {
@@ -192,6 +203,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.suspend_gesture_preview(outputs, cancelled);
             }
         }
+        self.cycle_cues_cache = None;
+        let is_drag_preview = matches!(command, WorkerCommand::Gesture(_, true, _));
+        let is_pure_retile = matches!(command, WorkerCommand::Action(WorkerAction::Retile, _));
         let (result, outputs) = match command {
             WorkerCommand::Action(action, outputs) => (
                 self.execute_action(action, outputs.clone(), cancelled),
@@ -255,16 +269,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             WorkerCommand::Inventory(outputs) => {
                 return Some(WorkerResult::Inventory(Box::new(self.inventory(&outputs))));
             }
+            WorkerCommand::Debug(outputs) => {
+                let debug = outputs
+                    .or_else(|| self.displays.known_outputs().cloned())
+                    .map(|outputs| Box::new(self.debug_state(&outputs)));
+                return Some(WorkerResult::Debug(debug));
+            }
             WorkerCommand::Stop => {
                 self.journal_event(crate::journal::JournalEvent::Stop);
                 self.flush_workspace_state();
                 return None;
             }
         };
-        self.sync_scratchpad(&outputs);
+        if !is_pure_retile {
+            self.cycle_cues_cache = None;
+        }
+        if self.sync_scratchpad(&outputs) {
+            self.cycle_cues_cache = None;
+        }
         self.check_arrangement(&outputs);
         self.reconcile_mru();
-        Some(self.published_status(result, &outputs))
+        Some(self.published_status(result, &outputs, !is_drag_preview))
     }
 
     fn execute_action(
@@ -286,6 +311,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             && self.exact_spacing_workspaces.contains(&r.workspace)
                             && !self.workspaces.windows(r.workspace).is_empty()
                         {
+                            self.cycle_cues_cache = None;
                             status.failed += self
                                 .layout_workspace(r.workspace, r.output, cancelled)
                                 .failed;
@@ -455,6 +481,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             arranging: super::arrange::ArrangeState::default(),
             space_transition: space_transition::SpaceTransitionState::default(),
             pending_launches: HashMap::new(),
+            cycle_cues_cache: None,
         }
     }
 

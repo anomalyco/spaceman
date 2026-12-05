@@ -73,7 +73,11 @@ impl HoverTracker {
 
 impl MainThreadAgent {
     /// Queues a hover focus when the pointer comes to rest over another window.
-    pub(super) fn tick_hover(&mut self, mouse_down: bool) {
+    pub(super) fn tick_hover(
+        &mut self,
+        mouse_down: bool,
+        tick_outputs: &mut Option<macos::DisplayOutputs>,
+    ) {
         if !self.focus_follows_mouse {
             return;
         }
@@ -84,7 +88,10 @@ impl MainThreadAgent {
         let Some(point) = self.hover.observe(macos::mouse_position(), Instant::now()) else {
             return;
         };
-        let Ok(outputs) = macos::outputs() else {
+        if tick_outputs.is_none() {
+            *tick_outputs = macos::outputs().ok();
+        }
+        let Some(outputs) = tick_outputs.as_ref() else {
             return;
         };
         if !outputs

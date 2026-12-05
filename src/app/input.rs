@@ -1,6 +1,15 @@
 //! Pure input state: previews may be skipped, but completed gestures and key
 //! commands retain their arrival order until dispatched or explicitly cleared.
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// How long after the last pointer movement a held gesture keeps sampling
+/// WindowServer frames while unclassified or resizing, so apps that commit
+/// `CGWindowBounds` asynchronously 1–3 ticks behind the cursor still classify
+/// drags and settle sibling resize previews.
+const FRAME_SETTLE_WINDOW: Duration = Duration::from_millis(200);
 
 use super::{FinalGesture, WorkerAction};
 use crate::{PhysicalWindowId, Rect, swipe::Fingers};
@@ -247,6 +256,9 @@ struct Gesture {
     last_preview: Option<FinalGesture>,
     bounds: Option<PointerBounds>,
     start_point: Option<(i32, i32)>,
+    last_point: Option<(i32, i32)>,
+    last_moved_at: Option<Instant>,
+    last_sampled_point: Option<(i32, i32)>,
     pressed_at: Option<Instant>,
 }
 
@@ -297,23 +309,75 @@ impl GestureTracker {
             last_preview: None,
             bounds: start_point.map(PointerBounds::point),
             start_point,
+            last_point: start_point,
+            last_moved_at: None,
+            last_sampled_point: start_point,
             pressed_at,
         });
     }
 
     /// Record a pointer sample while the gesture is active, even when the
     /// worker is too busy to accept a preview tick.
+    #[cfg(test)]
     pub(super) fn observe_point(&mut self, point: (i32, i32)) {
+        self.observe_point_at(point, Instant::now());
+    }
+
+    pub(super) fn observe_point_at(&mut self, point: (i32, i32), now: Instant) {
         if let Some(gesture) = self.active.as_mut() {
             match &mut gesture.bounds {
                 Some(bounds) => bounds.extend(point),
                 None => gesture.bounds = Some(PointerBounds::point(point)),
+            }
+            if gesture.last_point != Some(point) {
+                gesture.last_point = Some(point);
+                gesture.last_moved_at = Some(now);
             }
         }
     }
 
     pub(super) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Whether a held-button preview tick should pay for a full
+    /// `CGWindowListCopyWindowInfo` snapshot. Skips stationary holds and
+    /// sub-threshold micro-jitter before any drag or resize starts, and skips
+    /// unchanged points once classified as a `Drop`, while continuing to sample
+    /// for [`FRAME_SETTLE_WINDOW`] after movement while unclassified or resizing
+    /// so async app frame commits never get dropped.
+    pub(super) fn should_sample_frames(&self, point: Option<(i32, i32)>, now: Instant) -> bool {
+        let Some(gesture) = self.active.as_ref() else {
+            return false;
+        };
+        let Some(point) = point else {
+            return true;
+        };
+        if gesture.chosen.is_none()
+            && let Some(start) = gesture.start_point
+            && (point.0 - start.0).abs().max((point.1 - start.1).abs()) < 2
+        {
+            return false;
+        }
+        if gesture.last_sampled_point != Some(point) {
+            return true;
+        }
+        let is_classified_drop = gesture.chosen.is_some_and(|index| {
+            gesture.candidates[index].dragged && !gesture.candidates[index].resized
+        });
+        if is_classified_drop {
+            return false;
+        }
+        gesture
+            .last_moved_at
+            .is_some_and(|moved| now.saturating_duration_since(moved) <= FRAME_SETTLE_WINDOW)
+    }
+
+    /// Marks `point` as sampled after `window_server_frames()` actually succeeded.
+    pub(super) fn note_frames_sampled(&mut self, point: Option<(i32, i32)>) {
+        if let Some(gesture) = self.active.as_mut() {
+            gesture.last_sampled_point = point;
+        }
     }
 
     /// Whether the pointer has actually started moving or resizing a window (as opposed to an
@@ -473,6 +537,56 @@ mod tests {
 
     fn frames(left: Rect, right: Rect) -> impl Fn(&PhysicalWindowId) -> Option<Rect> {
         move |candidate| Some(if *candidate == window() { left } else { right })
+    }
+
+    #[test]
+    fn should_sample_frames_skips_stationary_and_subthreshold_holds() {
+        let t0 = Instant::now();
+        let mut tracker = GestureTracker::default();
+        assert!(!tracker.should_sample_frames(Some((100, 100)), t0));
+        tracker.begin_at(
+            vec![(
+                window(),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 400,
+                },
+            )],
+            Some((100, 100)),
+        );
+        // Stationary at mouse-down point: skip CG snapshot.
+        assert!(!tracker.should_sample_frames(Some((100, 100)), t0));
+        // 1 px micro-jitter before any drag starts: skip CG snapshot.
+        assert!(!tracker.should_sample_frames(Some((101, 100)), t0));
+        // Moving >= 2 px samples; while unclassified, keeps sampling during the
+        // settle window for async app frame commits, then stops once settled.
+        let t1 = t0 + Duration::from_millis(25);
+        tracker.observe_point_at((110, 100), t1);
+        assert!(tracker.should_sample_frames(Some((110, 100)), t1));
+        tracker.note_frames_sampled(Some((110, 100)));
+        assert!(tracker.should_sample_frames(Some((110, 100)), t1 + Duration::from_millis(50)));
+        assert!(!tracker.should_sample_frames(
+            Some((110, 100)),
+            t1 + FRAME_SETTLE_WINDOW + Duration::from_millis(1)
+        ));
+        // Once classified as a Drop, stationary pointer skips immediately.
+        let _ = tracker.preview(
+            |_| {
+                Some(Rect {
+                    x: 10,
+                    y: 0,
+                    width: 400,
+                    height: 400,
+                })
+            },
+            Some((110, 100)),
+        );
+        assert!(!tracker.should_sample_frames(Some((110, 100)), t1 + Duration::from_millis(25)));
+        // Moving again resumes sampling.
+        tracker.observe_point_at((120, 100), t1 + Duration::from_millis(50));
+        assert!(tracker.should_sample_frames(Some((120, 100)), t1 + Duration::from_millis(50)));
     }
 
     #[test]

@@ -539,9 +539,11 @@ impl Config {
     }
 
     fn matching_rule(&self, bundle_id: &str, window: &ObservedWindow) -> Option<&WindowRule> {
-        self.rules
-            .iter()
-            .find(|rule| rule.matcher.matches(bundle_id, window))
+        let mut lower_title: Option<String> = None;
+        self.rules.iter().find(|rule| {
+            rule.matcher
+                .matches_with(bundle_id, window, &mut lower_title)
+        })
     }
 
     /// How `window` is handled: the first matching user rule, else the built-in default
@@ -707,7 +709,12 @@ impl Config {
 }
 
 impl WindowMatcher {
-    fn matches(&self, bundle_id: &str, window: &ObservedWindow) -> bool {
+    fn matches_with(
+        &self,
+        bundle_id: &str,
+        window: &ObservedWindow,
+        lower_title: &mut Option<String>,
+    ) -> bool {
         self.bundle_id
             .as_deref()
             .is_none_or(|value| value == bundle_id)
@@ -716,10 +723,11 @@ impl WindowMatcher {
                 .as_deref()
                 .is_none_or(|value| window.title.as_deref() == Some(value))
             && self.title_contains.as_deref().is_none_or(|needle| {
-                window
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| title.to_lowercase().contains(needle))
+                let Some(title) = window.title.as_deref() else {
+                    return false;
+                };
+                let lowered = lower_title.get_or_insert_with(|| title.to_lowercase());
+                lowered.contains(needle)
             })
     }
 

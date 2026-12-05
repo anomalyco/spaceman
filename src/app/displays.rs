@@ -273,6 +273,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .previous
             .as_ref()
             .map(|previous| (previous.frames().collect::<Vec<_>>(), previous.screens()));
+        // One window-server snapshot serves every due parked window in this
+        // display change instead of copying the window list per window.
+        let server_frames = self.backend.window_server_frames();
         for window in due {
             // Hidden scratchpad windows intentionally have no workspace owner, but still need to
             // stay parked off-screen when a newly connected display covers their parking edge.
@@ -289,7 +292,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             };
             // A write that fails stays due and is retried next time.
             if output.is_none_or(|output| {
-                self.repark_for_displays(&window, output, &displays, &screens, previous.as_ref())
+                self.repark_for_displays(
+                    &window,
+                    output,
+                    &displays,
+                    &screens,
+                    previous.as_ref(),
+                    server_frames.as_ref(),
+                )
             }) {
                 self.parked.display_settled(&window);
             }
@@ -304,8 +314,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         displays: &[crate::Rect],
         screens: &[crate::Rect],
         previous: Option<&(Vec<crate::Rect>, Vec<crate::Rect>)>,
+        server_frames: Option<&HashMap<u32, crate::Rect>>,
     ) -> bool {
-        let Some(current) = self.backend.window_server_frame(window) else {
+        let current = match server_frames {
+            Some(frames) => frames.get(&window.window_id).copied(),
+            None => self.backend.window_server_frame(window),
+        };
+        let Some(current) = current else {
             return false;
         };
         let target = crate::geometry::parked_frame_clear_of(output, displays, screens, current);
