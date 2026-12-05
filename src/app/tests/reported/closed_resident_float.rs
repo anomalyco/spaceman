@@ -57,6 +57,8 @@ fn closed_floating_window_of_resident_app_schedules_recheck_and_retires_from_wor
     let vault_frame = frame(120);
     let config = Config::parse(
         "version = 1\n\
+         [labs]\n\
+         command_tab = true\n\
          [[rules]]\n\
          bundle_id = 'com.1password.1password'\n\
          action = 'route'\n\
@@ -178,7 +180,7 @@ fn closed_floating_window_of_resident_app_schedules_recheck_and_retires_from_wor
         "ghost float must not linger in Workspace HUD: {hud_after:?}"
     );
     assert!(
-        switcher.displays[0]
+        switcher.expect("command_tab enabled").displays[0]
             .workspaces
             .iter()
             .all(|ws| ws.floating.is_empty()),

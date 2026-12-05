@@ -43,6 +43,7 @@ struct ReconcileDisplayContext<'a> {
     failed: &'a mut usize,
     close_recheck: &'a mut Option<Instant>,
     fullscreen_hud: &'a mut Option<WorkspaceId>,
+    applied_any: &'a mut bool,
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
@@ -296,6 +297,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // on screen no earlier than the snapshot that may have omitted it.
         let onscreen_snapshot = self.backend.onscreen_window_frames();
         let mut close_recheck = affinity_policy.handoff_recheck;
+        let mut applied_any = false;
         let pre_focus = focused_is_frontmost
             .then(|| self.effective_focus(focused.clone()))
             .flatten();
@@ -315,6 +317,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     failed: &mut failed,
                     close_recheck: &mut close_recheck,
                     fullscreen_hud: &mut fullscreen_hud,
+                    applied_any: &mut applied_any,
                 },
             )?;
         }
@@ -379,6 +382,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             onscreen_snapshot.as_ref(),
             &observation,
         );
+        self.cycle_cues_cache = Some(CycleCuesCache {
+            onscreen_frames: (!applied_any).then_some(onscreen_snapshot).flatten(),
+            mission_control_clear: true,
+        });
         self.journal.observation = Some(observation);
         self.persist_workspace_state_if_changed()?;
         let mut status = self.status_for_visible(failed, &visible, &outputs);
@@ -425,6 +432,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             failed,
             close_recheck,
             fullscreen_hud,
+            applied_any,
         } = context;
         let workspace = resolved.workspace;
         let output = resolved.output;
@@ -588,8 +596,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if matches!(affinity, Some(FrozenWindowAffinity::FocusedEmptyDisplay(_))) {
                 self.focus.set_empty_choice(None);
                 self.record_focused_workspace(workspace);
-                if self.backend.focused_window().as_ref() != Some(window) {
-                    let reported = self.backend.focused_window();
+                let reported = self.backend.focused_window();
+                if reported.as_ref() != Some(window) {
                     let _: bool = self.request_focus(window, [reported]);
                 }
             }
@@ -727,6 +735,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 })
         });
         if !placements.is_empty() {
+            *applied_any = true;
             let results = self
                 .backend
                 .apply_observed(&placements, &settings, cancelled);

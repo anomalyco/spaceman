@@ -54,6 +54,14 @@ impl Request {
         // Client timed out or closed its socket before the reply was ready.
         drop(self.response.send(response));
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        command: Command,
+    ) -> (Self, std::sync::mpsc::Receiver<Result<String, String>>) {
+        let (response, rx) = channel();
+        (Self { command, response }, rx)
+    }
 }
 
 pub(crate) struct Server {

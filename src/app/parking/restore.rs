@@ -9,7 +9,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         window: &crate::PhysicalWindowId,
     ) -> bool {
-        if !self.confirm_gone(window) {
+        self.retire_confirmed_gone_window_with(workspace, window, None)
+    }
+
+    pub(in crate::app) fn retire_confirmed_gone_window_with(
+        &mut self,
+        workspace: WorkspaceId,
+        window: &crate::PhysicalWindowId,
+        server_frames: Option<&HashMap<u32, crate::Rect>>,
+    ) -> bool {
+        if !self.confirm_gone_with(window, server_frames) {
             return false;
         }
         log_event!(
@@ -31,9 +40,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// desktop, and dropping its recovery frame would strand it off screen
     /// (#328), so only the window server or its process may retire it.
     pub(super) fn confirm_gone(&mut self, window: &crate::PhysicalWindowId) -> bool {
-        if self.backend.window_server_frame(window).is_none()
-            || !self.backend.is_process_running(&window.app)
-        {
+        self.confirm_gone_with(window, None)
+    }
+
+    pub(super) fn confirm_gone_with(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        server_frames: Option<&HashMap<u32, crate::Rect>>,
+    ) -> bool {
+        let missing_from_server = match server_frames {
+            Some(frames) if !frames.is_empty() => !frames.contains_key(&window.window_id),
+            _ => self.backend.window_server_frame(window).is_none(),
+        };
+        if missing_from_server || !self.backend.is_process_running(&window.app) {
             self.inaccessible_since.remove(window);
             return true;
         }

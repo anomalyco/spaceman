@@ -64,7 +64,7 @@ fn desks_with(config: Config) -> WorkspaceRuntime<FakeBackend> {
 }
 
 fn desks() -> WorkspaceRuntime<FakeBackend> {
-    desks_with(Config::default())
+    desks_with(Config::parse("version = 1\n[labs]\ncommand_tab = true\n").unwrap())
 }
 
 /// Runs `action` through the worker, as the main loop does, with what it publishes.
@@ -81,7 +81,7 @@ fn run(
     else {
         panic!("an action returns status");
     };
-    (result, *switcher)
+    (result, *switcher.expect("command_tab lab enabled"))
 }
 
 /// Accessibility reports `focused`, and a retile reads it.
@@ -224,8 +224,40 @@ fn a_native_tab_replacement_keeps_its_slots_place() {
 }
 
 #[test]
+fn switcher_snapshot_is_skipped_when_command_tab_lab_is_off_or_mid_drag_preview() {
+    let mut off = desks_with(Config::default());
+    let Some(WorkerResult::Status { switcher, .. }) = off.execute(
+        WorkerCommand::Action(WorkerAction::Retile, outputs()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("expected status");
+    };
+    assert!(switcher.is_none());
+
+    let mut on = desks();
+    let Some(WorkerResult::Status { switcher, .. }) = on.execute(
+        WorkerCommand::Gesture(FinalGesture::drop(window(10), (500, 100)), true, outputs()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("expected status");
+    };
+    assert!(switcher.is_none());
+
+    let mut scrub_only =
+        desks_with(Config::parse("version = 1\n[labs]\nswipe_scrub = true\n").unwrap());
+    let Some(WorkerResult::Status { switcher, .. }) = scrub_only.execute(
+        WorkerCommand::Action(WorkerAction::Retile, outputs()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("expected status");
+    };
+    assert!(switcher.is_some());
+}
+
+#[test]
 fn hidden_scratchpad_and_retired_windows_leave_the_history() {
-    let config = Config::parse("version = 1\n[labs]\nscratchpad = true\n").unwrap();
+    let config =
+        Config::parse("version = 1\n[labs]\ncommand_tab = true\nscratchpad = true\n").unwrap();
     let mut runtime = desks_with(config);
     let note = window(40);
     runtime.backend.frames.insert(note.clone(), frame(700));

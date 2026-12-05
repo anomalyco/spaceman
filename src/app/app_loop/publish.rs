@@ -46,93 +46,106 @@ impl MainThreadAgent {
     }
 
     pub(super) fn maybe_publish_ui(&mut self) {
-        let periodic = self.last_ui_refresh.elapsed() >= APPLICATION_REFRESH_INTERVAL;
-        let accessibility_poll = !self.accessibility
-            && (self.accessibility_requested || permission_guide::active())
-            && self.last_accessibility_poll.elapsed() >= ACCESSIBILITY_POLL_INTERVAL;
-        if !self.ui_dirty && !periodic && !accessibility_poll {
-            self.poll_return_from_settings();
-            return;
-        }
         let mut config_changed = false;
-        if periodic {
-            self.last_ui_refresh = Instant::now();
-            while let Ok(probe) = self.probe.results.try_recv() {
-                if let Some(status) = probe.launch_at_login {
+        let mut probe_received = false;
+        while let Ok(probe) = self.probe.results.try_recv() {
+            probe_received = true;
+            if let Some(status) = probe.launch_at_login {
+                if probe.login_change_requested {
+                    self.apply_launch_at_login(status);
+                } else {
                     apply_login_probe(
                         &mut self.launch_at_login,
                         status,
                         status_item::set_launch_at_login,
                     );
                 }
-                if probe.config_stamp != self.config_stamp {
-                    config_changed = true;
-                    self.config_stamp = probe.config_stamp;
-                    if let Some(hud) = probe.hud {
-                        self.hud = hud;
-                        status_item::set_hud(hud);
+            }
+            if probe.config_stamp != self.config_stamp {
+                config_changed = true;
+                self.config_stamp = probe.config_stamp;
+                if let Some(hud) = probe.hud {
+                    self.hud = hud;
+                    status_item::set_hud(hud);
+                }
+                if let Some(shortcuts) = probe.shortcuts {
+                    self.apply_shortcuts(shortcuts);
+                }
+                if let Some(on) = probe.trackpad_swipe {
+                    self.trackpad_swipe = on;
+                }
+                if let Some(fingers) = probe.swipe_fingers {
+                    self.swipe_fingers = fingers;
+                }
+                if let Some(threshold) = probe.swipe_threshold {
+                    self.set_swipe_threshold(threshold);
+                }
+                if let Some(on) = probe.trackpad_swipe_suppress_scroll {
+                    self.trackpad_swipe_suppress_scroll = on;
+                }
+                if let Some(on) = probe.swipe_scrub {
+                    if on && !self.swipe_scrub {
+                        self.events.invalidate();
                     }
-                    if let Some(shortcuts) = probe.shortcuts {
-                        self.apply_shortcuts(shortcuts);
+                    self.swipe_scrub = on;
+                }
+                let mut focus_cues_changed = false;
+                if let Some(on) = probe.focus_border
+                    && self.focus_border != on
+                {
+                    self.focus_border = on;
+                    focus_cues_changed = true;
+                }
+                if let Some(on) = probe.dim_inactive_displays
+                    && self.dim_inactive_displays != on
+                {
+                    self.dim_inactive_displays = on;
+                    focus_cues_changed = true;
+                }
+                if focus_cues_changed {
+                    if self.focus_border || self.dim_inactive_displays {
+                        self.events.invalidate();
                     }
-                    if let Some(on) = probe.trackpad_swipe {
-                        self.trackpad_swipe = on;
-                    }
-                    if let Some(fingers) = probe.swipe_fingers {
-                        self.swipe_fingers = fingers;
-                    }
-                    if let Some(threshold) = probe.swipe_threshold {
-                        self.set_swipe_threshold(threshold);
-                    }
-                    if let Some(on) = probe.trackpad_swipe_suppress_scroll {
-                        self.trackpad_swipe_suppress_scroll = on;
-                    }
-                    if let Some(on) = probe.swipe_scrub {
-                        self.swipe_scrub = on;
-                    }
-                    let mut focus_cues_changed = false;
-                    if let Some(on) = probe.focus_border
-                        && self.focus_border != on
-                    {
-                        self.focus_border = on;
-                        focus_cues_changed = true;
-                    }
-                    if let Some(on) = probe.dim_inactive_displays
-                        && self.dim_inactive_displays != on
-                    {
-                        self.dim_inactive_displays = on;
-                        focus_cues_changed = true;
-                    }
-                    if focus_cues_changed {
-                        if self.focus_border || self.dim_inactive_displays {
-                            self.events.invalidate();
-                        }
-                        self.sync_focus_cues();
-                    }
-                    self.sync_swipe_monitor();
-                    if let Some(icon) = probe.menu_bar_icon {
-                        status_item::set_visible(icon != crate::config::MenuBarIcon::Off);
-                    }
-                    if let Some(on) = probe.focus_follows_mouse {
-                        self.focus_follows_mouse = on;
-                        self.hover.interrupt();
-                    }
-                    if let Some(on) = probe.window_overlay {
-                        self.input.set_overlay_lab(on);
-                    }
-                    if let Some(on) = probe.command_tab {
-                        self.set_command_tab_lab(on);
-                    }
-                    if let Some(on) = probe.pause_on_builtin_display {
-                        self.set_pause_on_builtin_display(on);
-                    }
+                    self.sync_focus_cues();
+                }
+                self.sync_swipe_monitor();
+                if let Some(icon) = probe.menu_bar_icon {
+                    status_item::set_visible(icon != crate::config::MenuBarIcon::Off);
+                }
+                if let Some(on) = probe.focus_follows_mouse {
+                    self.focus_follows_mouse = on;
+                    self.hover.interrupt();
+                }
+                if let Some(on) = probe.window_overlay {
+                    self.input.set_overlay_lab(on);
+                }
+                if let Some(on) = probe.command_tab {
+                    self.set_command_tab_lab(on);
+                }
+                if !self.command_tab_lab_enabled() && !self.swipe_scrub {
+                    self.bridge.clear_switcher();
+                }
+                if let Some(on) = probe.pause_on_builtin_display {
+                    self.set_pause_on_builtin_display(on);
                 }
             }
+        }
+        let periodic = self.last_ui_refresh.elapsed() >= APPLICATION_REFRESH_INTERVAL;
+        let accessibility_poll = !self.accessibility
+            && (self.accessibility_requested || permission_guide::active())
+            && self.last_accessibility_poll.elapsed() >= ACCESSIBILITY_POLL_INTERVAL;
+        if !self.ui_dirty && !probe_received && !periodic && !accessibility_poll {
+            self.poll_return_from_settings();
+            return;
+        }
+        if periodic {
+            self.last_ui_refresh = Instant::now();
             // Approval happens in System Settings; watch for it closely until then.
             if self.launch_at_login == UiLaunchAtLogin::NeedsApproval {
                 self.probe.refresh_login();
             }
         }
+
         if accessibility_poll {
             self.last_accessibility_poll = Instant::now();
         }

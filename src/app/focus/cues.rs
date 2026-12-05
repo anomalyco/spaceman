@@ -46,17 +46,29 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ///
     /// Returns [`UiFocusCues::default`] immediately when both focus Labs are disabled, during
     /// Mission Control / App Exposé / Show Desktop, or when no active display can be determined.
+    #[cfg(test)]
     pub(in crate::app) fn focus_cues(
         &mut self,
         outputs: &macos::DisplayOutputs,
         reported: Option<&crate::PhysicalWindowId>,
         focused: Option<&crate::PhysicalWindowId>,
     ) -> UiFocusCues {
+        self.focus_cues_with(outputs, reported, focused, None)
+    }
+
+    pub(in crate::app) fn focus_cues_with(
+        &mut self,
+        outputs: &macos::DisplayOutputs,
+        reported: Option<&crate::PhysicalWindowId>,
+        focused: Option<&crate::PhysicalWindowId>,
+        cache: Option<&CycleCuesCache>,
+    ) -> UiFocusCues {
         let labs = self.config.labs();
         if !labs.focus_border && !labs.dim_inactive_displays {
             return UiFocusCues::default();
         }
-        if self.backend.mission_control_active(outputs) {
+        let mc_clear = cache.is_some_and(|c| c.mission_control_clear);
+        if !mc_clear && self.backend.mission_control_active(outputs) {
             return UiFocusCues::default();
         }
         let screens = outputs.screens();
@@ -92,10 +104,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if self.parked.contains_key(window) || self.focus.guarded_window() == Some(window) {
                 (history_display(self), None)
             } else {
-                let frame = self
-                    .backend
-                    .onscreen_window_frames()
-                    .and_then(|frames| frames.get(&window.window_id).copied());
+                let frame = cache
+                    .and_then(|c| c.onscreen_frames.as_ref())
+                    .map(|frames| frames.get(&window.window_id).copied())
+                    .unwrap_or_else(|| {
+                        self.backend
+                            .onscreen_window_frames()
+                            .and_then(|frames| frames.get(&window.window_id).copied())
+                    });
                 match frame.and_then(|frame| {
                     let (display, screen) = display_for_frame(&displays, frame)?;
                     Some((display, screen, frame))

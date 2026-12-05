@@ -557,11 +557,34 @@ impl UiBridge {
         }
     }
 
-    pub(super) fn publish_switcher(&self, snapshot: UiSwitcherSnapshot) {
+    /// Publishes `snapshot` when a consumer Lab (`command_tab` or `swipe_scrub`)
+    /// is enabled, returning `true` if a snapshot was published. Clears any
+    /// cached snapshot when neither Lab is enabled so an in-flight worker result
+    /// can never repopulate stale state after both Labs turn off.
+    pub(super) fn sync_switcher_result(
+        &self,
+        needed: bool,
+        snapshot: Option<UiSwitcherSnapshot>,
+    ) -> bool {
+        if !needed {
+            self.clear_switcher();
+            return false;
+        }
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
         self.shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .switcher = Some(snapshot);
+        true
+    }
+
+    pub(super) fn clear_switcher(&self) {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher = None;
     }
 
     pub fn send(&self, action: UiAction) {
@@ -694,6 +717,7 @@ impl UiBridge {
                 shared.last = Some(snapshot.clone());
                 shared.pending_snapshot = Some(snapshot);
             }
+
             shared.config_changed |= config_changed;
             shared.waker.clone()
         };
@@ -711,6 +735,37 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn switcher_cache_clears_when_both_labs_off_and_rejects_stale_in_flight_results() {
+        let sample = |workspace| UiSwitcherSnapshot {
+            focused_visible_workspace: Some(workspace),
+            ..UiSwitcherSnapshot::default()
+        };
+        let (tx, _rx) = channel();
+        let bridge = UiBridge::new(tx);
+
+        // Lab enabled: publishes snapshot.
+        assert!(bridge.sync_switcher_result(true, Some(sample(WorkspaceId::ONE))));
+        assert_eq!(
+            bridge.switcher().and_then(|s| s.focused_visible_workspace),
+            Some(WorkspaceId::ONE)
+        );
+
+        // Drag preview (None) while Lab still enabled keeps the cached snapshot intact.
+        assert!(!bridge.sync_switcher_result(true, None));
+        assert_eq!(
+            bridge.switcher().and_then(|s| s.focused_visible_workspace),
+            Some(WorkspaceId::ONE)
+        );
+
+        // Both Labs turn off: clear_switcher drops the cache, and a late in-flight
+        // WorkerResult::Status carrying Some(old_snapshot) must NOT repopulate it.
+        bridge.clear_switcher();
+        assert!(bridge.switcher().is_none());
+        assert!(!bridge.sync_switcher_result(false, Some(sample(WorkspaceId::TWO))));
+        assert!(bridge.switcher().is_none());
+    }
 
     #[test]
     fn deduplicates_identical_snapshots_and_wakes_late_subscriber() {

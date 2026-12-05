@@ -158,11 +158,13 @@ impl Ui {
     fn load_live(
         doc: Doc,
         bridge: UiBridge,
+        shared_apps: apps::SharedCatalog,
         initial_tour: Option<onboarding::Step>,
         accessibility: bool,
         initial_target: Option<spaceman::deep_link::OpenTarget>,
     ) -> Ui {
         let mut ui = Ui::new(doc, Some(bridge));
+        ui.apps = apps::Catalog::with_shared(shared_apps);
         ui.look_up_apps();
         if let Some(step) = initial_tour {
             ui.tour = Some(onboarding::Tour::from_launch(step, accessibility, &mut ui));
@@ -241,6 +243,9 @@ impl Ui {
         if pane == Pane::Rules {
             // And the running built-in floats.
             self.default_floats_at = None;
+        }
+        if pane == Pane::Activity {
+            self.activity.prepare_open(self.fixture);
         }
     }
 
@@ -697,16 +702,27 @@ pub(crate) fn live_app(
     let initial_style = doc.hud_style();
     let initial_position = doc.hud_position();
     let initial_command_tab = doc.labs().command_tab;
+    let shared_apps = apps::SharedCatalog::default();
+    let ui_apps = shared_apps.clone();
     let hud_bridge = bridge.clone();
     let mut app = base_app()
-        .init(move || Ui::load_live(doc, bridge, initial_tour, accessibility, initial_target))
+        .init(move || {
+            Ui::load_live(
+                doc,
+                bridge,
+                ui_apps,
+                initial_tour,
+                accessibility,
+                initial_target,
+            )
+        })
         .on_reopen(on_reopen)
         .on_open_url(deep_link::on_open_url);
     let overlay_bridge = hud_bridge.clone();
     let send: window_overlay::CommandSink = Arc::new(move |command| {
         overlay_bridge.send(UiAction::WindowOverlay(command));
     });
-    let overlay = window_overlay::install(&mut app, &send);
+    let overlay = window_overlay::install(&mut app, &send, shared_apps.clone());
     let drag_overlay = drag_overlay::install(&mut app);
     let focus_overlay = focus_overlay::install(&mut app);
     let switcher_bridge = hud_bridge.clone();
@@ -721,7 +737,12 @@ pub(crate) fn live_app(
             switcher_bridge.send(UiAction::SwitcherDrop(drop));
         }
     });
-    let switcher_driver = switcher::install(&mut app, initial_command_tab, &switcher_send);
+    let switcher_driver = switcher::install(
+        &mut app,
+        initial_command_tab,
+        &switcher_send,
+        shared_apps.clone(),
+    );
     let hud_sink = Arc::new(hud::LiveHudSink::new(hud_bridge, app.handle()));
     let hud_driver = hud::install(
         &mut app,
@@ -729,6 +750,7 @@ pub(crate) fn live_app(
         initial_style,
         initial_position,
         hud_sink,
+        shared_apps,
     );
     app.handle().update_if(move |ui, _| {
         ui.hud_driver = Some(hud_driver);

@@ -449,6 +449,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             log_event!("move tab: {detached:?} did not reach workspace {target}");
             return Ok(status);
         }
+        self.cycle_cues_cache = None;
         // Routing already put it on the target's display, parked there if the target is hidden.
         let target_visible = self.is_visible(target, outputs);
         if pending.follow && !target_visible {

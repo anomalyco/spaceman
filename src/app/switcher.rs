@@ -365,24 +365,44 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Ok(status.unwrap_or_else(|| self.status(0, &outputs)))
     }
 
-    /// What a worker command publishes: its result, the debug state, and the Desk Switcher's
-    /// snapshot read at the same effective focus the debug state's targets were, without
-    /// asking Accessibility a second time.
+    /// What a worker command publishes: its result, plus the Desk Switcher snapshot
+    /// (only when `[labs] command_tab` or `[labs] swipe_scrub` is enabled and not
+    /// mid-drag-preview) and live focus cues (only when a focus Lab is enabled).
+    /// When neither needs focus, avoids any extra Accessibility IPC.
     pub(super) fn published_status(
         &mut self,
         result: Result<CycleStatus, String>,
         outputs: &macos::DisplayOutputs,
+        include_switcher: bool,
     ) -> WorkerResult {
-        let debug = self.debug_state(outputs);
-        let reported = debug.focused().cloned();
-        let focused = self
-            .effective_focus(reported.clone())
-            .filter(|_| !self.empty_choice_stands(reported.as_ref()));
-        let focus_cues = self.focus_cues(outputs, reported.as_ref(), focused.as_ref());
+        let cues_cache = self.cycle_cues_cache.take();
+        let labs = self.config.labs();
+        let want_switcher = include_switcher && (labs.command_tab || labs.swipe_scrub);
+        let want_focus_cues = labs.focus_border || labs.dim_inactive_displays;
+        let (switcher, focus_cues) = if want_switcher || want_focus_cues {
+            let reported = self.backend.focused_window();
+            let focused = self
+                .effective_focus(reported.clone())
+                .filter(|_| !self.empty_choice_stands(reported.as_ref()));
+            let focus_cues = if want_focus_cues {
+                self.focus_cues_with(
+                    outputs,
+                    reported.as_ref(),
+                    focused.as_ref(),
+                    cues_cache.as_ref(),
+                )
+            } else {
+                UiFocusCues::default()
+            };
+            let switcher =
+                want_switcher.then(|| Box::new(self.switcher_snapshot(outputs, focused.as_ref())));
+            (switcher, focus_cues)
+        } else {
+            (None, UiFocusCues::default())
+        };
         WorkerResult::Status {
             result,
-            switcher: Box::new(self.switcher_snapshot(outputs, focused.as_ref())),
-            debug: Box::new(debug),
+            switcher,
             focus_cues: Box::new(focus_cues),
         }
     }

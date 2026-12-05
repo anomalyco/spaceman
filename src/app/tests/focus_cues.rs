@@ -329,3 +329,78 @@ dim_inactive_displays = true
     assert_eq!(cues.border, None);
     assert!(cues.dimmed_displays.is_empty());
 }
+
+#[test]
+fn explicit_command_and_exact_spacing_retile_never_reuse_stale_cycle_cues_cache() {
+    let w1 = window(10);
+    let w2 = window(20);
+    let outs = two_display_outputs();
+    let main_frame = outs.main().frame;
+    let half_w = main_frame.width / 2;
+    let left = rect(main_frame.x, main_frame.y, half_w, main_frame.height);
+    let right = rect(
+        main_frame.x + half_w,
+        main_frame.y,
+        main_frame.width - half_w,
+        main_frame.height,
+    );
+    let mut backend = FakeBackend {
+        focused: Some(w1.clone()),
+        frontmost: Some(w1.app.clone()),
+        observation: Some(observation_for_windows(
+            "com.example.App",
+            &w1,
+            &[(w1.clone(), left), (w2.clone(), right)],
+        )),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(w1.clone(), left);
+    backend.frames.insert(w2.clone(), right);
+    let mut rt = WorkspaceRuntime::with_backend_and_config(
+        ManagementScope::Both,
+        backend,
+        HashMap::new(),
+        Config::parse("version = 1\n[labs]\nfocus_border = true\n").unwrap(),
+    );
+    // Initial Retile binds both windows at exact frames.
+    let _ = rt.execute(
+        WorkerCommand::Action(WorkerAction::Retile, outs.clone()),
+        &AtomicBool::new(false),
+    );
+    // 1. Explicit Focus(Right) calls cycle() internally (which sees zero layout writes) and then
+    //    moves focus to w2: published focus_cues must reflect w2's frame, not pre-command w1.
+    let Some(WorkerResult::Status { focus_cues, .. }) = rt.execute(
+        WorkerCommand::Action(WorkerAction::Focus(Direction::Right), outs.clone()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("missing status");
+    };
+    assert_eq!(
+        focus_cues.border.as_ref().map(|b| b.frame),
+        Some(right),
+        "Focus(Right) must not serve stale pre-command focus from cycle_cues_cache"
+    );
+
+    // 2. Exact-spacing retile: w2 is at right - 3px (within tolerance, so cycle() does zero writes
+    //    and populates cache with the slightly off frame), then exact_spacing_workspaces lays out
+    //    w2 to exact `right`. focus_cues must observe the post-layout exact frame.
+    let slightly_off = rect(right.x, right.y, right.width - 3, right.height);
+    rt.backend.frames.insert(w2.clone(), slightly_off);
+    rt.backend.observation = Some(observation_for_windows(
+        "com.example.App",
+        &w2,
+        &[(w1.clone(), left), (w2.clone(), slightly_off)],
+    ));
+    rt.exact_spacing_workspaces.insert(WorkspaceId::ONE);
+    let Some(WorkerResult::Status { focus_cues, .. }) = rt.execute(
+        WorkerCommand::Action(WorkerAction::Retile, outs),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("missing status");
+    };
+    assert_eq!(
+        focus_cues.border.as_ref().map(|b| b.frame),
+        Some(right),
+        "exact_spacing_workspaces layout pass must invalidate cycle_cues_cache"
+    );
+}

@@ -393,7 +393,11 @@ pub struct WindowOverlayDriver {
     panels: Arc<Mutex<Panels>>,
 }
 
-pub fn install<S: 'static>(app: &mut rune::App<S>, send: &CommandSink) -> WindowOverlayDriver {
+pub fn install<S: 'static>(
+    app: &mut rune::App<S>,
+    send: &CommandSink,
+    shared_apps: apps::SharedCatalog,
+) -> WindowOverlayDriver {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let panels: Vec<Panel> = PANEL_NAMES
         .iter()
@@ -435,7 +439,7 @@ pub fn install<S: 'static>(app: &mut rune::App<S>, send: &CommandSink) -> Window
     WindowOverlayDriver {
         panels: Arc::new(Mutex::new(Panels {
             panels,
-            apps: apps::Catalog::default(),
+            apps: apps::Catalog::with_shared(shared_apps),
             shared,
         })),
     }

@@ -232,6 +232,9 @@ impl MainThreadAgent {
             self.command_tab.lab = on;
             self.command_tab.suspended = false;
             self.command_tab.failed = false;
+            if on {
+                self.events.invalidate();
+            }
             self.sync_command_tab();
         }
     }
@@ -250,6 +253,10 @@ impl MainThreadAgent {
     }
 
     /// Carbon delivered `⌘Tab` or `⌘⇧Tab`.
+    pub(super) const fn command_tab_lab_enabled(&self) -> bool {
+        self.command_tab.lab
+    }
+
     pub(super) fn command_tab_open(&self) -> bool {
         self.command_tab.switcher.is_open()
     }
