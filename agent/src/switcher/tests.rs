@@ -58,6 +58,7 @@ fn desk(
     UiSwitcherWorkspace {
         workspace: ws(number),
         fullscreen: false,
+        front_tile: None,
         tiles,
         floating,
         rank: None,
@@ -323,7 +324,20 @@ fn fullscreen_deck_gives_every_stacked_window_a_distinct_ring_target() {
         Vec::new(),
     );
     deck.fullscreen = true;
+    deck.front_tile = Some(2);
     let layout = build(vec![display("d1", false, vec![deck])]);
+    match &layout.cards[0].content {
+        super::layout::CardContent::FullscreenDeck {
+            front_slot, chips, ..
+        } => {
+            assert_eq!(*front_slot, Some(2));
+            assert_eq!(
+                chips.iter().map(|chip| chip.slot).collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+        }
+        other => panic!("expected FullscreenDeck, got {other:?}"),
+    }
     let ring = |slot| {
         layout
             .focus_ring_for(UiSwitcherSelection {
@@ -623,9 +637,13 @@ fn per_display_workspaces_keep_unique_rune_keys_across_both_displays() {
     let p1 = |n| WorkspaceId::for_pool(1, n).unwrap();
     let (w, h) = (HUD_PREVIEW_RECT.width, HUD_PREVIEW_RECT.height);
     let mk_desk = |workspace: WorkspaceId, fullscreen: bool, tiles: Vec<UiSwitcherTile>| {
+        let front_tile = fullscreen
+            .then(|| tiles.first().map(|tile| tile.tile.key))
+            .flatten();
         UiSwitcherWorkspace {
             workspace,
             fullscreen,
+            front_tile,
             tiles,
             floating: Vec::new(),
             rank: None,

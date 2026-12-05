@@ -195,12 +195,26 @@ pub struct UiHudDisplay {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiHudWorkspace {
     pub workspace: WorkspaceId,
-    /// Fullscreen Layout: the first tile is the window in front.
+    /// Fullscreen Layout: tiles are stacked instead of tiled side by side.
     pub fullscreen: bool,
-    /// Tiles in layout order.
+    /// In Fullscreen Layout, the slot key (`UiHudTile::key`) of the window in front.
+    /// `None` outside Fullscreen Layout or when the workspace has no tiles.
+    pub front_tile: Option<u64>,
+    /// Tiles in stable layout order (never reordered for focus).
     pub tiles: Vec<UiHudTile>,
     /// Bundle IDs of the floating windows the workspace owns, once each.
     pub floating: Vec<String>,
+}
+
+impl UiHudWorkspace {
+    /// The tile in front of a Fullscreen Layout stack, falling back to the first tile
+    /// if `front_tile` is unset or absent.
+    #[must_use]
+    pub fn front(&self) -> Option<&UiHudTile> {
+        self.front_tile
+            .and_then(|key| self.tiles.iter().find(|tile| tile.key == key))
+            .or_else(|| self.tiles.first())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

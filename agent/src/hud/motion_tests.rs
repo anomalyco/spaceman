@@ -214,6 +214,7 @@ fn workspace(number: u8, apps: &[&str]) -> UiHudWorkspace {
     UiHudWorkspace {
         workspace: id(number),
         fullscreen: false,
+        front_tile: None,
         tiles: apps
             .iter()
             .zip(0..)
@@ -963,6 +964,59 @@ fn rapid_80ms_switches_across_empty_workspaces_keep_motion_smooth() {
         hud.play(400);
         assert_eq!(hud.findings(), Vec::<String>::new(), "{style:?}");
     }
+}
+
+#[test]
+fn fullscreen_icons_pill_keeps_fixed_positions_and_smooth_dimming_when_front_changes() {
+    let make_row = |front_idx: usize| {
+        let mut ws4 = workspace(4, &["com.example.Deck", "com.example.Rex"]);
+        ws4.fullscreen = true;
+        ws4.front_tile = Some(ws4.tiles[front_idx].key);
+        UiHudDisplay {
+            id: "main".to_owned(),
+            visible: Some(id(4)),
+            from: None,
+            workspaces: vec![workspace(1, &["com.apple.Terminal"]), ws4],
+            order: WorkspaceId::all().collect(),
+            portrait: false,
+        }
+    };
+    let mut hud = Hud::showing(HudStyle::Icons, make_row(0));
+    hud.play(150);
+    let before_deck = hud
+        .snaps("app-com.example.Deck", 0)
+        .last()
+        .copied()
+        .unwrap();
+    let before_rex = hud.snaps("app-com.example.Rex", 0).last().copied().unwrap();
+    assert!(before_deck.rect[0] < before_rex.rect[0]);
+    assert!((before_deck.op - 1.0).abs() < 0.05, "{before_deck:?}");
+    assert!(before_rex.op < 0.5, "{before_rex:?}");
+
+    // Switch front window from Deck (0) to Rex (1): icon X positions never swap, dimming swaps cleanly.
+    let switched = hud.switch(make_row(1));
+    hud.play(350);
+    let after_deck = hud
+        .snaps("app-com.example.Deck", switched)
+        .last()
+        .copied()
+        .unwrap();
+    let after_rex = hud
+        .snaps("app-com.example.Rex", switched)
+        .last()
+        .copied()
+        .unwrap();
+    assert!(
+        (after_deck.rect[0] - before_deck.rect[0]).abs() < 0.5,
+        "Deck icon must not move: {before_deck:?} -> {after_deck:?}"
+    );
+    assert!(
+        (after_rex.rect[0] - before_rex.rect[0]).abs() < 0.5,
+        "Rex icon must not move: {before_rex:?} -> {after_rex:?}"
+    );
+    assert!(after_deck.op < 0.5, "{after_deck:?}");
+    assert!((after_rex.op - 1.0).abs() < 0.05, "{after_rex:?}");
+    assert_eq!(hud.findings(), Vec::<String>::new());
 }
 
 #[test]

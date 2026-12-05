@@ -298,6 +298,7 @@ mod tests {
             .map(|&workspace| crate::app::switcher::UiSwitcherWorkspace {
                 workspace,
                 fullscreen: false,
+                front_tile: None,
                 tiles: Vec::new(),
                 floating: Vec::new(),
                 rank: None,
