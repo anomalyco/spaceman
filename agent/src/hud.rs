@@ -205,8 +205,26 @@ impl HudOverlay {
             if let Some(picked) = picked
                 && let Some(new_place) =
                     menu::resolve_app_menu_pick(picked, workspace, current, floats_by_default)
+                && let Err(error) = overlay.sink.set_app_place(&bundle_id, new_place)
             {
-                drop(overlay.sink.set_app_place(&bundle_id, new_place));
+                match overlay.flow.trigger_toast(
+                    spaceman::app::UiHudToast::paused(format!("Could not save rule: {error}")),
+                    close_ms,
+                ) {
+                    HudTransition::Show => {
+                        overlay.clear_hover();
+                        let fade = if overlay.primed {
+                            REVEAL_FADE
+                        } else {
+                            overlay.primed = true;
+                            FIRST_FADE
+                        };
+                        if let Some(handle) = overlay.handle.as_ref() {
+                            handle.fade_in(fade);
+                        }
+                    }
+                    HudTransition::Ignored | HudTransition::Update => {}
+                }
             }
             overlay.flow.set_menu_open(false, close_ms);
             overlay.schedule_wake(close_ms, tx);

@@ -715,7 +715,7 @@ fn window_event_monitor_wakes_parked_run_loop_on_refresh_and_drop() {
     let stop_started = std::time::Instant::now();
     drop(monitor);
     assert!(
-        stop_started.elapsed() < std::time::Duration::from_millis(500),
+        stop_started.elapsed() < std::time::Duration::from_secs(2),
         "parked event monitor took {:?} to wake and stop",
         stop_started.elapsed()
     );

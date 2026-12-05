@@ -350,6 +350,7 @@ impl MainThreadAgent {
                     self.pending_inputs.clear();
                     self.gesture_tracker.clear();
                     self.worker_gesture_in_flight = false;
+                    self.reset_window_overlay();
                     self.set_drag_outline(None);
                     self.clear_focus_cues();
                     self.builtin_display.clear_auto_pause();
@@ -451,8 +452,8 @@ impl MainThreadAgent {
                     self.window_overlay_result(
                         result
                             .as_ref()
-                            .ok()
-                            .and_then(|status| status.window_overlay.as_deref()),
+                            .map(|status| status.window_overlay.as_deref())
+                            .map_err(|_| ()),
                     );
                     self.sync_focus_cues();
                     self.ui_dirty = true;
@@ -612,6 +613,7 @@ impl MainThreadAgent {
         self.space_hold_until = None;
         self.gesture_tracker.clear();
         self.worker_gesture_in_flight = false;
+        self.reset_window_overlay();
         self.set_drag_outline(None);
         self.clear_focus_cues();
         self.ui_dirty = true;

@@ -271,11 +271,13 @@ impl Flow {
             // With tiling already on there is still something to try; otherwise the windows
             // stay where they are and the tour is over.
             Input::Skip if self.status.tiling => {
-                let changed = self.want_launch_at_login != self.status.launch_at_login;
-                self.status.launch_at_login = self.want_launch_at_login;
+                let launch_at_login = self.want_launch_at_login;
+                let changed = launch_at_login != self.status.launch_at_login;
+                self.arranged_enabled_login = !self.status.launch_at_login && launch_at_login;
+                self.status.launch_at_login = launch_at_login;
                 self.go(Step::TryIt);
                 if changed {
-                    Effect::SetLaunchAtLogin(self.want_launch_at_login)
+                    Effect::SetLaunchAtLogin(launch_at_login)
                 } else {
                     Effect::None
                 }

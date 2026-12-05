@@ -127,7 +127,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // that is still its own selector's last workspace stays hidden (#542).
         let known = self.displays.known_outputs().cloned();
         if !config.per_display_workspaces() && self.workspaces.is_per_display() {
-            self.disable_per_display_pools(known.as_ref());
+            let named: HashSet<_> = config.named_workspaces().collect();
+            self.workspaces
+                .retain_named(|workspace| named.contains(&workspace));
+            self.disable_per_display_pools(known.as_ref(), &config);
         }
         let homes_before: Vec<_> = known.as_ref().map_or_else(Vec::new, |outputs| {
             WorkspaceId::all_slots()
@@ -400,6 +403,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         config.configure_workspaces(&mut workspaces);
         if let Some(state) = workspace_state {
             workspaces.restore(state);
+            let named: HashSet<_> = config.named_workspaces().collect();
+            workspaces.retain_named(|workspace| named.contains(&workspace));
         }
         let fullscreen_restore = if restored_workspace_state {
             WorkspaceId::all_slots()
@@ -493,9 +498,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .or_else(|| {
                         candidates()
                             .filter(|(selector, _)| selector_available(selector, outputs))
-                            .min_by_key(|(_, workspace)| *workspace)
+                            .min_by_key(|(_, workspace)| (workspace.canonical(), *workspace))
                     })
-                    .or_else(|| candidates().min_by_key(|(_, workspace)| *workspace))?;
+                    .or_else(|| {
+                        candidates()
+                            .min_by_key(|(_, workspace)| (workspace.canonical(), *workspace))
+                    })?;
                 Some(ResolvedWorkspace {
                     workspace: selected.1,
                     selector: selected.0.clone(),

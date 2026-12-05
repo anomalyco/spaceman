@@ -430,7 +430,7 @@ pub fn unix_millis() -> u64 {
 /// The worker and the main thread both append; one at a time, so a rotation never renames a
 /// file another append just created.
 pub fn append(path: &Path, rotated: &Path, line: &JournalLine) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     static APPENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _appending = APPENDING
         .lock()
@@ -442,6 +442,8 @@ pub fn append(path: &Path, rotated: &Path, line: &JournalLine) -> Result<(), Str
     if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > MAX_JOURNAL_BYTES) {
         std::fs::rename(path, rotated)
             .map_err(|error| format!("failed to rotate journal: {error}"))?;
+        std::fs::set_permissions(rotated, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("failed to secure rotated journal: {error}"))?;
     }
     let mut bytes =
         serde_json::to_vec(line).map_err(|error| format!("failed to encode journal: {error}"))?;
@@ -451,7 +453,10 @@ pub fn append(path: &Path, rotated: &Path, line: &JournalLine) -> Result<(), Str
         .append(true)
         .mode(0o600)
         .open(path)
-        .and_then(|mut file| file.write_all(&bytes))
+        .and_then(|mut file| {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(&bytes)
+        })
         .map_err(|error| format!("failed to write journal: {error}"))
 }
 

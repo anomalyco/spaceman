@@ -158,8 +158,8 @@ fn invalid_startup_metadata_falls_back_so_parked_recovery_can_start() {
 
     let valid_state = Workspaces::default().state();
     let (_, workspace_state) =
-        recover_startup_metadata(Err("bad config".into()), Ok(Some(valid_state)));
-    assert!(workspace_state.is_none());
+        recover_startup_metadata(Err("bad config".into()), Ok(Some(valid_state.clone())));
+    assert_eq!(workspace_state, Some(valid_state));
 }
 
 #[test]

@@ -609,13 +609,10 @@ pub(super) fn recover_startup_metadata(
     config: Result<Config, String>,
     workspace_state: Result<Option<crate::workspace::WorkspaceState>, String>,
 ) -> (Config, Option<crate::workspace::WorkspaceState>) {
-    let config = match config {
-        Ok(config) => config,
-        Err(error) => {
-            log_event!("ignoring invalid Spaceman config during recovery: {error}");
-            return (Config::default(), None);
-        }
-    };
+    let config = config.unwrap_or_else(|error| {
+        log_event!("ignoring invalid Spaceman config during recovery: {error}");
+        Config::default()
+    });
     let workspace_state = workspace_state.unwrap_or_else(|error| {
         log_event!("ignoring invalid Spaceman workspace state during recovery: {error}");
         None
