@@ -66,7 +66,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Option<crate::Rect> {
         // A tile that kept a different frame than it was given (a minimum
         // size, an aspect ratio) is where the window is, not its tile (#418).
-        if let Some((_, accepted)) = self.constrained[workspace.index()].get(window) {
+        if let Some((_, accepted)) = self.frame_state[workspace.index()].constrained.get(window) {
             return Some(*accepted);
         }
         let settings = self.layout_settings(output);

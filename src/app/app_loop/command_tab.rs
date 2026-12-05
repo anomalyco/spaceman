@@ -349,7 +349,7 @@ impl MainThreadAgent {
         }
     }
 
-    fn cancel_switcher(&mut self) {
+    pub(super) fn cancel_switcher(&mut self) {
         let outcome = self.command_tab.switcher.cancel();
         self.switcher_outcome(outcome);
     }

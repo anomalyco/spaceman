@@ -1,12 +1,14 @@
 mod apply;
 mod ax;
 pub(crate) mod classify;
+#[cfg(feature = "motion")]
 mod display_link;
 mod displays;
 mod events;
 mod keys;
 mod observe;
 mod option_click;
+#[cfg(feature = "motion")]
 mod presenter;
 pub mod secure_input;
 pub(crate) mod spaces;
@@ -41,6 +43,7 @@ pub use ax::{
     CLICK_THROUGH_OVERLAY_LEVEL, hover_window_at, mission_control_active, onscreen_window_frames,
     onscreen_window_order, window_server_frame, window_server_frames, windows_at_point,
 };
+#[cfg(feature = "motion")]
 pub use display_link::{DisplayFrame, DisplayLink, DisplayLinkError};
 pub use displays::{
     DisplayOutput, DisplayOutputs, DisplayTopology, display_ids, display_sizes, display_topology,
@@ -49,6 +52,7 @@ pub use displays::{
 pub use events::WindowEventMonitor;
 pub use keys::{KeyEvent, KeyMonitor, TapDisabled, key_press};
 pub use option_click::OptionClickGuard;
+#[cfg(feature = "motion")]
 pub use presenter::{
     AppSink, AxBackend, EnhancedUi, InteractivePresenter, PresenterBackend, PresenterStats,
     WriteOutcome,

@@ -299,23 +299,61 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // moves asynchronously. Keep the recovery frame until the
             // window server confirms arrival; cycles retry until it does.
             // A window the window server cannot see is not confirmed.
-            let confirmed = self
-                .backend
-                .window_server_frame(window)
-                .is_some_and(|actual| {
-                    actual.position_approximately_equals(target, RESTORE_CONFIRM_TOLERANCE)
-                });
-            if confirmed {
-                self.commit_unparked(window);
-            } else {
-                log_event!(
-                    "restore pending: {:?} not yet at {:?} per the window server",
-                    window,
-                    target
-                );
-            }
+            let actual = self.backend.window_server_frame(window);
+            let _ = self.confirm_restored_window(window, target, actual, true);
         }
         outcome
+    }
+
+    /// Confirms that `window`'s window-server frame `actual` has arrived at its
+    /// recovery `target` and retires its park record in memory.
+    pub(in crate::app) fn confirm_restored_window(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        target: crate::Rect,
+        actual: Option<crate::Rect>,
+        log_pending: bool,
+    ) -> Option<(crate::PhysicalWindowId, ParkRecord)> {
+        if actual.is_some_and(|actual| {
+            actual.position_approximately_equals(target, RESTORE_CONFIRM_TOLERANCE)
+        }) {
+            return self
+                .commit_unparked(window)
+                .map(|record| (window.clone(), record));
+        }
+        if log_pending {
+            log_event!(
+                "restore pending: {:?} not yet at {:?} per the window server",
+                window,
+                target
+            );
+        }
+        None
+    }
+
+    /// Retires the park records of `windows` whose window-server frame matches their
+    /// recovery target, reading from `frames` when provided or falling back to per-window
+    /// queries. Returns retired records for a single persistence transaction.
+    pub(in crate::app) fn confirm_restored_from_frames(
+        &mut self,
+        windows: &[crate::PhysicalWindowId],
+        frames: Option<&HashMap<u32, crate::Rect>>,
+        log_pending: bool,
+    ) -> Vec<(crate::PhysicalWindowId, ParkRecord)> {
+        let mut confirmed = Vec::new();
+        for window in windows {
+            let Some(target) = self.recovery_target(window) else {
+                continue;
+            };
+            let actual = match frames {
+                Some(frames) => frames.get(&window.window_id).copied(),
+                None => self.backend.window_server_frame(window),
+            };
+            if let Some(entry) = self.confirm_restored_window(window, target, actual, log_pending) {
+                confirmed.push(entry);
+            }
+        }
+        confirmed
     }
 
     /// Apply a restore write to `target` (already resolved onto the connected

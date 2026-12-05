@@ -49,6 +49,7 @@ mod cycle;
 mod detach_tab;
 mod displays;
 mod focus;
+mod frame_state;
 mod hud_event;
 mod input;
 mod journal;
@@ -269,6 +270,7 @@ pub(crate) enum Action {
     SwitcherHover(UiSwitcherSelection),
     /// Pointer clicked a tile, floating chip or workspace card in the open Desk Switcher.
     SwitcherCommit(UiSwitcherSelection),
+    SwitcherCancel,
     /// Pointer dropped a window on a workspace or its float shelf in the open Desk Switcher.
     SwitcherDrop(UiSwitcherDrop),
     ToggleAutomatic,

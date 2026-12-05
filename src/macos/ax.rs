@@ -536,8 +536,14 @@ pub(super) fn physical_window_id(
             // SAFETY: Looks up the private HIServices symbol in the current process image.
             let symbol =
                 unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr()) };
+            if symbol.is_null() {
+                crate::agent_log::write_line(
+                    "spaceman: private symbol _AXUIElementGetWindow is unavailable; Accessibility window ID matching is disabled\n",
+                );
+                return None;
+            }
             // SAFETY: `_AXUIElementGetWindow` has C signature `(AXUIElementRef, CGWindowID*) -> AXError`.
-            (!symbol.is_null()).then(|| unsafe { std::mem::transmute(symbol) })
+            Some(unsafe { std::mem::transmute::<*mut libc::c_void, WindowIdFunction>(symbol) })
         })
         .as_ref()?;
     let mut window_id = 0;

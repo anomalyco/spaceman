@@ -112,7 +112,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // restores them: a frame read back against a target applied before
             // the change says nothing about what the app accepts, so it must
             // not freeze the tile as refused.
-            self.applied.iter_mut().for_each(HashMap::clear);
+            self.frame_state
+                .iter_mut()
+                .for_each(super::frame_state::WorkspaceFrameState::clear_applied);
             // A learned minimum was measured against the display that is gone.
             // Its canvas may have been wider, so keeping the minimum could pin a
             // window above every tile it can now have; the next layout learns the
@@ -460,7 +462,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     );
                     continue;
                 }
-                let target = clamp_into_output(frame, output);
+                let target = crate::geometry::onto_displays(frame, &[], output);
                 let outcome = self.backend.set_position(&window, target);
                 log_event!(
                     "recover stranded floating {:?} on workspace {} from {:?} to {:?} ({:?})",
@@ -574,18 +576,5 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .iter()
             .find(|output| output.frame == display)
             .map(|output| output.id.clone())
-    }
-}
-
-/// Move `frame` (keeping its size) so its top-left sits inside `output`.
-fn clamp_into_output(frame: crate::Rect, output: crate::Rect) -> crate::Rect {
-    crate::Rect {
-        x: frame
-            .x
-            .clamp(output.x, output.x + (output.width - frame.width).max(0)),
-        y: frame
-            .y
-            .clamp(output.y, output.y + (output.height - frame.height).max(0)),
-        ..frame
     }
 }

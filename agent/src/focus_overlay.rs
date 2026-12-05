@@ -23,7 +23,7 @@ use spaceman::{
     macos::CLICK_THROUGH_OVERLAY_LEVEL,
 };
 
-use crate::hud;
+use crate::overlay::{self, DIM_PANEL_NAMES, DISPLAY_CHECK, PanelAction, REVEAL_FADE};
 
 /// Matches macOS window corners (`window_overlay::dim::RADIUS` and `drag_overlay::RADIUS`).
 pub const RADIUS: f32 = 12.0;
@@ -35,36 +35,8 @@ pub const DIM_ALPHA: f32 = 0.24;
 /// Travel spring between focused windows on the same display.
 pub const TRAVEL: Spring = Spring::new(0.14, 0.0);
 
-const DISPLAY_CHECK: Duration = Duration::from_millis(250);
-const BORDER_REVEAL_FADE: Duration = Duration::from_millis(33);
 const BORDER_LEAVE_FADE: Duration = Duration::from_millis(90);
 const DIM_FADE: Duration = Duration::from_millis(110);
-
-/// Up to four inactive-display dim panels, matching `window_overlay::PANEL_NAMES`.
-const DIM_PANEL_NAMES: [&str; 4] = [
-    "Spaceman Focus Dim",
-    "Spaceman Focus Dim 2",
-    "Spaceman Focus Dim 3",
-    "Spaceman Focus Dim 4",
-];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PanelAction {
-    Noop,
-    Show {
-        display: u32,
-        retarget: bool,
-        instant: bool,
-    },
-    Update {
-        display: u32,
-        retarget: bool,
-        instant: bool,
-    },
-    Hide {
-        instant: bool,
-    },
-}
 
 #[derive(Default)]
 struct BorderState {
@@ -190,40 +162,9 @@ impl DimState {
     }
 }
 
-/// Maps `wanted` inactive display IDs onto fixed panel slots while keeping already-assigned
-/// panels pinned to their display so an already-dimmed display never flickers when another
-/// display changes focus.
-fn assign_dim_panels(current: &[Option<u32>], wanted: &[u32]) -> Vec<Option<u32>> {
-    let mut next = vec![None; current.len()];
-    let mut remaining = Vec::new();
-    for &display in wanted {
-        if let Some(slot) = current
-            .iter()
-            .position(|&assigned| assigned == Some(display))
-            && next[slot].is_none()
-        {
-            next[slot] = Some(display);
-        } else if !remaining.contains(&display) {
-            remaining.push(display);
-        }
-    }
-    for display in remaining {
-        if let Some(slot) = next.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(display);
-        }
-    }
-    next
-}
-
-/// Converts a global [`UiFocusBorder`] into display-local `(x, y, width, height)` points.
 #[must_use]
 pub fn local_rect(border: &UiFocusBorder) -> (f32, f32, f32, f32) {
-    (
-        (border.frame.x - border.screen.x) as f32,
-        (border.frame.y - border.screen.y) as f32,
-        border.frame.width as f32,
-        border.frame.height as f32,
-    )
+    overlay::local_rect(border.frame, border.screen)
 }
 
 #[must_use]
@@ -305,8 +246,8 @@ pub fn install<S: 'static>(app: &mut rune::App<S>) -> FocusOverlayDriver {
 impl FocusOverlayDriver {
     /// Call on the main thread, where connected displays and Reduce Motion are read.
     pub fn apply(&self, cues: UiFocusCues) {
-        let connected = hud::display_ids();
-        let reduce_motion = hud::reduce_motion();
+        let connected = overlay::display_ids();
+        let reduce_motion = overlay::reduce_motion();
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
@@ -316,8 +257,8 @@ impl FocusOverlayDriver {
     }
 
     fn recheck_topology(&self) {
-        let connected = hud::display_ids();
-        let reduce_motion = hud::reduce_motion();
+        let connected = overlay::display_ids();
+        let reduce_motion = overlay::reduce_motion();
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
@@ -371,7 +312,7 @@ impl FocusOverlayDriver {
                     if reduce_motion {
                         border_handle.show();
                     } else {
-                        border_handle.fade_in(BORDER_REVEAL_FADE);
+                        border_handle.fade_in(REVEAL_FADE);
                     }
                     true
                 }
@@ -409,7 +350,7 @@ impl FocusOverlayDriver {
             .collect();
         wanted_dims.sort_unstable();
         wanted_dims.dedup();
-        let next_assigned = assign_dim_panels(&shared.assigned, &wanted_dims);
+        let next_assigned = overlay::assign_panels(&shared.assigned, &wanted_dims);
         shared.assigned.clone_from(&next_assigned);
         for (handle, target) in shared.dims.iter().zip(next_assigned) {
             let panel = handle.clone();
@@ -519,17 +460,17 @@ mod tests {
     #[test]
     fn assign_dim_panels_keeps_existing_slots_stable_and_clears_active_display() {
         // Initially empty -> assigns displays 2 and 3 to slots 0 and 1.
-        let first = assign_dim_panels(&[None, None, None, None], &[2, 3]);
+        let first = overlay::assign_panels(&[None, None, None, None], &[2, 3]);
         assert_eq!(first, vec![Some(2), Some(3), None, None]);
 
         // Focus moves from display 1 to display 2 -> display 3 stays in slot 1 without moving,
         // and display 1 takes slot 0.
-        let second = assign_dim_panels(&first, &[1, 3]);
+        let second = overlay::assign_panels(&first, &[1, 3]);
         assert_eq!(second, vec![Some(1), Some(3), None, None]);
 
         // Clearing hides all panels.
         assert_eq!(
-            assign_dim_panels(&second, &[]),
+            overlay::assign_panels(&second, &[]),
             vec![None, None, None, None]
         );
     }

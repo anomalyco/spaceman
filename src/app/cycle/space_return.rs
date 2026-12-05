@@ -472,7 +472,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.minimum_sizes.entry(window).or_insert(min);
         }
         for (window, pair) in snapshot.constrained {
-            self.constrained[workspace.index()]
+            self.frame_state[workspace.index()]
+                .constrained
                 .entry(window)
                 .or_insert(pair);
         }

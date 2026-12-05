@@ -516,26 +516,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         frame: crate::Rect,
         displays: &[crate::Rect],
     ) -> Option<crate::Rect> {
-        displays
-            .iter()
-            .copied()
-            .find(|display| display.contains_center(frame))
-            .or_else(|| {
-                displays
-                    .iter()
-                    .copied()
-                    .filter_map(|display| {
-                        let width = (i64::from(frame.x) + i64::from(frame.width))
-                            .min(i64::from(display.x) + i64::from(display.width))
-                            - i64::from(frame.x.max(display.x));
-                        let height = (i64::from(frame.y) + i64::from(frame.height))
-                            .min(i64::from(display.y) + i64::from(display.height))
-                            - i64::from(frame.y.max(display.y));
-                        (width > 1 && height > 0).then_some((display, width * height))
-                    })
-                    .max_by_key(|(_, area)| *area)
-                    .map(|(display, _)| display)
-            })
+        crate::geometry::display_for_frame(frame, displays, 1)
     }
 
     /// The connected display where `window` currently sits, falling back to

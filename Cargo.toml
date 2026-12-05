@@ -9,6 +9,11 @@ repository = "https://github.com/anomalyco/spaceman"
 publish = false
 default-run = "spaceman"
 
+[features]
+default = []
+# Unwired interactive motion foundation (motion, display_link, presenter).
+motion = []
+
 [build-dependencies]
 cc = "1"
 

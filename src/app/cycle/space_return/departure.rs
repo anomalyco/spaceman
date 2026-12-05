@@ -215,7 +215,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .map(|min| (window.clone(), min))
             })
             .collect();
-        let constrained_table = &self.constrained[workspace.index()];
+        let constrained_table = &self.frame_state[workspace.index()].constrained;
         let constrained = windows
             .iter()
             .filter_map(|window| {

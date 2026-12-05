@@ -288,6 +288,7 @@ impl MainThreadAgent {
                 Action::SwitcherTap(event) => self.switcher_tap(event),
                 Action::SwitcherHover(selection) => self.switcher_hover(selection),
                 Action::SwitcherCommit(selection) => self.switcher_commit(selection),
+                Action::SwitcherCancel => self.cancel_switcher(),
                 Action::SwitcherDrop(drop) => self.switcher_drop(drop),
                 Action::Worker(action) => {
                     if self.automatic
