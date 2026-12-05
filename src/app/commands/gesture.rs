@@ -259,8 +259,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         window: &crate::PhysicalWindowId,
     ) {
-        self.constrained[workspace.index()].remove(window);
-        self.applied[workspace.index()].remove(window);
+        self.frame_state[workspace.index()]
+            .constrained
+            .remove(window);
+        self.frame_state[workspace.index()].applied.remove(window);
     }
 
     /// Write `placements` to every tile but the one under the pointer, without

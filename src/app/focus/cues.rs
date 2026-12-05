@@ -174,37 +174,14 @@ fn display_for_frame<'a>(
     displays: &[(&'a macos::DisplayOutput, crate::Rect)],
     frame: crate::Rect,
 ) -> Option<(&'a macos::DisplayOutput, crate::Rect)> {
+    let screens: Vec<crate::Rect> = displays.iter().map(|(_, screen)| *screen).collect();
+    let owner = crate::geometry::display_for_frame(frame, &screens, 0)?;
     displays
         .iter()
         .copied()
-        .find(|(_, screen)| screen.contains_center(frame))
-        .or_else(|| {
-            displays
-                .iter()
-                .copied()
-                .filter_map(|(display, screen)| {
-                    let area = overlap_area(screen, frame);
-                    (area > 0).then_some((area, display, screen))
-                })
-                .max_by_key(|(area, _, _)| *area)
-                .map(|(_, display, screen)| (display, screen))
-        })
+        .find(|(_, screen)| *screen == owner)
 }
 
-fn overlap_area(a: crate::Rect, b: crate::Rect) -> i64 {
-    let x1 = a.x.max(b.x);
-    let y1 = a.y.max(b.y);
-    let x2 = (a.x + a.width).min(b.x + b.width);
-    let y2 = (a.y + a.height).min(b.y + b.height);
-    if x2 <= x1 || y2 <= y1 {
-        0
-    } else {
-        i64::from(x2 - x1) * i64::from(y2 - y1)
-    }
-}
-
-/// Whether `frame` on `screen` should draw a focus ring: large enough to be a real window
-/// and centered on screen (never parked off-screen).
 fn eligible_border_frame(frame: crate::Rect, screen: crate::Rect) -> bool {
     frame.width >= MIN_BORDER_EXTENT
         && frame.height >= MIN_BORDER_EXTENT

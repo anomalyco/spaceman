@@ -203,7 +203,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // A restore still awaiting confirmation (a summon that has not landed) keeps its
         // recovery frame: make that the tile, not the frame it floated at.
         if self.parked.contains_key(&window)
-            && let Some(tile_frame) = self.applied[workspace.index()]
+            && let Some(tile_frame) = self.frame_state[workspace.index()]
+                .applied
                 .get(&window)
                 .map(|applied| applied.target)
                 .or_else(|| self.backend.frame(&window).ok())

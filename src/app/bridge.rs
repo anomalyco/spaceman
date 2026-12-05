@@ -77,6 +77,7 @@ pub enum UiAction {
     SwitcherHover(UiSwitcherSelection),
     /// Pointer clicked a target inside the Desk Switcher overlay.
     SwitcherCommit(UiSwitcherSelection),
+    SwitcherCancel,
     /// Pointer dropped a window on a workspace or its float shelf inside the Desk Switcher.
     SwitcherDrop(UiSwitcherDrop),
 }
@@ -112,6 +113,7 @@ impl From<UiAction> for Action {
             UiAction::WindowOverlay(command) => Self::Worker(WorkerAction::WindowOverlay(command)),
             UiAction::SwitcherHover(selection) => Self::SwitcherHover(selection),
             UiAction::SwitcherCommit(selection) => Self::SwitcherCommit(selection),
+            UiAction::SwitcherCancel => Self::SwitcherCancel,
             UiAction::SwitcherDrop(drop) => Self::SwitcherDrop(drop),
         }
     }

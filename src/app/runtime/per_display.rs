@@ -122,9 +122,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             ) {
                 let apps = std::mem::take(&mut self.known_apps[source.index()]);
                 self.known_apps[target.index()].extend(apps);
-                self.constrained[source.index()].clear();
-                self.applied[source.index()].clear();
-                self.apply_attempts[source.index()].clear();
+                self.frame_state[source.index()].clear();
                 self.space_transition
                     .departed_layouts
                     .forget_workspace(source);

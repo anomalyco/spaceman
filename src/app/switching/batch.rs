@@ -102,31 +102,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Vec::new();
         }
         let frames = self.reveal_frames(&pending);
-        let mut confirmed = Vec::new();
-        for window in pending {
-            let Some(target) = self.recovery_target(&window) else {
-                continue;
-            };
-            // Without a snapshot each window is asked on its own, as before.
-            let actual = match &frames {
-                Some(frames) => frames.get(&window.window_id).copied(),
-                None => self.backend.window_server_frame(&window),
-            };
-            if actual.is_some_and(|actual| {
-                actual.position_approximately_equals(target, RESTORE_CONFIRM_TOLERANCE)
-            }) {
-                confirmed.extend(self.commit_unparked(&window).map(|r| (window.clone(), r)));
-            } else {
-                // Accessibility read-back is optimistic for apps that apply
-                // moves asynchronously; the reveal wait confirms it later.
-                log_event!(
-                    "restore pending: {:?} not yet at {:?} per the window server",
-                    window,
-                    target
-                );
-            }
-        }
-        confirmed
+        self.confirm_restored_from_frames(&pending, frames.as_ref(), true)
     }
 
     /// Park `outgoing` (back to front) for a switch: read every window, make

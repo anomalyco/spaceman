@@ -19,6 +19,7 @@ mod host;
 mod hud;
 mod map;
 mod onboarding;
+mod overlay;
 mod panes;
 mod playground;
 mod rules;
@@ -522,9 +523,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             changed |= onboarding::poll(ui, tx);
         }
     }
-    if let Some(switcher_state) = news.switcher
-        && let Some(driver) = &ui.switcher_driver
-    {
+    if let (Some(switcher_state), Some(driver)) = (news.switcher, &ui.switcher_driver) {
         if switcher_state.open
             && let Some(hud) = &ui.hud_driver
         {
@@ -732,6 +731,9 @@ pub(crate) fn live_app(
         }
         switcher::SwitcherAction::Commit(selection) => {
             switcher_bridge.send(UiAction::SwitcherCommit(selection));
+        }
+        switcher::SwitcherAction::Cancel => {
+            switcher_bridge.send(UiAction::SwitcherCancel);
         }
         switcher::SwitcherAction::Drop(drop) => {
             switcher_bridge.send(UiAction::SwitcherDrop(drop));

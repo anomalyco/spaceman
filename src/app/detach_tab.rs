@@ -398,9 +398,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Per-window evidence about `window` on `workspace`, which no longer owns it.
     fn forget_window_state(&mut self, workspace: WorkspaceId, window: &crate::PhysicalWindowId) {
-        self.constrained[workspace.index()].remove(window);
-        self.applied[workspace.index()].remove(window);
-        self.apply_attempts[workspace.index()].remove(window);
+        self.frame_state[workspace.index()].remove_window(window);
         self.minimum_sizes.remove(window);
         self.space_transition.departed_layouts.forget_window(window);
     }

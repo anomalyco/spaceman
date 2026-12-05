@@ -40,17 +40,8 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) scope: ManagementScope,
     pub(super) workspaces: Workspaces,
     pub(super) known_apps: [HashMap<AppInstanceId, String>; WorkspaceId::TOTAL_SLOTS],
-    pub(super) constrained:
-        [HashMap<crate::PhysicalWindowId, (crate::Rect, crate::Rect)>; WorkspaceId::TOTAL_SLOTS],
-    /// Target frames reported as `Applied` on the latest layout pass, awaiting
-    /// observation readback. Electron apps accept `AXSize` writes synchronously
-    /// and clamp to their aspect-ratio or size limits asynchronously afterward.
-    pub(super) applied:
-        [HashMap<crate::PhysicalWindowId, cycle::AppliedFrame>; WorkspaceId::TOTAL_SLOTS],
-    /// Consecutive bounced or rejected applications per window for the same
-    /// target frame; past `APPLY_ATTEMPT_LIMIT` the target is frozen.
-    pub(super) apply_attempts:
-        [HashMap<crate::PhysicalWindowId, (crate::Rect, u8)>; WorkspaceId::TOTAL_SLOTS],
+    /// Per-workspace constrained, applied, and apply-attempt tracking kept in sync.
+    pub(super) frame_state: [super::frame_state::WorkspaceFrameState; WorkspaceId::TOTAL_SLOTS],
     /// Parked windows' recovery frames and parking phases, and the windows
     /// exempt from parking because they keep un-parking themselves.
     pub(super) parked: ParkTable,
@@ -220,8 +211,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             window
                         }
                     };
-                    for attempts in &mut self.apply_attempts {
-                        attempts.remove(window);
+                    for state in &mut self.frame_state {
+                        state.apply_attempts.remove(window);
                     }
                     // Gestures never move the pointer: their moves run as passive.
                     match gesture {
@@ -455,9 +446,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             scope,
             workspaces,
             known_apps,
-            constrained: std::array::from_fn(|_| HashMap::new()),
-            applied: std::array::from_fn(|_| HashMap::new()),
-            apply_attempts: std::array::from_fn(|_| HashMap::new()),
+            frame_state: std::array::from_fn(|_| {
+                super::frame_state::WorkspaceFrameState::default()
+            }),
             parked: parked.into(),
             omitted_windows: HashMap::new(),
             tab_handoffs: HashMap::new(),
@@ -685,7 +676,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             engine.record_placement_target(placement.slot, placement.frame);
         }
         self.project_deck(workspace, &mut placements, &settings);
-        let attempts = &mut self.apply_attempts[workspace.index()];
+        let attempts = &mut self.frame_state[workspace.index()].apply_attempts;
         for placement in &placements {
             if let Some(window) = placement.window.as_ref() {
                 attempts.remove(window);
@@ -735,9 +726,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .forget_window_with(workspace, window, self.config.layout(), canvas);
         self.clear_fullscreen_restore_if_inactive(workspace);
         self.workspaces.forget_floating(window);
-        self.constrained[workspace.index()].remove(window);
-        self.applied[workspace.index()].remove(window);
-        self.apply_attempts[workspace.index()].remove(window);
+        self.frame_state[workspace.index()].remove_window(window);
         self.omitted_windows.remove(window);
         self.parked.forget_heals(window);
         self.inaccessible_since.remove(window);

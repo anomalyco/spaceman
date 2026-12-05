@@ -167,7 +167,10 @@ fn external_move_is_not_an_apply_bounce() {
         );
         action(&mut rt, WorkerAction::Retile);
         assert_eq!(rt.backend.frames[&moved], start);
-        assert_eq!(rt.applied[main.index()].contains_key(&moved), recent_write);
+        assert_eq!(
+            rt.frame_state[main.index()].applied.contains_key(&moved),
+            recent_write
+        );
         rt.backend.frames.insert(moved.clone(), end);
         assert!(trio().displays()[2].frame.contains_center(end));
         for _ in 0..4 {
@@ -177,7 +180,7 @@ fn external_move_is_not_an_apply_bounce() {
         assert_eq!(rt.workspaces.workspace_of(&moved), Some(main));
         println!(
             "recent_write={recent_write} frame={frame:?} constrained={:?}",
-            rt.constrained[main.index()].get(&moved)
+            rt.frame_state[main.index()].constrained.get(&moved)
         );
         found.push(frame == start);
     }

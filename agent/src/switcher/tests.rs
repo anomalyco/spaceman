@@ -755,3 +755,41 @@ fn per_display_workspaces_keep_unique_rune_keys_across_both_displays() {
         );
     }
 }
+
+#[test]
+fn switcher_disconnect_cancels_session_and_forces_retarget_on_reopen_or_margin_change() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let open = Arc::new(AtomicBool::new(true));
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let sink_actions = Arc::clone(&actions);
+    let mut overlay = super::SwitcherOverlay::new(
+        Arc::clone(&open),
+        Arc::new(move |action| sink_actions.lock().unwrap().push(action)),
+    );
+    overlay.shown = true;
+    overlay.display = Some(77);
+    overlay.applied_placement = Some((Some(77), 900.0_f32.to_bits()));
+
+    // Same display + same margin skips redundant placement.
+    assert!(!overlay.needs_placement_update(Some(77), 900.0));
+    // Rotation/resolution change updates top_margin even when native_id is unchanged.
+    assert!(overlay.needs_placement_update(Some(77), 140.0));
+
+    // Display disconnects: hides state, clears open_flag + applied_placement, sends Cancel.
+    overlay.handle_display_disconnected();
+    assert!(!overlay.shown);
+    assert_eq!(overlay.display, None);
+    assert_eq!(overlay.applied_placement, None);
+    assert!(!open.load(Ordering::Acquire));
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![super::SwitcherAction::Cancel]
+    );
+
+    // Reopening with Primary fallback (native_id = None, margin = 140.0) MUST retarget.
+    assert!(overlay.needs_placement_update(None, 140.0));
+}

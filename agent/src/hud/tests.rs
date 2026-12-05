@@ -7,7 +7,7 @@ use crate::rules::Place;
 
 use super::{
     FRESH_MS, HOLD_MS, HudFlow, HudTick, HudTransition, LEAVE_MS, OVERLAY_MARGIN, OVERLAY_SIZE,
-    RESUME_HOLD_MS, TOAST_HOLD_MS, assign_panels, grow, icons, menu, panel_edge, pill,
+    RESUME_HOLD_MS, TOAST_HOLD_MS, grow, icons, menu, panel_edge, pill,
 };
 
 #[test]
@@ -262,16 +262,16 @@ fn icons_marker_is_concentric_and_stays_circular_when_empty() {
 fn displays_keep_their_panels_as_others_come_and_go() {
     let some = |id: &str| Some(id.to_owned());
     let none = || None::<String>;
-    let start = assign_panels(&[none(), none(), none(), none()], &["main", "side"]);
+    let start = assign_str_panels(&[none(), none(), none(), none()], &["main", "side"]);
     assert_eq!(start, [some("main"), some("side"), none(), none()]);
     // The main display goes away: its panel is freed, the other keeps its own.
-    let unplugged = assign_panels(&start, &["side"]);
+    let unplugged = assign_str_panels(&start, &["side"]);
     assert_eq!(unplugged, [none(), some("side"), none(), none()]);
     // A display plugged in takes the free panel, never one in use.
-    let plugged = assign_panels(&unplugged, &["side", "new"]);
+    let plugged = assign_str_panels(&unplugged, &["side", "new"]);
     assert_eq!(plugged, [some("new"), some("side"), none(), none()]);
     // More displays than panels: the extras go without.
-    let crowded = assign_panels(&plugged, &["a", "b", "c", "d", "e"]);
+    let crowded = assign_str_panels(&plugged, &["a", "b", "c", "d", "e"]);
     assert_eq!(crowded, [some("a"), some("b"), some("c"), some("d")]);
 }
 
@@ -808,4 +808,43 @@ fn layouts_hud_shows_front_tile_even_when_not_at_index_zero() {
         super::grow::track_with_mode(&[entry], Some(id(4)), None, false, &icons, paint, false);
     assert_eq!(track.cells.len(), 1);
     assert!(track.marker.is_some());
+}
+
+fn assign_str_panels(current: &[Option<String>], wanted: &[&str]) -> Vec<Option<String>> {
+    let wanted: Vec<String> = wanted.iter().map(|s| (*s).to_owned()).collect();
+    crate::overlay::assign_panels(current, &wanted)
+}
+
+#[test]
+fn hud_overlay_display_stays_none_on_ignored_and_clears_when_hidden() {
+    use spaceman::config::{HudPosition, HudStyle};
+    use std::sync::Arc;
+
+    let sink = Arc::new(menu::NoopHudSink);
+    let mut overlay = super::HudOverlay::new(false, HudStyle::Icons, HudPosition::Bottom, sink);
+    let sample = row(1, None);
+
+    // While HUD is disabled, an Ignored trigger must NOT latch overlay.display.
+    assert_eq!(
+        overlay.apply_transition(Some(42), 0, |flow, now| flow.trigger(sample.clone(), now)),
+        None
+    );
+    assert_eq!(overlay.display, None);
+
+    // Re-enabling and showing latches overlay.display and requests retargeting.
+    overlay.flow.set_enabled(true, 10);
+    assert_eq!(
+        overlay.apply_transition(Some(42), 20, |flow, now| flow.trigger(sample.clone(), now)),
+        Some((super::HudTransition::Show, true))
+    );
+    assert_eq!(overlay.display, Some(42));
+
+    // Hiding (Gone / dismiss / disconnect) clears overlay.display so same-ID reconnect retargets.
+    overlay.flow.dismiss();
+    overlay.clear_hidden_display();
+    assert_eq!(overlay.display, None);
+    assert_eq!(
+        overlay.apply_transition(Some(42), 30, |flow, now| flow.trigger(sample, now)),
+        Some((super::HudTransition::Show, true))
+    );
 }

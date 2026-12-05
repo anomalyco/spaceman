@@ -40,7 +40,11 @@ fn a_window_that_refuses_its_tile_width_gets_a_wider_tile_from_its_neighbor() {
     assert_eq!(frames[2].x, frames[1].x + frames[1].width);
     assert_eq!(frames[2].x + frames[2].width, output.width);
     assert_eq!(runtime.backend.frames[&middle], frames[1]);
-    assert!(!runtime.constrained[WorkspaceId::ONE.index()].contains_key(&middle));
+    assert!(
+        !runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .contains_key(&middle)
+    );
 }
 
 #[test]
@@ -130,7 +134,11 @@ fn several_minimums_are_fitted_together_from_the_tiles_with_room_to_spare() {
         .map(|frame| frame.width)
         .collect::<Vec<_>>();
     assert_eq!(widths, [450, 400, 150]);
-    assert!(runtime.constrained[WorkspaceId::ONE.index()].is_empty());
+    assert!(
+        runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .is_empty()
+    );
 }
 
 #[test]
@@ -181,7 +189,11 @@ fn a_sibling_minimum_revealed_by_refitting_is_fitted_too() {
     // Recompute from the requested [350, 450, 200] split with both
     // minimums known. The two donors contribute in proportion to their slack.
     assert_eq!(widths, [500, 412, 88]);
-    assert!(runtime.constrained[WorkspaceId::ONE.index()].is_empty());
+    assert!(
+        runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .is_empty()
+    );
 }
 
 #[test]

@@ -409,12 +409,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: WorkspaceId,
         window: &crate::PhysicalWindowId,
     ) {
-        self.constrained[source.index()].remove(window);
-        self.constrained[target.index()].remove(window);
-        self.applied[source.index()].remove(window);
-        self.applied[target.index()].remove(window);
-        self.apply_attempts[source.index()].remove(window);
-        self.apply_attempts[target.index()].remove(window);
+        self.frame_state[source.index()].remove_window(window);
+        self.frame_state[target.index()].remove_window(window);
     }
 
     fn reconcile_display(
@@ -623,9 +619,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         self.workspaces.prune_intents(workspace);
         self.clear_fullscreen_restore_if_inactive(workspace);
-        self.constrained[workspace.index()].retain(|window, _| bound.contains(window));
-        self.applied[workspace.index()].retain(|window, _| bound.contains(window));
-        self.apply_attempts[workspace.index()].retain(|window, _| bound.contains(window));
+        self.frame_state[workspace.index()].retain_windows(&bound);
         let workspaces = &self.workspaces;
         self.minimum_sizes
             .retain(|window, _| workspaces.workspace_of(window).is_some());
@@ -647,28 +641,30 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     continue;
                 };
                 let target = placement.frame;
+                let state = &mut self.frame_state[workspace.index()];
                 if observed.approximately_equals(target, settings.frame_tolerance) {
-                    let settling = self.applied[workspace.index()]
+                    let settling = state
+                        .applied
                         .get(window)
                         .is_some_and(|applied| applied.is_settling(target, now));
                     if !settling {
-                        self.applied[workspace.index()].remove(window);
-                        self.constrained[workspace.index()].remove(window);
-                        self.apply_attempts[workspace.index()].remove(window);
+                        state.remove_window(window);
                     }
                     continue;
                 }
-                if self.constrained[workspace.index()]
+                if state
+                    .constrained
                     .get(window)
                     .is_some_and(|(constrained_target, _)| *constrained_target != target)
                 {
-                    self.constrained[workspace.index()].remove(window);
+                    state.constrained.remove(window);
                 }
-                if self.apply_attempts[workspace.index()]
+                if state
+                    .apply_attempts
                     .get(window)
                     .is_some_and(|(attempted_target, _)| *attempted_target != target)
                 {
-                    self.apply_attempts[workspace.index()].remove(window);
+                    state.apply_attempts.remove(window);
                 }
                 // A window that kept its size but left this display was moved
                 // there, not refused its frame: the next write brings it back (#392).
@@ -683,29 +679,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // is written again, within the usual attempt limit (#723).
                 let clamped_in_place =
                     observed.position_approximately_equals(target, settings.frame_tolerance);
-                if self.applied[workspace.index()]
+                if state
+                    .applied
                     .remove(window)
                     .is_some_and(|applied| applied.target == target)
                     && !moved_away
                 {
                     if clamped_in_place {
-                        self.constrained[workspace.index()]
-                            .insert(window.clone(), (target, observed));
+                        state.constrained.insert(window.clone(), (target, observed));
                     }
-                    record_apply_attempt(
-                        &mut self.apply_attempts[workspace.index()],
-                        workspace,
-                        window,
-                        target,
-                    );
+                    record_apply_attempt(&mut state.apply_attempts, workspace, window, target);
                 }
-                if self.apply_attempts[workspace.index()]
+                if state
+                    .apply_attempts
                     .get(window)
                     .is_some_and(|(attempted_target, count)| {
                         *attempted_target == target && *count >= APPLY_ATTEMPT_LIMIT
                     })
                 {
-                    self.constrained[workspace.index()]
+                    state
+                        .constrained
                         .entry(window.clone())
                         .or_insert((target, observed));
                 }
@@ -718,7 +711,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let Some(window) = placement.window.as_ref() else {
                 return false;
             };
-            if self.apply_attempts[workspace.index()]
+            let state = &self.frame_state[workspace.index()];
+            if state
+                .apply_attempts
                 .get(window)
                 .is_some_and(|(target, count)| {
                     *target == placement.frame && *count >= APPLY_ATTEMPT_LIMIT
@@ -726,7 +721,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 return false;
             }
-            !self.constrained[workspace.index()]
+            !state
+                .constrained
                 .get(window)
                 .zip(observed_frames.get(window))
                 .is_some_and(|((target, accepted), observed)| {

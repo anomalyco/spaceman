@@ -1,4 +1,3 @@
-use super::parking::RESTORE_CONFIRM_TOLERANCE;
 use super::*;
 
 const REVEAL_SETTLE_LIMIT: Duration = Duration::from_millis(300);
@@ -452,17 +451,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.backend.pause(REVEAL_POLL_INTERVAL);
                 continue;
             };
-            let mut removed = Vec::new();
-            for window in &pending {
-                let Some(target) = self.recovery_target(window) else {
-                    continue;
-                };
-                if frames.get(&window.window_id).is_some_and(|actual| {
-                    actual.position_approximately_equals(target, RESTORE_CONFIRM_TOLERANCE)
-                }) {
-                    removed.extend(self.commit_unparked(window).map(|r| (window.clone(), r)));
-                }
-            }
+            let mut removed = self.confirm_restored_from_frames(&pending, Some(&frames), false);
             let now = self.backend.now();
             if now.saturating_duration_since(last_rewrite) >= REVEAL_REWRITE_INTERVAL {
                 last_rewrite = now;
