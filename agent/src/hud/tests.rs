@@ -49,6 +49,7 @@ fn workspace(number: u8, apps: &[&str]) -> UiHudWorkspace {
     UiHudWorkspace {
         workspace: id(number),
         fullscreen: false,
+        front_tile: None,
         tiles: apps
             .iter()
             .zip(0..)
@@ -360,6 +361,7 @@ fn visited_empty_workspaces_keep_the_configured_workspace_order() {
             UiHudWorkspace {
                 workspace: named(visible),
                 fullscreen: false,
+                front_tile: None,
                 tiles: Vec::new(),
                 floating: Vec::new(),
             },
@@ -697,4 +699,113 @@ fn secondary_click_is_inert_while_status_toast_is_shown_and_overlay_poll_uses_vi
         assert!(overlay.hovered_workspace.is_none());
         false
     });
+}
+
+#[test]
+fn icons_hud_keeps_fixed_order_and_dims_only_behind_stack_apps_in_active_fullscreen() {
+    let mut entry = workspace(4, &["com.example.Deck", "com.example.Rex"]);
+    entry.fullscreen = true;
+    entry.front_tile = Some(entry.tiles[1].key);
+    entry.floating.push("com.example.Messages".to_owned());
+
+    // Icon order stays fixed even when the second tile is in front.
+    assert_eq!(
+        icons::apps(&entry),
+        vec![
+            "com.example.Deck",
+            "com.example.Rex",
+            "com.example.Messages"
+        ]
+    );
+
+    // Active Fullscreen pill: behind tiled app dims; front tiled app and floating app stay bright.
+    assert!(icons::is_behind_fullscreen(
+        &entry,
+        true,
+        "com.example.Deck"
+    ));
+    assert!(!icons::is_behind_fullscreen(
+        &entry,
+        true,
+        "com.example.Rex"
+    ));
+    assert!(!icons::is_behind_fullscreen(
+        &entry,
+        true,
+        "com.example.Messages"
+    ));
+
+    // Inactive workspace pill: never double-dims inside an already-dimmed group.
+    assert!(!icons::is_behind_fullscreen(
+        &entry,
+        false,
+        "com.example.Deck"
+    ));
+
+    // Switching front back to the first tile keeps the exact same icon order and swaps dimming.
+    entry.front_tile = Some(entry.tiles[0].key);
+    assert_eq!(
+        icons::apps(&entry),
+        vec![
+            "com.example.Deck",
+            "com.example.Rex",
+            "com.example.Messages"
+        ]
+    );
+    assert!(!icons::is_behind_fullscreen(
+        &entry,
+        true,
+        "com.example.Deck"
+    ));
+    assert!(icons::is_behind_fullscreen(&entry, true, "com.example.Rex"));
+
+    // When a bundle has a floating window on top as well as a behind tile, keep it bright.
+    entry.floating.push("com.example.Rex".to_owned());
+    assert!(!icons::is_behind_fullscreen(
+        &entry,
+        true,
+        "com.example.Rex"
+    ));
+}
+
+#[test]
+fn icons_hud_retains_front_app_when_fullscreen_workspace_exceeds_max_apps() {
+    let bundles: Vec<String> = (1..=14).map(|i| format!("com.example.App{i:02}")).collect();
+    let refs: Vec<&str> = bundles.iter().map(String::as_str).collect();
+    let mut entry = workspace(5, &refs);
+    entry.fullscreen = true;
+    // Focus the 14th app, beyond MAX_APPS (12).
+    entry.front_tile = Some(entry.tiles[13].key);
+
+    let shown = icons::apps(&entry);
+    assert_eq!(shown.len(), 12);
+    assert_eq!(shown.last().copied(), Some("com.example.App14"));
+    // The 14th app stays bright while the other 11 visible tiled apps dim.
+    assert!(!icons::is_behind_fullscreen(
+        &entry,
+        true,
+        "com.example.App14"
+    ));
+    for app in &shown[..11] {
+        assert!(icons::is_behind_fullscreen(&entry, true, app), "{app}");
+    }
+}
+
+#[test]
+fn layouts_hud_shows_front_tile_even_when_not_at_index_zero() {
+    let mut entry = workspace(4, &["com.example.Deck", "com.example.Rex"]);
+    entry.fullscreen = true;
+    entry.front_tile = Some(entry.tiles[1].key);
+
+    let front = entry.front().unwrap();
+    assert_eq!(front.key, entry.tiles[1].key);
+    assert_eq!(front.bundle.as_deref(), Some("com.example.Rex"));
+
+    // Layouts track builds cleanly with front_tile != tiles[0].
+    let icons = std::collections::HashMap::new();
+    let paint = crate::controls::Paint::new(true, 2.0);
+    let track =
+        super::grow::track_with_mode(&[entry], Some(id(4)), None, false, &icons, paint, false);
+    assert_eq!(track.cells.len(), 1);
+    assert!(track.marker.is_some());
 }

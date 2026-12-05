@@ -477,6 +477,7 @@ mod tests {
                 .map(|&number| UiSwitcherWorkspace {
                     workspace: WorkspaceId::new(number).unwrap(),
                     fullscreen: false,
+                    front_tile: None,
                     tiles: Vec::new(),
                     floating: Vec::new(),
                     rank: None,
@@ -539,6 +540,7 @@ mod tests {
                 workspaces: vec![UiSwitcherWorkspace {
                     workspace: WorkspaceId::ONE,
                     fullscreen: false,
+                    front_tile: None,
                     tiles: Vec::new(),
                     floating,
                     rank: None,

@@ -560,3 +560,43 @@ fn a_recent_float_keeps_its_chip_past_the_chip_limit() {
     assert_eq!(ranked.rank, Some(0));
     assert!(!ranked.active, "nothing has focus in this snapshot");
 }
+
+#[test]
+fn fullscreen_unvisited_orders_front_tile_first_while_keeping_layout_tile_order() {
+    let mut runtime = desks();
+    // Workspace 2 holds two unvisited tiled windows (30, 31) in Fullscreen Layout with 31 in front.
+    runtime
+        .workspaces
+        .set_deck(ws(2), crate::workspace::DeckMode::Monocle);
+    runtime.workspaces.remember_focus(ws(2), &window(31));
+
+    let snapshot = runtime.switcher_snapshot(&outputs(), None);
+    let two = snapshot
+        .displays
+        .iter()
+        .flat_map(|display| &display.workspaces)
+        .find(|card| card.workspace == ws(2))
+        .unwrap();
+    assert!(two.fullscreen);
+    assert_eq!(two.tiles.len(), 2);
+    // Tiles keep stable layout order [30, 31] while front_tile names 31's slot.
+    assert_eq!(
+        two.tiles.iter().map(|tile| tile.window).collect::<Vec<_>>(),
+        vec![Some(30), Some(31)]
+    );
+    assert_eq!(two.front_tile, Some(two.tiles[1].tile.key));
+
+    // Unvisited windows on Workspace 2 list the front tile (31) before the buried back tile (30).
+    let ws2_unvisited: Vec<u32> = snapshot
+        .unvisited
+        .iter()
+        .filter(|entry| entry.workspace == ws(2))
+        .map(|entry| entry.window)
+        .collect();
+    assert_eq!(
+        ws2_unvisited.first().copied(),
+        Some(31),
+        "{ws2_unvisited:?}"
+    );
+    assert!(ws2_unvisited.contains(&30), "{ws2_unvisited:?}");
+}
