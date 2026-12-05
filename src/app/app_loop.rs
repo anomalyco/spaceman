@@ -24,6 +24,7 @@ mod window_overlay;
 #[cfg(test)]
 pub(super) use dispatch::{AfterCommand, WorkerLifecycle};
 pub(super) use dispatch::{RestoreKind, WorkerDispatch};
+pub(in crate::app) use probe::RuntimeSettingsSnapshot;
 pub(super) use setup::{TilingStart, TilingStartup};
 use status_text::*;
 
@@ -46,27 +47,8 @@ pub(super) struct AppLoopInit {
     pub(super) scope: ManagementScope,
     pub(super) events: macos::WindowEventMonitor,
     pub(super) hotkey_workspaces: Vec<WorkspaceId>,
-    /// `[shortcuts]` as loaded at startup; later changes apply live (`live_shortcuts`).
-    pub(super) shortcuts: crate::shortcuts::Shortcuts,
-    pub(super) hud: bool,
-    /// `Config::trackpad_swipe` as loaded at startup; the config probe keeps it current.
-    pub(super) trackpad_swipe: bool,
-    /// `Config::swipe_fingers` as loaded at startup; the config probe keeps it current.
-    pub(super) swipe_fingers: Fingers,
-    /// `Config::trackpad_swipe_threshold` as loaded at startup; the config probe keeps it current.
-    pub(super) swipe_threshold: SwipeThreshold,
-    /// `Config::trackpad_swipe_suppress_scroll` as loaded at startup; the config probe keeps it current.
-    pub(super) trackpad_swipe_suppress_scroll: bool,
-    /// `[labs] focus_follows_mouse` as loaded at startup; the config probe keeps it current.
-    pub(super) focus_follows_mouse: bool,
-    /// `[labs] window_overlay` as loaded at startup; the config probe keeps it current.
-    pub(super) window_overlay: bool,
-    pub(super) command_tab: bool,
-    pub(super) swipe_scrub: bool,
-    pub(super) focus_border: bool,
-    pub(super) dim_inactive_displays: bool,
-    /// `settings.pause_on_builtin_display` as loaded at startup; the config probe keeps it current.
-    pub(super) pause_on_builtin_display: bool,
+    /// Settings loaded from `config.toml` at startup; the config probe keeps them current.
+    pub(super) settings: RuntimeSettingsSnapshot,
     pub(super) trusted: bool,
     /// A first-run setup tour is open and holds automatic tiling until it ends.
     pub(super) setup_tour_open: bool,
@@ -181,7 +163,8 @@ impl MainThreadAgent {
     ) -> Self {
         let trusted = init.trusted;
         let mut builtin_display = builtin_display::BuiltinDisplayPolicy::default();
-        let initial_topology = init
+        let settings = init.settings;
+        let initial_topology = settings
             .pause_on_builtin_display
             .then(macos::display_topology)
             .flatten();
@@ -189,7 +172,7 @@ impl MainThreadAgent {
         let start_auto_paused = trusted
             && !startup_tiling.prevents_startup()
             && builtin_display
-                .should_start_auto_paused(init.pause_on_builtin_display, initial_topology);
+                .should_start_auto_paused(settings.pause_on_builtin_display, initial_topology);
         let port = input::CarbonPort::new(
             init.actions_sender.clone(),
             Arc::clone(&init.hotkey_wake),
@@ -198,8 +181,8 @@ impl MainThreadAgent {
         let mut input = input::Input::new(
             port,
             init.hotkey_workspaces,
-            init.shortcuts,
-            init.window_overlay,
+            settings.shortcuts,
+            settings.labs.window_overlay,
         );
         let hotkey_error = if !trusted {
             Some(permission_guide::required_error())
@@ -244,25 +227,25 @@ impl MainThreadAgent {
             input,
             accessibility: trusted,
             automatic,
-            hud: init.hud,
-            trackpad_swipe: init.trackpad_swipe,
-            swipe_fingers: init.swipe_fingers,
-            swipe_threshold: init.swipe_threshold,
-            trackpad_swipe_suppress_scroll: init.trackpad_swipe_suppress_scroll,
-            focus_follows_mouse: init.focus_follows_mouse,
+            hud: settings.hud,
+            trackpad_swipe: settings.trackpad_swipe,
+            swipe_fingers: settings.swipe_fingers,
+            swipe_threshold: settings.swipe_threshold,
+            trackpad_swipe_suppress_scroll: settings.trackpad_swipe_suppress_scroll,
+            focus_follows_mouse: settings.labs.focus_follows_mouse,
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
             last_drag_outline: None,
-            focus_border: init.focus_border,
-            dim_inactive_displays: init.dim_inactive_displays,
+            focus_border: settings.labs.focus_border,
+            dim_inactive_displays: settings.labs.dim_inactive_displays,
             latest_focus_cues: UiFocusCues::default(),
             published_focus_cues: UiFocusCues::default(),
             worker_gesture_in_flight: false,
-            command_tab: command_tab::CommandTab::new(init.command_tab),
-            swipe_scrub: init.swipe_scrub,
+            command_tab: command_tab::CommandTab::new(settings.labs.command_tab),
+            swipe_scrub: settings.labs.swipe_scrub,
             active_scrub: None,
             last_scrub_commit: None,
-            pause_on_builtin_display: init.pause_on_builtin_display,
+            pause_on_builtin_display: settings.pause_on_builtin_display,
             builtin_display,
             last_display_topology_check: Instant::now(),
             display_topology_dirty: false,
@@ -397,9 +380,8 @@ impl MainThreadAgent {
                     self.refresh_switcher();
                     // Newer input routinely cancels background work; only
                     // genuine failures are worth a log line.
-                    if let Err(error) = &result
+                    if let Err(WorkerError::Message(error)) = &result
                         && self.last_error.as_ref() != Some(error)
-                        && !is_cancelled_error(error)
                     {
                         log_event!("worker error: {error}");
                     }
@@ -407,13 +389,10 @@ impl MainThreadAgent {
                     let status_text = worker_status_update(
                         &mut self.last_error,
                         keep_shortcuts,
-                        result
-                            .as_ref()
-                            .map(|status| status.failed)
-                            .map_err(String::as_str),
+                        result.as_ref().map(|status| status.failed),
                     );
                     let now = Instant::now();
-                    if matches!(&result, Err(error) if is_cancelled_error(error)) {
+                    if matches!(&result, Err(WorkerError::Cancelled)) {
                         self.cancelled_retry_until = Some(now + CANCELLED_CYCLE_RETRY);
                     }
                     let cancelled_retry = cancelled_cycle_recheck(now, self.cancelled_retry_until);
@@ -678,7 +657,7 @@ impl MainThreadAgent {
     }
 }
 
-fn show_result(result: Result<CycleStatus, String>, status_text: Option<&str>) {
+fn show_result(result: Result<CycleStatus, WorkerError>, status_text: Option<&str>) {
     if let Ok(status) = result {
         status_item::set_workspace_layouts(&status.layouts);
         status_item::set_workspace_menu(&status.menu);

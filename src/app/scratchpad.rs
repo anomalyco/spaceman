@@ -20,7 +20,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         command: ScratchpadCommand,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if !self.config.labs().scratchpad {
             return Err(LAB_OFF.into());
         }
@@ -35,7 +35,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let window = self
             .current_focus()
             .ok_or("Focused window is unavailable")?;
@@ -125,7 +125,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         // A summon still landing becomes an ordinary restore.
         self.parked.cancel_summon(&window);
         log_event!("scratchpad: released {window:?} on workspace {workspace}");
@@ -143,7 +143,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let scratchpad = self.workspaces.scratchpad();
         if scratchpad.is_empty() {
             return Err("Scratchpad is empty".into());
@@ -182,7 +182,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: &ResolvedWorkspace,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let size = self
             .workspaces
             .scratchpad()
@@ -310,7 +310,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         windows: &[crate::PhysicalWindowId],
         target: &ResolvedWorkspace,
         outputs: &macos::DisplayOutputs,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut failed = 0;
         for window in windows {
             let size = self

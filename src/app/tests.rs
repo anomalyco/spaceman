@@ -47,6 +47,7 @@ mod spacing;
 mod stacked_resize;
 mod startup;
 mod state_machine;
+mod support;
 mod switch_batch;
 mod switch_repeat;
 mod switcher;
@@ -68,6 +69,7 @@ use super::{
     input::{is_window_drag, is_window_resize},
     parking::REPARK_ATTEMPT_LIMIT,
 };
+use support::{rect, ws};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum BackendCall {
@@ -119,6 +121,7 @@ struct FakeBackend {
     observation: Option<crate::NativeObservation>,
     persisted: HashMap<crate::PhysicalWindowId, crate::Rect>,
     calls: Vec<BackendCall>,
+    pauses: Vec<Duration>,
     /// Windows whose position writes went through the parking path.
     parked_writes: Vec<crate::PhysicalWindowId>,
     fail_persist: bool,
@@ -293,6 +296,7 @@ impl WorkspaceBackend for FakeBackend {
     }
 
     fn pause(&mut self, duration: Duration) {
+        self.pauses.push(duration);
         self.advance(duration);
     }
 

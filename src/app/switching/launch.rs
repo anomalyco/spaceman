@@ -30,7 +30,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
         origin: CommandOrigin,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let prior = self.active_always_on_choice();
         let workspace = self.resolve_switch_workspace(workspace, &outputs);
         let launch_bundle = self

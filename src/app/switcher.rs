@@ -334,7 +334,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
         origin: super::commands::CommandOrigin,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let window = self
             .switch_target_window(workspace, target)
             .ok_or_else(|| format!("Workspace {workspace} has no {target}"))?;
@@ -354,7 +354,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         place: UiSwitcherDrop,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let UiSwitcherDrop {
             workspace,
             target,
@@ -371,7 +371,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if toggle && !here && !self.is_visible(to, &outputs) {
             return Err(format!(
                 "Workspace {to} is not on screen, so its windows cannot float or tile from here"
-            ));
+            )
+            .into());
         }
         let mut status = None;
         if toggle && (!moves || here) {
@@ -396,7 +397,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// When neither needs focus, avoids any extra Accessibility IPC.
     pub(super) fn published_status(
         &mut self,
-        result: Result<CycleStatus, String>,
+        result: Result<CycleStatus, WorkerError>,
         outputs: &macos::DisplayOutputs,
         include_switcher: bool,
     ) -> WorkerResult {

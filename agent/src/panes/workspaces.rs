@@ -34,11 +34,11 @@ const CHEVRON: f32 = 12.0;
 const MENU_W: f32 = 220.0;
 const APP_NAME_MAX_W: f32 = 132.0;
 
-/// Built-in default display for `workspace` when `config.toml` sets no explicit `monitor`.
-const fn default_monitor(workspace: WorkspaceId) -> &'static str {
-    match workspace.number() {
-        Some(n) if n >= 6 => SECONDARY,
-        _ => MAIN,
+/// Built-in default display for `workspace` from `spaceman::Workspaces::default_assignment`.
+fn default_monitor(workspace: WorkspaceId) -> &'static str {
+    match spaceman::Workspaces::default_assignment(workspace) {
+        spaceman::DisplaySelector::Secondary => SECONDARY,
+        spaceman::DisplaySelector::Main | spaceman::DisplaySelector::Preferred(_) => MAIN,
     }
 }
 

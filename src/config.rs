@@ -6,13 +6,14 @@ mod choices;
 mod disposition;
 mod labs;
 mod paths;
+pub mod toml_comments;
 mod write;
 pub use choices::{
     HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows, UpdateChannel,
 };
 pub use disposition::{DispositionPatch, Management};
 use labs::RawLabs;
-pub use labs::{LabFeature, LabsConfig};
+pub use labs::{LabFeature, LabsConfig, LabsDoc};
 use paths::parse_path;
 pub(crate) use paths::seed_first_run_config;
 #[cfg(test)]

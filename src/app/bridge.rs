@@ -85,36 +85,13 @@ pub enum UiAction {
 impl From<UiAction> for Action {
     fn from(action: UiAction) -> Self {
         match action {
-            UiAction::ToggleAutomatic => Self::ToggleAutomatic,
-            UiAction::FinishSetup => Self::FinishSetup,
-            UiAction::SkipSetup => Self::SkipSetup,
-            UiAction::PlanSetup => Self::PlanSetup,
-            UiAction::Arrange(arrangement) => Self::Arrange(arrangement),
-            UiAction::UndoArrangement => Self::UndoArrangement,
-            UiAction::Quit => Self::Quit,
-            UiAction::OpenSettings => Self::OpenSettings,
-            UiAction::OpenAccessibility => Self::OpenAccessibility,
-            UiAction::CheckForUpdates => Self::CheckForUpdates,
-            UiAction::InstallUpdate => Self::InstallUpdate,
-            UiAction::ConfirmUpdateSwitch => Self::ConfirmUpdateSwitch,
-            UiAction::DownloadUpdate => Self::DownloadUpdate,
-            UiAction::ToggleLaunchAtLogin => Self::ToggleLaunchAtLogin,
-            UiAction::SetLaunchAtLogin(enabled) => Self::SetLaunchAtLogin(enabled),
-            UiAction::SetHud(enabled) => Self::SetHud(enabled),
-            UiAction::SetSwipeMode(mode) => Self::SetSwipeMode(mode),
-            UiAction::SetSwipeThreshold(threshold) => Self::SetSwipeThreshold(threshold),
-            UiAction::SetPauseOnBuiltinDisplay(enabled) => Self::SetPauseOnBuiltinDisplay(enabled),
-            UiAction::SetFocusLab(feature, enabled) => Self::SetFocusLab(feature, enabled),
             UiAction::SwitchWorkspace(workspace) => {
                 Self::Worker(WorkerAction::SelectWorkspace(workspace))
             }
             UiAction::Retile => Self::Worker(WorkerAction::Retile),
             UiAction::MarkWrong => Self::Worker(WorkerAction::MarkWrong(None)),
             UiAction::WindowOverlay(command) => Self::Worker(WorkerAction::WindowOverlay(command)),
-            UiAction::SwitcherHover(selection) => Self::SwitcherHover(selection),
-            UiAction::SwitcherCommit(selection) => Self::SwitcherCommit(selection),
-            UiAction::SwitcherCancel => Self::SwitcherCancel,
-            UiAction::SwitcherDrop(drop) => Self::SwitcherDrop(drop),
+            other => Self::Ui(other),
         }
     }
 }
@@ -893,14 +870,20 @@ mod tests {
         );
 
         bridge.send(UiAction::ToggleAutomatic);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::ToggleAutomatic));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::ToggleAutomatic))
+        );
         bridge.send(UiAction::SetLaunchAtLogin(true));
         assert_eq!(
             receiver.try_recv().ok(),
-            Some(Action::SetLaunchAtLogin(true))
+            Some(Action::Ui(UiAction::SetLaunchAtLogin(true)))
         );
         bridge.send(UiAction::OpenSettings);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::OpenSettings));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::OpenSettings))
+        );
         bridge.send(UiAction::SwitchWorkspace(WorkspaceId::THREE));
         assert_eq!(
             receiver.try_recv().ok(),
@@ -916,18 +899,27 @@ mod tests {
 
         // The setup tour's plan crosses as its own actions, and its inventory comes back.
         bridge.send(UiAction::PlanSetup);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::PlanSetup));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::PlanSetup))
+        );
         bridge.send(UiAction::SkipSetup);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::SkipSetup));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::SkipSetup))
+        );
         bridge.send(UiAction::Arrange(Arrangement::default()));
         assert_eq!(
             receiver.try_recv().ok(),
-            Some(Action::Arrange(Arrangement::default()))
+            Some(Action::Ui(UiAction::Arrange(Arrangement::default())))
         );
         bridge.send(UiAction::UndoArrangement);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::UndoArrangement));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::UndoArrangement))
+        );
         bridge.send(UiAction::Quit);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::Quit));
+        assert_eq!(receiver.try_recv().ok(), Some(Action::Ui(UiAction::Quit)));
         bridge.publish_inventory(Inventory::default());
         assert_eq!(wakes.load(Ordering::SeqCst), 5);
         assert_eq!(bridge.take_news().inventory, Some(Inventory::default()));

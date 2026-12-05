@@ -291,7 +291,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         preview: bool,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let Some(workspace) = self.workspaces.workspace_of(&window) else {
             let _ = self.take_and_restore_superseded_gesture(None, preview, &outputs, cancelled);
             return self.cycle(outputs, cancelled);

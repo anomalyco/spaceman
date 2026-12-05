@@ -852,8 +852,8 @@ mod tests {
         ui.open_target(lab);
         // Settings › Labs opens with the slug kept for its row's highlight.
         assert_eq!(ui.pane, Pane::Labs);
-        assert_eq!(ui.highlight_lab.as_deref(), Some("scrolling-strip"));
-        assert_eq!(ui.highlight_feature.as_deref(), Some("scrolling-strip"));
+        assert_eq!(ui.highlight_lab.as_deref(), Some("swipe-scrub"));
+        assert_eq!(ui.highlight_feature.as_deref(), Some("swipe-scrub"));
 
         for (url, expected_feature) in [
             ("spaceman://settings/layout", None),

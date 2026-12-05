@@ -347,7 +347,7 @@ fn a_cycle_cancelled_while_reading_apps_writes_nothing() {
     let mut runtime = runtime(backend);
 
     let error = runtime.cycle(outputs(), &cancelled).err().unwrap();
-    assert!(error.ends_with("cancelled"), "{error}");
+    assert_eq!(error, WorkerError::Cancelled);
     assert_eq!(runtime.backend.snapshot_count, 1);
     assert!(
         !runtime

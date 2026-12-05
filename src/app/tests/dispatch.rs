@@ -4,7 +4,7 @@ type DirectAction = fn(
     &mut WorkspaceRuntime<FakeBackend>,
     macos::DisplayOutputs,
     &AtomicBool,
-) -> Result<CycleStatus, String>;
+) -> Result<CycleStatus, WorkerError>;
 
 fn actions() -> Vec<(WorkerAction, DirectAction)> {
     vec![
@@ -81,7 +81,7 @@ fn fixture() -> WorkspaceRuntime<FakeBackend> {
 
 fn compare_dispatch(
     command: WorkerCommand,
-    direct: impl FnOnce(&mut WorkspaceRuntime<FakeBackend>) -> Result<CycleStatus, String>,
+    direct: impl FnOnce(&mut WorkspaceRuntime<FakeBackend>) -> Result<CycleStatus, WorkerError>,
 ) {
     let mut dispatched = fixture();
     let mut expected = fixture();

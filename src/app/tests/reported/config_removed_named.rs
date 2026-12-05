@@ -7,7 +7,7 @@ fn execute(
     rt: &mut WorkspaceRuntime<FakeBackend>,
     action: WorkerAction,
     outputs: &macos::DisplayOutputs,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, WorkerError> {
     let Some(WorkerResult::Status { result, .. }) = rt.execute(
         WorkerCommand::Action(action, outputs.clone()),
         &AtomicBool::new(false),

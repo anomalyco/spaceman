@@ -32,7 +32,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         self.switch_with(
             workspace,
             outputs,
@@ -49,7 +49,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         cancelled: &AtomicBool,
         repeat: RepeatSwitch,
         origin: CommandOrigin,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let selector = self.ensure_managed_workspace(workspace)?;
         let output = output_for(&self.workspaces, workspace, &outputs);
         let display_id = outputs.resolve(&selector).id.clone();
@@ -176,7 +176,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             Some(BatchStop::Cancelled) => {
                 log_event!("switch cancelled while revealing incoming windows");
                 self.rollback_switch(Vec::new(), &restored, &incoming_originals, output, &outputs);
-                return Err("workspace switch cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             Some(BatchStop::Window(window, outcome)) => {
                 log_event!(
@@ -188,24 +188,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err(format!(
                     "Workspace {} could not restore all of its windows",
                     workspace
-                ));
+                )
+                .into());
             }
         }
         if !self.wait_for_reveal(&incoming, cancelled) {
             self.rollback_switch(Vec::new(), &restored, &incoming_originals, output, &outputs);
             if cancelled.load(Ordering::Acquire) {
-                return Err("workspace switch cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             return Err(format!(
                 "Workspace {workspace} stayed inactive because its windows did not finish restoring"
-            ));
+            )
+            .into());
         }
         let set_aside_floats = self.release_set_aside(workspace, &mut incoming);
         let layout = self.layout_workspace(workspace, output, cancelled);
         if cancelled.load(Ordering::Acquire) {
             log_event!("switch cancelled while laying out incoming windows");
             self.rollback_switch(Vec::new(), &incoming, &incoming_originals, output, &outputs);
-            return Err("workspace switch cancelled".into());
+            return Err(WorkerError::Cancelled);
         }
         if layout.blocked {
             log_event!("switch rollback: workspace {} layout blocked", workspace);
@@ -213,7 +215,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Err(format!(
                 "Workspace {} stayed inactive because its windows could not be laid out",
                 workspace
-            ));
+            )
+            .into());
         }
         // Every outgoing recovery frame is durable, in one persist, before
         // the first window moves off screen (#628).
@@ -226,7 +229,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             Some(BatchStop::Cancelled) => {
                 log_event!("switch cancelled while parking outgoing windows");
                 self.rollback_switch(parks.done, &incoming, &incoming_originals, output, &outputs);
-                return Err("workspace switch cancelled".into());
+                return Err(WorkerError::Cancelled);
             }
             Some(BatchStop::Window(window, outcome)) => {
                 log_event!(
@@ -238,7 +241,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err(format!(
                     "Workspace {} stayed active because a window could not be parked",
                     previous
-                ));
+                )
+                .into());
             }
         }
         let focus_already_in_workspace = reported_focused_before
@@ -569,7 +573,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         // Accessibility can still report the window a switch or a cross-display
         // focus just left behind: the effective focus is the one requested,
         // and history names the workspace that took focus (#399).
@@ -688,7 +692,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         from: Option<WorkspaceId>,
         outputs: &macos::DisplayOutputs,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut windows = self.shown_focus_candidates(workspace);
         // A pin focus left here (its home hidden or elsewhere) is refocused
         // while it still shows on this workspace's display (#676).
@@ -750,7 +754,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         point: (i32, i32),
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if !self.config.trackpad_swipe() || fingers != self.config.swipe_fingers() {
             return Ok(self.status(0, &outputs));
         }

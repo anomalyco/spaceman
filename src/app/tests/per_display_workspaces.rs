@@ -4,10 +4,6 @@
 
 use super::*;
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn sec_ws(n: u8) -> WorkspaceId {
     WorkspaceId::for_pool(1, n).unwrap()
 }

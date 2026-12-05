@@ -11,10 +11,6 @@ const BUNDLE: &str = "com.example.Test";
 const TITLE: &str = "Q3 layoffs draft";
 const DOCUMENT: &str = "/Users/someone/Secret/plan.pages";
 
-fn ws(number: u8) -> WorkspaceId {
-    WorkspaceId::new(number).unwrap()
-}
-
 fn slot(window_id: u32) -> SwitchWindowTarget {
     SwitchWindowTarget::Slot(SlotId(u64::from(window_id)))
 }
@@ -71,7 +67,7 @@ fn desks() -> WorkspaceRuntime<FakeBackend> {
 fn run(
     runtime: &mut WorkspaceRuntime<FakeBackend>,
     action: WorkerAction,
-) -> (Result<CycleStatus, String>, UiSwitcherSnapshot) {
+) -> (Result<CycleStatus, WorkerError>, UiSwitcherSnapshot) {
     let Some(WorkerResult::Status {
         result, switcher, ..
     }) = runtime.execute(
@@ -429,7 +425,10 @@ fn switch_target_rejects_a_window_the_workspace_does_not_have() {
         },
     );
 
-    assert_eq!(result.err().as_deref(), Some("Workspace 2 has no slot 10"));
+    assert_eq!(
+        result.err().as_ref().and_then(WorkerError::as_message),
+        Some("Workspace 2 has no slot 10")
+    );
     assert_eq!(main_workspace(&runtime), Some(WorkspaceId::ONE));
     assert!(runtime.backend.calls.is_empty());
     assert_eq!(runtime.workspaces.preferred_focus(ws(2)), Some(window(30)));

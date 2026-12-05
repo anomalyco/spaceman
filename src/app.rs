@@ -253,6 +253,8 @@ impl ManagementScope {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Worker(WorkerAction),
+    /// Actions originating from the Settings window, HUD, overlays, or shared menu/CLI actions.
+    Ui(UiAction),
     /// Interactive finger-tracked workspace scrub event (`[labs] swipe_scrub`, #831).
     SwipeScrub(ScrubEvent, (i32, i32)),
     /// Carbon delivered the hotkey with this ID.
@@ -266,45 +268,13 @@ pub(crate) enum Action {
     },
     /// What the `⌘Tab` switcher's scoped key tap heard while the switcher showed.
     SwitcherTap(crate::macos::switcher_tap::SwitcherTapEvent),
-    /// Pointer hovered a tile, floating chip or workspace card in the open Desk Switcher.
-    SwitcherHover(UiSwitcherSelection),
-    /// Pointer clicked a tile, floating chip or workspace card in the open Desk Switcher.
-    SwitcherCommit(UiSwitcherSelection),
-    SwitcherCancel,
-    /// Pointer dropped a window on a workspace or its float shelf in the open Desk Switcher.
-    SwitcherDrop(UiSwitcherDrop),
-    ToggleAutomatic,
     /// Explicit headless resume (`spaceman ctl resume`), clearing any post-skip pause marker.
     ResumeAutomatic,
-    /// The first-run setup tour finished, so its hold on tiling ends.
-    FinishSetup,
-    /// The first-run setup tour ended without starting tiling: its hold ends, paused.
-    SkipSetup,
-    /// The setup tour wants the open windows, title-free, to suggest an arrangement.
-    PlanSetup,
-    /// Start tiling with the open windows arranged as the setup tour's plan says.
-    Arrange(crate::onboarding_plan::Arrangement),
-    /// Pause tiling and put every window back where it was before the arrangement.
-    UndoArrangement,
-    OpenSettings,
     OpenTarget(OpenTarget),
     OpenSetup,
-    OpenAccessibility,
     ToggleHud,
-    SetHud(bool),
-    SetSwipeMode(Option<Fingers>),
-    SetSwipeThreshold(SwipeThreshold),
-    SetPauseOnBuiltinDisplay(bool),
-    SetFocusLab(crate::config::LabFeature, bool),
-    CheckForUpdates,
-    InstallUpdate,
-    ConfirmUpdateSwitch,
-    DownloadUpdate,
     Terminate,
-    ToggleLaunchAtLogin,
-    SetLaunchAtLogin(bool),
     Restart,
-    Quit,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -535,9 +505,67 @@ impl ExitIntent {
     }
 }
 
+/// Failure returned by a worker cycle or command: either a routine cancellation
+/// triggered by pause or superseding input, or a genuine operational failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::app) enum WorkerError {
+    Cancelled,
+    Message(String),
+}
+
+#[cfg(test)]
+impl WorkerError {
+    pub(in crate::app) const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    pub(in crate::app) fn as_message(&self) -> Option<&str> {
+        match self {
+            Self::Cancelled => None,
+            Self::Message(message) => Some(message.as_str()),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("workspace operation cancelled"),
+            Self::Message(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for WorkerError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for WorkerError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
+#[cfg(test)]
+impl WorkerError {
+    pub(in crate::app) fn contains(&self, needle: &str) -> bool {
+        self.as_message()
+            .is_some_and(|message| message.contains(needle))
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<&str> for WorkerError {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_message() == Some(*other)
+    }
+}
+
 enum WorkerResult {
     Status {
-        result: Result<CycleStatus, String>,
+        result: Result<CycleStatus, WorkerError>,
         /// The Desk Switcher's view after the command, present only while
         /// `[labs] command_tab` or `[labs] swipe_scrub` is enabled (and omitted
         /// during drag previews).
@@ -562,20 +590,7 @@ pub struct PreparedAgent {
     cancelled: Arc<AtomicBool>,
     scope: ManagementScope,
     hotkey_workspaces: Vec<WorkspaceId>,
-    shortcuts: crate::shortcuts::Shortcuts,
-    hud: bool,
-    trackpad_swipe: bool,
-    swipe_fingers: Fingers,
-    swipe_threshold: SwipeThreshold,
-    trackpad_swipe_suppress_scroll: bool,
-    menu_bar_icon: crate::config::MenuBarIcon,
-    focus_follows_mouse: bool,
-    window_overlay: bool,
-    command_tab: bool,
-    swipe_scrub: bool,
-    focus_border: bool,
-    dim_inactive_displays: bool,
-    pause_on_builtin_display: bool,
+    settings: app_loop::RuntimeSettingsSnapshot,
     controls: Receiver<ControlRequest>,
     control_server: control::Server,
     bridge: UiBridge,
@@ -601,20 +616,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let parked = load_parked()?;
     let (config, workspace_state) =
         recover_startup_metadata(Config::load(), load_workspace_state());
-    let hud = config.hud();
-    let trackpad_swipe = config.trackpad_swipe();
-    let swipe_fingers = config.swipe_fingers();
-    let swipe_threshold = config.trackpad_swipe_threshold();
-    let trackpad_swipe_suppress_scroll = config.trackpad_swipe_suppress_scroll();
-    let menu_bar_icon = config.menu_bar_icon();
-    let focus_follows_mouse = config.labs().focus_follows_mouse;
-    let window_overlay = config.labs().window_overlay;
-    let command_tab = config.labs().command_tab;
-    let swipe_scrub = config.labs().swipe_scrub;
-    let focus_border = config.labs().focus_border;
-    let dim_inactive_displays = config.labs().dim_inactive_displays;
-    let pause_on_builtin_display = config.pause_on_builtin_display();
-    let shortcuts = config.shortcuts().clone();
+    let settings = app_loop::RuntimeSettingsSnapshot::from_config(&config);
     let mut configured_workspaces = Workspaces::default();
     config.configure_workspaces(&mut configured_workspaces);
     let mut hotkey_workspaces = WorkspaceId::numbered()
@@ -642,7 +644,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let signal_actions = actions_sender.clone();
     ctrlc::set_handler(move || {
         // Receiver disconnection means the main loop has already exited.
-        drop(signal_actions.send(Action::Quit));
+        drop(signal_actions.send(Action::Ui(UiAction::Quit)));
     })
     .map_err(|error| format!("failed to install app signal handler: {error}"))?;
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -666,20 +668,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             cancelled,
             scope,
             hotkey_workspaces,
-            shortcuts,
-            hud,
-            trackpad_swipe,
-            swipe_fingers,
-            swipe_threshold,
-            trackpad_swipe_suppress_scroll,
-            menu_bar_icon,
-            focus_follows_mouse,
-            window_overlay,
-            command_tab,
-            swipe_scrub,
-            focus_border,
-            dim_inactive_displays,
-            pause_on_builtin_display,
+            settings,
             controls,
             control_server,
             bridge: bridge.clone(),
@@ -712,8 +701,8 @@ impl PreparedAgent {
             termination::allow_next();
             return Err(format!("failed to install Spaceman status item: {error}"));
         }
-        status_item::set_hud(self.hud);
-        status_item::set_visible(self.menu_bar_icon != crate::config::MenuBarIcon::Off);
+        status_item::set_hud(self.settings.hud);
+        status_item::set_visible(self.settings.menu_bar_icon != crate::config::MenuBarIcon::Off);
         let launch_status = login_item::status();
         match &launch_status {
             Ok(status) => status_item::set_launch_at_login(*status),
@@ -743,19 +732,7 @@ impl PreparedAgent {
                 scope: self.scope,
                 events,
                 hotkey_workspaces: self.hotkey_workspaces,
-                shortcuts: self.shortcuts,
-                hud: self.hud,
-                trackpad_swipe: self.trackpad_swipe,
-                swipe_fingers: self.swipe_fingers,
-                swipe_threshold: self.swipe_threshold,
-                trackpad_swipe_suppress_scroll: self.trackpad_swipe_suppress_scroll,
-                focus_follows_mouse: self.focus_follows_mouse,
-                window_overlay: self.window_overlay,
-                command_tab: self.command_tab,
-                swipe_scrub: self.swipe_scrub,
-                focus_border: self.focus_border,
-                dim_inactive_displays: self.dim_inactive_displays,
-                pause_on_builtin_display: self.pause_on_builtin_display,
+                settings: self.settings,
                 trusted,
                 setup_tour_open,
                 paused_after_skip: crate::config::paused_after_skip(),

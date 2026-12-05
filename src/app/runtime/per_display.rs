@@ -308,7 +308,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: DisplayTarget,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Option<Result<CycleStatus, String>> {
+    ) -> Option<Result<CycleStatus, WorkerError>> {
         if !self.config.per_display_workspaces() {
             return None;
         }
@@ -319,7 +319,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let (source_resolved, focused_window) =
             match self.focused_visible_workspace(&visible, &outputs) {
                 Ok(found) => found,
-                Err(error) => return Some(Err(error)),
+                Err(error) => return Some(Err(error.into())),
             };
         let number = source_resolved.workspace.number()?;
         let ordered = outputs.ordered();
@@ -338,7 +338,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     return Some(Err(format!(
                         "Display {:?} is not connected",
                         selector.as_str()
-                    )));
+                    )
+                    .into()));
                 }
             },
         };
@@ -352,7 +353,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Some(Err(format!(
                 "Display {} is outside the managed display scope",
                 target_display.name
-            )));
+            )
+            .into()));
         }
         let target_frame = target_display.frame;
         let source_ws = source_resolved.workspace;
