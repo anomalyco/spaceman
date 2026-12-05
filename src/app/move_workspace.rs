@@ -562,6 +562,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return Some(previous);
         }
+        let per_display_extra =
+            self.workspaces.is_per_display() && source_display_id != outputs.main().id;
+        let active_allowed = |ws: WorkspaceId| !per_display_extra || ws.letter().is_none();
+        if per_display_extra {
+            let preferred_source = DisplaySelector::Preferred(source_display_id.to_owned());
+            if &preferred_source != old_selector
+                && let Some(active) = self.workspaces.active_for(&preferred_source)
+                && eligible(active)
+                && active_allowed(active)
+            {
+                return Some(active);
+            }
+        }
         if let Some(source_display) = outputs
             .displays()
             .iter()
@@ -571,15 +584,65 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if &source_selector != old_selector
                 && let Some(active) = self.workspaces.active_for(&source_selector)
                 && eligible(active)
+                && active_allowed(active)
             {
                 return Some(active);
             }
         }
-        WorkspaceId::all_slots()
-            .find(|&candidate| {
-                eligible(candidate) && self.workspaces.assignment(candidate) == old_selector
+        let pick_on_old = |allow_named: bool| {
+            WorkspaceId::all_slots()
+                .filter(|&candidate| {
+                    eligible(candidate)
+                        && (allow_named || candidate.letter().is_none())
+                        && self.workspaces.assignment(candidate) == old_selector
+                })
+                .min_by_key(|&candidate| (candidate.canonical(), candidate))
+        };
+        let on_old = if per_display_extra {
+            pick_on_old(false)
+        } else {
+            pick_on_old(true)
+        };
+        if on_old.is_some() {
+            return on_old;
+        }
+        if let Some(active) = self
+            .workspaces
+            .active_lanes()
+            .filter(|(selector, ws)| {
+                *selector != old_selector
+                    && eligible(*ws)
+                    && active_allowed(*ws)
+                    && outputs
+                        .resolve_exact(selector)
+                        .is_some_and(|display| display.id == source_display_id)
             })
-            .or_else(|| WorkspaceId::all_slots().find(|&candidate| eligible(candidate)))
+            .map(|(_, ws)| ws)
+            .min_by_key(|ws| (ws.canonical(), *ws))
+        {
+            return Some(active);
+        }
+        let pick_any = |allow_named: bool, exact_only: bool| {
+            WorkspaceId::all_slots()
+                .filter(|&candidate| {
+                    eligible(candidate)
+                        && (allow_named || candidate.letter().is_none())
+                        && (!exact_only
+                            || outputs
+                                .resolve_exact(self.workspaces.assignment(candidate))
+                                .is_some())
+                })
+                .min_by_key(|&candidate| (candidate.canonical(), candidate))
+        };
+        if per_display_extra {
+            pick_any(false, true)
+                .or_else(|| pick_any(false, false))
+                .or_else(|| pick_on_old(true))
+                .or_else(|| pick_any(true, true))
+                .or_else(|| pick_any(true, false))
+        } else {
+            pick_any(true, true).or_else(|| pick_any(true, false))
+        }
     }
 
     fn rollback_move_workspace(&mut self, state: MoveRollback<'_>) {

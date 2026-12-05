@@ -83,6 +83,120 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.restore_windows(parked)
     }
 
+    /// Restores parked windows not owned by any workspace or the Scratchpad.
+    /// Windows on another macOS Space (tracked in `inaccessible_since`) are
+    /// throttled and reported as failed writes rather than wedging every
+    /// display, while reachable orphans still block adoption until recovered.
+    pub(in crate::app) fn recover_unowned_parked(&mut self) -> Result<usize, String> {
+        let now = self.backend.now();
+        let unowned: Vec<_> = self
+            .parked
+            .keys()
+            .filter(|window| {
+                self.workspaces.workspace_of_any(window).is_none()
+                    && !self.workspaces.scratchpad().contains(window)
+            })
+            .cloned()
+            .collect();
+        let space_changed_at = self.backend.active_space_changed_at();
+        let space_gesture_at = self.backend.space_gesture_at();
+        let due_unowned: Vec<_> = unowned
+            .iter()
+            .filter(|window| {
+                !self.inaccessible_since.contains_key(*window)
+                    || !self.parked.last_write(window).is_some_and(|attempted_at| {
+                        let space_moved = space_changed_at.is_some_and(|at| at >= attempted_at)
+                            || space_gesture_at.is_some_and(|at| at >= attempted_at);
+                        !space_moved
+                            && now.saturating_duration_since(attempted_at)
+                                < super::RESTORE_RETRY_INTERVAL
+                    })
+            })
+            .cloned()
+            .collect();
+        if !due_unowned.is_empty() {
+            let _ = self.restore_windows(due_unowned);
+        }
+        let mut reachable_pending = 0usize;
+        let mut inaccessible_pending = 0usize;
+        for window in &unowned {
+            if self.parked.contains_key(window) {
+                if self.inaccessible_since.contains_key(window) {
+                    inaccessible_pending += 1;
+                } else {
+                    reachable_pending += 1;
+                }
+            }
+        }
+        if reachable_pending > 0 {
+            return Err(format!(
+                "Recovery pending for {reachable_pending} unowned parked window(s)"
+            ));
+        }
+        Ok(inaccessible_pending)
+    }
+
+    fn observed_unowned_parked(
+        &self,
+        observation: &crate::NativeObservation,
+    ) -> Vec<crate::PhysicalWindowId> {
+        observation
+            .applications
+            .iter()
+            .flat_map(|app| match app {
+                crate::AppObservation::Complete { windows, .. } => windows.as_slice(),
+                crate::AppObservation::Unavailable { .. }
+                | crate::AppObservation::Terminated { .. } => &[],
+            })
+            .map(|window| &window.id)
+            .filter(|window| {
+                self.parked.contains_key(window)
+                    && self.workspaces.workspace_of_any(window).is_none()
+                    && !self.workspaces.scratchpad().contains(window)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(in crate::app) fn has_observed_unowned_parked(
+        &self,
+        observation: &crate::NativeObservation,
+    ) -> bool {
+        !self.observed_unowned_parked(observation).is_empty()
+    }
+
+    /// If `observation` contains any unowned parked window (for example a window
+    /// previously marked cross-Space that became reachable before the retry
+    /// interval elapsed, or clamped onto the arriving Space), clear its
+    /// cross-Space marker and recover it immediately before adoption runs.
+    /// Returns `Ok(true)` when recovery retired every observed orphan so the
+    /// caller can take a fresh observation with their restored frames, or
+    /// `Err("Recovery pending...")` if any observed orphan remains parked
+    /// (even if `set_restore_frame` transiently reported `Gone`).
+    pub(in crate::app) fn recover_observed_unowned_parked(
+        &mut self,
+        observation: &crate::NativeObservation,
+    ) -> Result<bool, String> {
+        let observed_orphans = self.observed_unowned_parked(observation);
+        if observed_orphans.is_empty() {
+            return Ok(false);
+        }
+        for window in &observed_orphans {
+            self.inaccessible_since.remove(window);
+        }
+        let _ = self.restore_windows(observed_orphans.clone());
+        let still_parked = observed_orphans
+            .iter()
+            .filter(|window| self.parked.contains_key(window))
+            .count();
+        if still_parked > 0 {
+            return Err(format!(
+                "Recovery pending for {still_parked} observed unowned parked window(s)"
+            ));
+        }
+        Ok(true)
+    }
+
     pub(in crate::app) fn restore_windows(
         &mut self,
         windows: Vec<crate::PhysicalWindowId>,
@@ -231,6 +345,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         mut outcome: macos::ApplyOutcome,
     ) -> (macos::ApplyOutcome, bool) {
         log_event!("restore: {:?} to {:?} ({:?})", window, target, outcome);
+        if outcome != macos::ApplyOutcome::Gone {
+            self.inaccessible_since.remove(window);
+        }
         // Accessibility reports a window it cannot resolve as gone; only the
         // window server or the process exiting may retire its recovery frame.
         let refuted = outcome == macos::ApplyOutcome::Gone && !self.confirm_gone(window);

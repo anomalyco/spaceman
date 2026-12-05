@@ -879,3 +879,26 @@ fn skip_and_early_dismiss_persist_paused_after_skip_until_resumed_arrange_starts
     );
     drop(std::fs::remove_dir_all(ctl_dir));
 }
+
+#[test]
+fn manual_tour_skip_then_undo_reverts_launch_at_login() {
+    let mut flow = Flow::new(
+        Step::Arrange,
+        SetupState {
+            accessibility: true,
+            tiling: true,
+            launch_at_login: false,
+        },
+        true,
+    );
+    flow.on(Input::ToggleLaunchAtLogin);
+    assert_eq!(flow.on(Input::Skip), Effect::SetLaunchAtLogin(true));
+    assert_eq!(flow.step(), Step::TryIt);
+    assert_eq!(
+        flow.on(Input::Undo),
+        Effect::Undo {
+            revert_launch_at_login: true,
+        }
+    );
+    assert_eq!(flow.step(), Step::Arrange);
+}

@@ -326,6 +326,10 @@ impl Config {
             if rule.bundle_id.is_none() && rule.title.is_none() && rule.title_contains.is_none() {
                 return Err("window rule must contain at least one matcher".into());
             }
+            if let Some(bundle_id) = rule.bundle_id.as_deref() {
+                validate_bundle_id(bundle_id)
+                    .map_err(|reason| format!("window rule bundle_id {reason}"))?;
+            }
             if rule.title_contains.as_deref().is_some_and(str::is_empty) {
                 return Err("title_contains cannot be empty".into());
             }
@@ -603,15 +607,28 @@ impl Config {
     /// whether a workspace is shown and its old and new selectors name the one
     /// connected display showing it, so it stays in front when only its
     /// selector changes.
+    pub(crate) fn workspace_monitor_or_default(&self, workspace: WorkspaceId) -> DisplaySelector {
+        self.workspace_monitors
+            .iter()
+            .find(|(id, _)| *id == workspace)
+            .map_or_else(
+                || Workspaces::default_assignment(workspace),
+                |(_, selector)| selector.clone(),
+            )
+    }
+
     pub(crate) fn configure_workspaces_with(
         &self,
         workspaces: &mut Workspaces,
         keeps_front: impl Fn(WorkspaceId, &DisplaySelector, &DisplaySelector) -> bool,
     ) {
-        workspaces.set_per_display(self.settings.per_display_workspaces);
         let named: HashSet<_> = self.named_workspaces().collect();
         workspaces.retain_named(|workspace| named.contains(&workspace));
-        for workspace in named {
+        workspaces.set_per_display_with(self.settings.per_display_workspaces, |ws| {
+            self.workspace_monitor_or_default(ws)
+        });
+        workspaces.retain_named(|workspace| named.contains(&workspace));
+        for &workspace in &named {
             workspaces.enable(workspace);
         }
         for workspace in WorkspaceId::all() {
@@ -622,16 +639,10 @@ impl Config {
                 // In per-display mode, pool 0 owns Main's 1..=10; extra pools own other displays'.
                 continue;
             }
-            let target = self
-                .workspace_monitors
-                .iter()
-                .find(|(id, _)| *id == workspace)
-                .map_or_else(
-                    || Workspaces::default_assignment(workspace),
-                    |(_, selector)| selector.clone(),
-                );
+            let target = self.workspace_monitor_or_default(workspace);
             workspaces.set_assignment_with(workspace, target, &keeps_front);
         }
+        workspaces.retain_named(|workspace| named.contains(&workspace));
     }
 
     /// The macOS application bundle identifier configured to launch when switching to

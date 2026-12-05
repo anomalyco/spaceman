@@ -202,10 +202,9 @@ fn a_minimum_clamped_to_the_display_is_capped_to_the_layout_canvas() {
         &AtomicBool::new(false),
     );
 
-    // 1000 less 20 of padding each side is 960 usable, and the canvas grows by
-    // the inner gap's halves: 970. The display width itself is not a size the
-    // layout can give a window, so it must not become a learned minimum.
-    assert_eq!(runtime.minimum_sizes[&lone], (970, 0));
+    // 1000 less 20 of padding each side is 960 usable; capping at usable (not canvas = 970)
+    // ensures slot_minimums (+ inner_gap = 970 <= canvas) actually fits on every pass.
+    assert_eq!(runtime.minimum_sizes[&lone], (960, 0));
 }
 
 #[test]
@@ -265,4 +264,28 @@ fn three_chat_windows_fit_the_laptop_without_changing_the_saved_split() {
     assert_eq!((b.x + b.width, c.x + c.width), (1728, 1728));
     assert!(a.width >= 660 && b.width >= 300 && c.width >= 800);
     assert_eq!(before, runtime.workspaces.state());
+}
+
+#[test]
+fn full_width_minimum_with_inner_gap_caps_at_usable_width() {
+    let w = window(10);
+    let output = crate::Rect {
+        x: 0,
+        y: 30,
+        width: 1440,
+        height: 870,
+    };
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(w.clone(), output);
+    backend.minimum_widths.insert(w.clone(), 1500);
+    let config = Config::parse("version = 1\n[settings.gaps]\ninner = 12\n").unwrap();
+    let mut rt = runtime_with_config(backend, config);
+    bind(&mut rt, WorkspaceId::ONE, &w);
+    rt.layout_workspace(WorkspaceId::ONE, output, &AtomicBool::new(false));
+    let usable = rt.layout_settings(output).usable();
+    assert!(
+        rt.minimum_sizes
+            .get(&w)
+            .is_none_or(|&(mw, mh)| mw <= usable.width && mh <= usable.height)
+    );
 }

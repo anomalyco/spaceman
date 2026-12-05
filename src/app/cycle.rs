@@ -123,21 +123,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Parking is durable before workspace ownership. A crash between those
         // writes must not strand an unowned window behind an otherwise valid state.
         // Hidden scratchpad windows are unowned on purpose until summoned.
-        let unowned = self
-            .parked
-            .keys()
-            .filter(|window| {
-                self.workspaces.workspace_of_any(window).is_none()
-                    && !self.workspaces.scratchpad().contains(window)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let pending = self.restore_windows(unowned);
-        if pending > 0 {
-            return Err(format!(
-                "Recovery pending for {pending} unowned parked window(s)"
-            ));
-        }
+        failed += self.recover_unowned_parked()?;
         let visible = self.visible_workspaces(&outputs);
         let frontmost = self.backend.frontmost_application();
         let focused = self.backend.focused_window();
@@ -274,11 +260,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if cancelled.load(Ordering::Acquire) {
             return Err("workspace operation cancelled".into());
         }
-        let observation = self
+        let mut observation = self
             .backend
             .snapshot_unless_cancelled(0, &outputs, cancelled)
             .map_err(|error| format!("Observation error: {error}"))?
             .ok_or("workspace operation cancelled")?;
+        if self.recover_observed_unowned_parked(&observation)? {
+            observation = self
+                .backend
+                .snapshot_unless_cancelled(0, &outputs, cancelled)
+                .map_err(|error| format!("Observation error: {error}"))?
+                .ok_or("workspace operation cancelled")?;
+            if self.has_observed_unowned_parked(&observation) {
+                return Err("Recovery pending for observed unowned parked window(s)".into());
+            }
+        }
         let mut affinity_policy = self.freeze_window_affinities(
             &observation,
             &visible,

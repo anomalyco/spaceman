@@ -263,11 +263,19 @@ pub fn parked_frame_clear_of(
                     .any(|screen| screen.contains_center(*frame) || screen.contains_center(*held))
         })
         .min_by_key(|(_, _, rank)| *rank)
-        .map_or(
-            Rect {
-                x: output.x + output.width,
-                y: output.y,
-                ..window
+        .map_or_else(
+            || {
+                let outer_right = std::iter::once(&output)
+                    .chain(displays)
+                    .chain(screens)
+                    .map(|screen| screen.x + screen.width)
+                    .max()
+                    .unwrap_or(output.x + output.width);
+                Rect {
+                    x: outer_right,
+                    y: output.y,
+                    ..window
+                }
             },
             |(frame, _, _)| frame,
         )

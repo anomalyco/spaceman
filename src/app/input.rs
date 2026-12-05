@@ -205,6 +205,17 @@ impl InputQueue {
             .any(|input| matches!(input, QueuedInput::Gesture(_)))
     }
 
+    pub(super) fn has_window_overlay_snapshot(&self) -> bool {
+        self.0.iter().any(|input| {
+            matches!(
+                input,
+                QueuedInput::Action(WorkerAction::WindowOverlay(
+                    super::WindowOverlayCommand::Snapshot
+                ))
+            )
+        })
+    }
+
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
