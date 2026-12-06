@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     ptr::NonNull,
     sync::{LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use objc2::rc::autoreleasepool;
@@ -26,8 +27,9 @@ mod focus;
 mod frame;
 
 pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
-    with_managed_window_result(id, |window| {
-        window_frame(window).ok_or(WindowAccessError::Unavailable)
+    with_managed_window_attempt(id, |window| {
+        let started = Instant::now();
+        window_frame(window).ok_or_else(|| Attempt::failed_read(started))
     })
 }
 mod managed;
@@ -136,6 +138,67 @@ fn interpret_ax_title(
     }
 }
 
+/// How long a failed Accessibility call must have waited before the failure
+/// counts as its app not answering: most of the 0.5 s messaging timeout. A
+/// quick failure is an answer and keeps every fallback.
+const UNANSWERED_AFTER: Duration = Duration::from_millis(350);
+
+/// Why an operation on a window failed. `Unanswered`: the app sat out the
+/// messaging timeout, so asking it again (another readback, its `AXWindows`)
+/// would only wait out the same timeout once more (#899).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Attempt {
+    Gone,
+    Unavailable,
+    Unanswered,
+}
+
+impl Attempt {
+    /// A read that returned nothing after `started`.
+    fn failed_read(started: Instant) -> Self {
+        if started.elapsed() >= UNANSWERED_AFTER {
+            Self::Unanswered
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+impl From<WindowAccessError> for Attempt {
+    fn from(error: WindowAccessError) -> Self {
+        match error {
+            WindowAccessError::Gone => Self::Gone,
+            WindowAccessError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<Attempt> for WindowAccessError {
+    fn from(attempt: Attempt) -> Self {
+        match attempt {
+            Attempt::Gone => Self::Gone,
+            Attempt::Unavailable | Attempt::Unanswered => Self::Unavailable,
+        }
+    }
+}
+
+/// Whether `result`, returned after `started`, is an app sitting out the
+/// messaging timeout rather than an answer.
+fn unanswered(result: AXError, started: Instant) -> bool {
+    result == AXError::CannotComplete && started.elapsed() >= UNANSWERED_AFTER
+}
+
+/// What a write did. `Read` carries the frame it already read after its last
+/// write, so the confirmation does not read it again; `Unanswered` means the
+/// app sat out one of its calls (each timed on its own), so nothing more is
+/// asked of it. Writes are always sent: one an app sits out still lands, in
+/// order, once it answers (#722), and recovery favors restoration.
+enum Write {
+    Sent(AXError),
+    Read(AXError, Option<Rect>),
+    Unanswered,
+}
+
 pub fn set_position_only(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
     write_position(id, target, position_matches)
 }
@@ -143,23 +206,38 @@ pub fn set_position_only(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
 /// Move a parked window back to its recovery frame `target`: position first,
 /// then the recorded size if an app changed it while parked. The size write is
 /// best effort (apps may clamp it); arrival is confirmed by position alone.
+/// An app that sits out the first write is asked nothing more (#899).
 pub fn set_restore_frame(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
     write_window(
         id,
         target,
         |window| {
+            let started = Instant::now();
             let result = set_position(window, target);
-            if window_frame(window).is_some_and(|actual| {
-                actual.width != target.width || actual.height != target.height
-            }) {
-                let _: AXError = set_size(window, target);
-                if window_frame(window)
-                    .is_some_and(|actual| !actual.position_approximately_equals(target, 1))
-                {
-                    return set_position(window, target);
-                }
+            if unanswered(result, started) {
+                return Write::Unanswered;
             }
-            result
+            let started = Instant::now();
+            let Some(actual) = window_frame(window) else {
+                return if Attempt::failed_read(started) == Attempt::Unanswered {
+                    Write::Unanswered
+                } else {
+                    Write::Sent(result)
+                };
+            };
+            if actual.width == target.width && actual.height == target.height {
+                return Write::Read(result, Some(actual));
+            }
+            let _: AXError = set_size(window, target);
+            let started = Instant::now();
+            match window_frame(window) {
+                Some(actual) if !actual.position_approximately_equals(target, 1) => {
+                    send_position(window, target)
+                }
+                Some(actual) => Write::Read(result, Some(actual)),
+                None if Attempt::failed_read(started) == Attempt::Unanswered => Write::Unanswered,
+                None => Write::Sent(result),
+            }
         },
         position_matches,
     )
@@ -179,23 +257,45 @@ fn write_position(
     target: Rect,
     confirmed: impl Fn(Rect, Rect) -> bool,
 ) -> ApplyOutcome {
-    write_window(id, target, |window| set_position(window, target), confirmed)
+    write_window(id, target, |window| send_position(window, target), confirmed)
 }
 
+/// One position write, timed on its own.
+fn send_position(window: &AXUIElement, target: Rect) -> Write {
+    let started = Instant::now();
+    let result = set_position(window, target);
+    if unanswered(result, started) {
+        Write::Unanswered
+    } else {
+        Write::Sent(result)
+    }
+}
+
+/// Write to `id` with window animations off, then confirm the frame it reads
+/// back. An app that sits out the messaging timeout is not read back nor
+/// looked up again: either would only wait out the same timeout (#899).
 fn write_window(
     id: &PhysicalWindowId,
     target: Rect,
-    write: impl Fn(&AXUIElement) -> AXError,
+    write: impl Fn(&AXUIElement) -> Write,
     confirmed: impl Fn(Rect, Rect) -> bool,
 ) -> ApplyOutcome {
-    match with_managed_window_result(id, |window| {
-        let result = without_window_animations(&id.app, || write(window));
-        if window_frame(window).is_some_and(|actual| confirmed(actual, target)) {
+    match with_managed_window_attempt(id, |window| {
+        let application = application_element(id.app.pid);
+        let animations = WindowAnimationGuard::new(&id.app, &application);
+        let written = write(window);
+        drop(animations);
+        let (result, actual) = match written {
+            Write::Unanswered => return Err(Attempt::Unanswered),
+            Write::Sent(result) => (result, window_frame(window)),
+            Write::Read(result, actual) => (result, actual),
+        };
+        if actual.is_some_and(|actual| confirmed(actual, target)) {
             Ok(())
         } else if matches!(result, AXError::InvalidUIElement) {
-            Err(WindowAccessError::Gone)
+            Err(Attempt::Gone)
         } else {
-            Err(WindowAccessError::Unavailable)
+            Err(Attempt::Unavailable)
         }
     }) {
         Ok(()) => ApplyOutcome::Applied,
@@ -317,12 +417,6 @@ fn apply_window(
     None
 }
 
-fn without_window_animations<T>(app: &AppInstanceId, operation: impl FnOnce() -> T) -> T {
-    let application = application_element(app.pid);
-    let _animations = WindowAnimationGuard::new(app, &application);
-    operation()
-}
-
 /// Apps that answered `AXEnhancedUserInterface` with `AttributeUnsupported`,
 /// as the presenter keeps them: asking again on every layout pass is a wasted
 /// round trip (#797). Plain app IDs shared by the apply lanes, never a handle.
@@ -415,14 +509,27 @@ fn with_managed_window_result<T>(
     id: &PhysicalWindowId,
     mut operation: impl FnMut(&AXUIElement) -> Result<T, WindowAccessError>,
 ) -> Result<T, WindowAccessError> {
+    with_managed_window_attempt(id, |window| operation(window).map_err(Attempt::from))
+}
+
+fn with_managed_window_attempt<T>(
+    id: &PhysicalWindowId,
+    mut operation: impl FnMut(&AXUIElement) -> Result<T, Attempt>,
+) -> Result<T, WindowAccessError> {
     let cached = MANAGED_WINDOWS.with(|windows| windows.borrow().get(id).cloned());
-    if let Some(window) = &cached
-        && let Ok(value) = operation(window)
-    {
-        return Ok(value);
+    if let Some(window) = &cached {
+        match operation(window) {
+            Ok(value) => return Ok(value),
+            // The app sat out the timeout on its cached handle; its
+            // `AXWindows` would too, and an app that does not answer keeps
+            // that handle anyway (#722, #899).
+            Err(Attempt::Unanswered) => return Err(WindowAccessError::Unavailable),
+            Err(Attempt::Gone | Attempt::Unavailable) => {}
+        }
     }
     // Resolve the window afresh once before reporting it unavailable or gone.
-    let (lookup, result) = resolve_managed_window(id, &mut operation);
+    let mut access = |window: &AXUIElement| operation(window).map_err(WindowAccessError::from);
+    let (lookup, result) = resolve_managed_window(id, &mut access);
     if cached.is_some() && !keeps_failed_handle(lookup) && result.is_err() {
         evict_managed_window(id);
     }

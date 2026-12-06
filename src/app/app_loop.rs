@@ -98,6 +98,9 @@ pub struct MainThreadAgent {
     latest_focus_cues: UiFocusCues,
     published_focus_cues: UiFocusCues,
     worker_gesture_in_flight: bool,
+    /// The workspace a queued switch in flight goes to, so a failed switch
+    /// drops the presses queued behind it for the same workspace (#899).
+    switch_in_flight: Option<WorkspaceId>,
     command_tab: command_tab::CommandTab,
     swipe_scrub: bool,
     active_scrub: Option<scrub::ActiveScrub>,
@@ -241,6 +244,7 @@ impl MainThreadAgent {
             latest_focus_cues: UiFocusCues::default(),
             published_focus_cues: UiFocusCues::default(),
             worker_gesture_in_flight: false,
+            switch_in_flight: None,
             command_tab: command_tab::CommandTab::new(settings.labs.command_tab),
             swipe_scrub: settings.labs.swipe_scrub,
             active_scrub: None,
@@ -337,6 +341,7 @@ impl MainThreadAgent {
                     self.pending_inputs.clear();
                     self.gesture_tracker.clear();
                     self.worker_gesture_in_flight = false;
+                    self.switch_in_flight = None;
                     self.reset_window_overlay();
                     self.set_drag_outline(None);
                     self.clear_focus_cues();
@@ -369,6 +374,7 @@ impl MainThreadAgent {
                 } if self.automatic => {
                     self.worker.finish_command();
                     self.worker_gesture_in_flight = false;
+                    let switch = self.switch_in_flight.take();
                     self.cancelled.store(false, Ordering::Release);
                     self.latest_focus_cues = *focus_cues;
                     if self.bridge.sync_switcher_result(
@@ -384,6 +390,14 @@ impl MainThreadAgent {
                         && self.last_error.as_ref() != Some(error)
                     {
                         log_event!("worker error: {error}");
+                    }
+                    if let (Err(WorkerError::Message(_)), Some(workspace)) = (&result, switch) {
+                        let dropped = self.pending_inputs.drop_switches_to(workspace);
+                        if dropped > 0 {
+                            log_event!(
+                                "switch to workspace {workspace} failed; dropped {dropped} queued switches to it"
+                            );
+                        }
                     }
                     let keep_shortcuts = self.is_shortcuts_not_applied_error();
                     let status_text = worker_status_update(
@@ -442,6 +456,7 @@ impl MainThreadAgent {
                 WorkerResult::Status { result, .. } => {
                     self.worker.finish_command();
                     self.worker_gesture_in_flight = false;
+                    self.switch_in_flight = None;
                     self.set_drag_outline(None);
                     self.clear_focus_cues();
                     if let Err(error) = result
