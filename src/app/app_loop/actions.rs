@@ -13,6 +13,7 @@ impl MainThreadAgent {
     pub(super) fn start_automatic(&mut self, manual: bool) {
         if self.worker.is_gone() {
             self.awaiting_accessibility = false;
+            let _ = self.setup.take_pending_manual_start();
             self.ui_dirty = true;
             status_item::set_status("Paused · worker unavailable");
             return;
@@ -20,12 +21,14 @@ impl MainThreadAgent {
         let trusted = macos::accessibility_trusted();
         self.accessibility = trusted;
         if !trusted {
+            self.setup.note_pending_manual_start(manual);
             self.awaiting_accessibility = true;
             self.last_error = Some(permission_guide::required_error());
             self.ui_dirty = true;
             status_item::set_status(&permission_guide::paused_status());
             return;
         }
+        let manual = self.setup.consume_manual_start(manual);
         self.awaiting_accessibility = false;
         let topology = self
             .pause_on_builtin_display
@@ -119,14 +122,17 @@ impl MainThreadAgent {
                 }
                 Action::ResumeAutomatic => {}
                 Action::Ui(UiAction::FinishSetup) => {
+                    let manual = self.startup_tiling.paused_after_skip();
                     self.startup_tiling.setup_finished();
+                    crate::config::clear_paused_after_skip();
                     if !self.automatic {
                         if self.worker.is_restoring_or_pending() {
-                            // The normal gate starts tiling once restoration ends.
+                            // The normal gate starts tiling once restoration ends; leave any
+                            // staged arrangement intact when finishing `Try it` mid-restore.
+                            self.setup.note_pending_manual_start(manual);
                             self.awaiting_accessibility = true;
-                            self.ui_dirty = true;
                         } else {
-                            self.start_automatic(false);
+                            self.start_automatic(manual);
                         }
                     }
                     self.ui_dirty = true;

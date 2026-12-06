@@ -77,6 +77,7 @@ pub struct Ui {
     /// The Desk Switcher's Playground stage.
     pub switcher_preview: Option<switcher::SwitcherPreview>,
     frame_remembered: bool,
+    undo_seq: u64,
     pub tour: Option<onboarding::Tour>,
     pub drag: Option<map::Drag>,
     pub menu: Option<Menu>,
@@ -134,6 +135,7 @@ impl Ui {
             overlay_preview: None,
             switcher_preview: None,
             frame_remembered: false,
+            undo_seq: 0,
             tour: None,
             drag: None,
             menu: None,
@@ -189,26 +191,23 @@ impl Ui {
     }
 
     pub fn start_tour(&mut self) {
-        self.sheet = None;
-        self.menu = None;
-        self.drag = None;
+        (self.sheet, self.menu, self.drag) = (None, None, None);
         self.flush_pending_reload();
-        // Re-running setup from Settings replaces a first-run tour, and that
-        // tour's hold on automatic tiling ends with it.
         if self.tour.as_ref().is_some_and(|tour| !tour.flow.manual()) {
-            onboarding::dismiss(self);
+            onboarding::sync_now(self);
+        } else if !self.fixture && spaceman::config::paused_after_skip() {
+            self.tour = Some(onboarding::Tour::resume_arrange(self));
+            onboarding::sync_now(self);
+        } else {
+            self.tour = Some(onboarding::Tour::manual(self));
         }
-        self.tour = Some(onboarding::Tour::manual(self));
     }
 
     /// Opens the Arrange preview board when resuming from a post-skip pause, keeping any
     /// already-open non-manual Arrange preview intact so tile edits are preserved.
     pub fn open_arrange_preview(&mut self) {
-        self.sheet = None;
-        self.menu = None;
-        self.drag = None;
-        self.hud_preview = None;
-        self.overlay_preview = None;
+        (self.sheet, self.menu, self.drag) = (None, None, None);
+        (self.hud_preview, self.overlay_preview) = (None, None);
         self.switcher_preview = None;
         self.flush_pending_reload();
         let keep_existing = self.tour.as_ref().is_some_and(|tour| {
@@ -271,8 +270,10 @@ impl Ui {
     }
 
     /// Pauses tiling and puts every window back where it was before the arrangement.
-    pub fn undo_arrangement(&self) {
+    pub fn undo_arrangement(&mut self) -> u64 {
+        self.undo_seq = self.undo_seq.wrapping_add(1);
         self.send_action(UiAction::UndoArrangement);
+        self.undo_seq
     }
 
     /// Restores every window, then quits Spaceman.
@@ -513,7 +514,8 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
         return changed;
     };
     let news = bridge.take_news();
-    if let Some(snapshot) = news.snapshot {
+    if let Some(mut snapshot) = news.snapshot {
+        onboarding::filter_agent_snapshot(ui, &mut snapshot);
         if let Some(driver) = &ui.hud_driver {
             driver.set_enabled(snapshot.hud);
         }
@@ -623,8 +625,8 @@ fn on_close(ui: &mut Ui, _tx: &mut Tx) {
     ui.menu = None;
     ui.sheet = None;
     ui.flush_pending_reload();
-    // Closing the setup window dismisses the tour. A first-run tour that never reached
-    // Arrange & start leaves the windows where they are, paused (`onboarding::finish`).
+    // Closing the setup window dismisses the tour. A first-run tour closed before
+    // Arrange & start or Skip leaves the windows where they are, paused (`onboarding::finish`).
     onboarding::dismiss(ui);
     if let Some(window) = &ui.window {
         window.set_dock_icon(false);

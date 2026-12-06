@@ -484,21 +484,29 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 failed += 1;
             }
-            if self.request_focus(&window, [reported]) {
-                if !is_floating && self.workspaces.deck(target).is_monocle() {
-                    self.workspaces.remember_focus(target, &window);
+            if !self.backend.confirms_set_aside(&window) {
+                if self.request_focus(&window, [reported]) {
+                    if !is_floating && self.workspaces.deck(target).is_monocle() {
+                        self.workspaces.remember_focus(target, &window);
+                    }
+                    // Focus followed the window to the workspace on screen
+                    // elsewhere; Option+Tab goes back to where it came from.
+                    self.record_focused_workspace(target);
+                    let frame = self.focus_window_frame(&window, target, target_output);
+                    let target_display_id = outputs
+                        .resolve(self.workspaces.assignment(target))
+                        .id
+                        .as_str();
+                    self.follow_pointer_to(
+                        origin,
+                        target_display_id,
+                        target_output,
+                        frame,
+                        &outputs,
+                    );
+                } else {
+                    log_event!("move focus follow failed for {:?}", window);
                 }
-                // Focus followed the window to the workspace on screen
-                // elsewhere; Option+Tab goes back to where it came from.
-                self.record_focused_workspace(target);
-                let frame = self.focus_window_frame(&window, target, target_output);
-                let target_display_id = outputs
-                    .resolve(self.workspaces.assignment(target))
-                    .id
-                    .as_str();
-                self.follow_pointer_to(origin, target_display_id, target_output, frame, &outputs);
-            } else {
-                log_event!("move focus follow failed for {:?}", window);
             }
         }
         self.persist_workspace_state_if_changed()?;

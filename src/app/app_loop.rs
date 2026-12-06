@@ -16,7 +16,7 @@ mod probe;
 mod publish;
 mod restart;
 mod scrub;
-mod setup;
+pub(in crate::app) mod setup;
 mod status_text;
 mod swipes;
 mod window_overlay;
@@ -505,6 +505,7 @@ impl MainThreadAgent {
                 WorkerResult::Restored { failed: 0, .. } => {
                     self.worker.finish_restore();
                     status_item::set_status(self.paused_status());
+                    self.ui_dirty = true;
                 }
                 WorkerResult::Inventory(inventory) => {
                     self.worker.finish_command();
@@ -603,6 +604,7 @@ impl MainThreadAgent {
         self.sync_swipe_monitor();
         self.sync_option_click_guard();
         self.pending_automatic_start = false;
+        let _ = self.setup.take_pending_manual_start();
         self.builtin_display.clear_auto_pause();
         self.cancelled.store(true, Ordering::Release);
         self.release_hotkeys();

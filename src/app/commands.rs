@@ -278,7 +278,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         backward: bool,
     ) -> Result<CycleStatus, WorkerError> {
         let (focused, workspace) = self.focused_cycle_workspace(&outputs, cancelled)?;
-        let windows = self.workspaces.windows(workspace);
+        let windows = self.shown_focus_candidates(workspace);
         let len = windows.len();
         let target = match windows.iter().position(|window| window == &focused) {
             Some(_) if len < 2 => return Ok(self.status(0, &outputs)),

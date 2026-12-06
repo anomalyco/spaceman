@@ -145,13 +145,15 @@ impl MainThreadAgent {
             match self.startup_tiling.accessibility_granted() {
                 TilingStart::Now => {
                     self.awaiting_accessibility = false;
-                    self.start_automatic(false);
+                    let manual = self.setup.take_pending_manual_start();
+                    self.start_automatic(manual);
                 }
                 TilingStart::AfterSetup => {
                     status_item::set_status("Setup in progress · tiling starts when you finish");
                 }
                 TilingStart::PausedAfterSkip => {
                     self.awaiting_accessibility = false;
+                    let _ = self.setup.take_pending_manual_start();
                     status_item::set_status(self.paused_status());
                 }
             }
@@ -198,6 +200,7 @@ impl MainThreadAgent {
                     .filter(|workspace| workspace.letter().is_some())
                     .collect(),
             ),
+            undo_ack: self.setup.undo_ack(),
         }
     }
 }
