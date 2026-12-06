@@ -228,6 +228,15 @@ pub fn onto_displays(frame: Rect, displays: &[Rect], fallback: Rect) -> Rect {
     }
 }
 
+/// Places `frame` centered inside `output`, keeping its top-left on screen when `frame` is
+/// larger than `output`.
+#[must_use]
+pub fn center_on(frame: Rect, output: Rect) -> Rect {
+    let x = output.x + ((output.width - frame.width) / 2).max(0);
+    let y = output.y + ((output.height - frame.height) / 2).max(0);
+    onto_displays(Rect { x, y, ..frame }, &[], output)
+}
+
 /// Whether a window at `actual` sits where parking it at `target` leaves it.
 /// macOS keeps a window's title bar on screen, so it may hold the window above
 /// the requested bottom corner; the horizontal position is what hides it.
@@ -698,5 +707,62 @@ mod tests {
             height: 700,
         };
         assert_eq!(display_for_frame(mostly_right, &displays, 1), Some(right));
+    }
+
+    #[test]
+    fn center_on_centers_normally_on_offset_displays_and_clamps_oversized_frames() {
+        let main = Rect {
+            x: 0,
+            y: 25,
+            width: 1440,
+            height: 875,
+        };
+        let dialog = Rect {
+            x: 2999,
+            y: 2039,
+            width: 400,
+            height: 200,
+        };
+        assert_eq!(
+            center_on(dialog, main),
+            Rect {
+                x: 520,
+                y: 362,
+                width: 400,
+                height: 200,
+            }
+        );
+
+        let left_display = Rect {
+            x: -1440,
+            y: 0,
+            width: 1440,
+            height: 900,
+        };
+        assert_eq!(
+            center_on(dialog, left_display),
+            Rect {
+                x: -920,
+                y: 350,
+                width: 400,
+                height: 200,
+            }
+        );
+
+        let oversized = Rect {
+            x: 4000,
+            y: 3000,
+            width: 3000,
+            height: 2000,
+        };
+        assert_eq!(
+            center_on(oversized, main),
+            Rect {
+                x: 0,
+                y: 25,
+                width: 3000,
+                height: 2000,
+            }
+        );
     }
 }

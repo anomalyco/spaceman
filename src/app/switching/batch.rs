@@ -209,4 +209,47 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         self.persist_removals_or_rollback(unmoved);
     }
+
+    /// Undo a partially applied switch: bring the outgoing windows back and
+    /// hide any incoming windows that were already revealed.
+    pub(super) fn rollback_switch(
+        &mut self,
+        parked_outgoing: Vec<crate::PhysicalWindowId>,
+        revealed: &[crate::PhysicalWindowId],
+        incoming_originals: &HashMap<crate::PhysicalWindowId, crate::Rect>,
+        output: crate::Rect,
+        outputs: &macos::DisplayOutputs,
+    ) {
+        self.guard_reported_focus();
+        let _: usize = self.restore_windows(parked_outgoing);
+        for window in revealed {
+            if let Some(&original) = incoming_originals.get(window)
+                && !self.mark_parked(window.clone(), original)
+            {
+                log_event!("rollback mark_parked failed for {:?}", window);
+            }
+            // A pending restore may land after rollback. Supersede that write
+            // even when its recovery entry has not yet been retired.
+            let outcome = self.park_window_without_dialog_capture(window, output, outputs);
+            if !matches!(outcome, macos::ApplyOutcome::Applied) {
+                log_event!("rollback park: {:?} ({:?})", window, outcome);
+            }
+            if !matches!(
+                outcome,
+                macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
+            ) {
+                // An app that is not answering cannot be read, so the park
+                // above was never sent, while the restore written on the
+                // window's cached handle still lands once the app answers.
+                // Send a park on that handle from the recovery frame; it
+                // lands right behind the restore (#722).
+                let _: macos::ApplyOutcome = self.park_from_recovery(window, output, outputs);
+            }
+            // Spaceman revealed this window itself and issued its park. Even
+            // when that write could not land (mid Space slide), seeing it on
+            // screen right after is not the app or the user summoning it, so it
+            // settles like any park and heal leaves it alone (#329).
+            self.parked.park_issued(window, self.backend.now());
+        }
+    }
 }

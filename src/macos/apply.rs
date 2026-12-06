@@ -17,14 +17,74 @@ use crate::{AppInstanceId, PhysicalWindowId, Placement, Rect, Settings};
 use super::{
     WindowObservation, application_bundle_id,
     ax::{
-        application_element, attribute, cf_array_items, onscreen_windows, optional_bool_attribute,
-        physical_window_id, set_attribute, set_ax_timeout, set_position, set_size, window_frame,
+        application_element, attribute, cf_array_items, modal_window_server_entry,
+        onscreen_windows, optional_bool_attribute, physical_window_id, set_attribute,
+        set_ax_timeout, set_position, set_size, window_frame,
     },
-    mouse_down, observe_window, process_incarnation_matches, running_application,
+    mouse_down,
+    observe::{is_rescuable_window_element, is_transient_ax_error},
+    observe_window, process_incarnation_matches, running_application,
 };
 
 mod focus;
 mod frame;
+
+/// Whether `id` is a live, visible-alpha, non-minimized, non-fullscreen, movable,
+/// non-ignored `AXWindow` freshly resolved via its app's `AXWindows` (never stale cache).
+/// Returns `Err(WindowAccessError::Unavailable)` when the app did not answer Accessibility.
+pub fn is_rescuable_offscreen_window(id: &PhysicalWindowId) -> Result<bool, WindowAccessError> {
+    autoreleasepool(|_| {
+        let Some((_, layer)) = modal_window_server_entry(id) else {
+            return Ok(false);
+        };
+        let Some(application) = running_application(&id.app) else {
+            return Ok(false);
+        };
+        if application.isHidden() {
+            return Ok(false);
+        }
+        let accessory = application.activationPolicy() == NSApplicationActivationPolicy::Accessory;
+        let bundle_id = application_bundle_id(&application);
+        let app_element = application_element(id.app.pid);
+        let focused_started = Instant::now();
+        let mut focused_transient_error = false;
+        match attribute::<AXUIElement>(&app_element, "AXFocusedWindow") {
+            Ok(focused) => {
+                set_ax_timeout(&focused);
+                if physical_window_id(&id.app, &focused).as_ref() == Some(id) {
+                    return is_rescuable_window_element(&bundle_id, accessory, layer, &focused)
+                        .map_err(|_| WindowAccessError::Unavailable);
+                }
+            }
+            Err(AXError::APIDisabled) => return Err(WindowAccessError::Unavailable),
+            Err(error) if unanswered(error, focused_started) => {
+                return Err(WindowAccessError::Unavailable);
+            }
+            Err(error) if is_transient_ax_error(error) => {
+                focused_transient_error = true;
+            }
+            Err(_) => {}
+        }
+        let windows = match attribute::<CFArray>(&app_element, "AXWindows") {
+            Ok(windows) => windows,
+            Err(error) if is_transient_ax_error(error) || focused_transient_error => {
+                return Err(WindowAccessError::Unavailable);
+            }
+            Err(_) => return Ok(false),
+        };
+        for window in cf_array_items::<AXUIElement>(&windows) {
+            set_ax_timeout(window);
+            if physical_window_id(&id.app, window).as_ref() == Some(id) {
+                return is_rescuable_window_element(&bundle_id, accessory, layer, window)
+                    .map_err(|_| WindowAccessError::Unavailable);
+            }
+        }
+        if focused_transient_error {
+            return Err(WindowAccessError::Unavailable);
+        }
+        Ok(false)
+    })
+}
 
 pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
     with_managed_window_attempt(id, |window| {
@@ -257,7 +317,12 @@ fn write_position(
     target: Rect,
     confirmed: impl Fn(Rect, Rect) -> bool,
 ) -> ApplyOutcome {
-    write_window(id, target, |window| send_position(window, target), confirmed)
+    write_window(
+        id,
+        target,
+        |window| send_position(window, target),
+        confirmed,
+    )
 }
 
 /// One position write, timed on its own.
@@ -396,6 +461,7 @@ fn apply_window(
             observe_window(
                 id.clone(),
                 &bundle_id,
+                false,
                 accessory,
                 window,
                 onscreen.get(&id.app.pid)?,
@@ -545,27 +611,56 @@ fn resolve_managed_window<T>(
         return (WindowLookup::Missing, Err(WindowAccessError::Gone));
     }
     let app = application_element(id.app.pid);
-    let windows = match attribute::<CFArray>(&app, "AXWindows") {
-        Ok(windows) => windows,
+    match attribute::<CFArray>(&app, "AXWindows") {
+        Ok(windows) => {
+            for window in cf_array_items::<AXUIElement>(&windows) {
+                set_ax_timeout(window);
+                if physical_window_id(&id.app, window).as_ref() == Some(id) {
+                    let result = operation(window);
+                    if result.is_ok() {
+                        cache_managed_window(id, window);
+                    }
+                    return (WindowLookup::Found, result);
+                }
+            }
+        }
         Err(AXError::InvalidUIElement) => {
             return (WindowLookup::Missing, Err(WindowAccessError::Gone));
         }
+        Err(AXError::NoValue | AXError::AttributeUnsupported) => {}
         Err(_) => {
             return (
                 WindowLookup::Unanswered,
                 Err(WindowAccessError::Unavailable),
             );
         }
-    };
-    for window in cf_array_items::<AXUIElement>(&windows) {
-        set_ax_timeout(window);
-        if physical_window_id(&id.app, window).as_ref() == Some(id) {
-            let result = operation(window);
-            if result.is_ok() {
-                cache_managed_window(id, window);
+    }
+    // Modal panels (e.g. AppKit `runModalForWindow:`) can appear in `AXFocusedWindow`
+    // while omitted from `AXWindows`. Only treat a transient error as `Unanswered` if AX is
+    // disabled, the probe sat out the timeout, or WindowServer still lists `id`.
+    let focused_started = Instant::now();
+    match attribute::<AXUIElement>(&app, "AXFocusedWindow") {
+        Ok(focused) => {
+            set_ax_timeout(&focused);
+            if physical_window_id(&id.app, &focused).as_ref() == Some(id) {
+                let result = operation(&focused);
+                if result.is_ok() {
+                    cache_managed_window(id, &focused);
+                }
+                return (WindowLookup::Found, result);
             }
-            return (WindowLookup::Found, result);
         }
+        Err(error)
+            if error == AXError::APIDisabled
+                || unanswered(error, focused_started)
+                || (is_transient_ax_error(error) && modal_window_server_entry(id).is_some()) =>
+        {
+            return (
+                WindowLookup::Unanswered,
+                Err(WindowAccessError::Unavailable),
+            );
+        }
+        Err(_) => {}
     }
     (WindowLookup::Missing, Err(WindowAccessError::Gone))
 }

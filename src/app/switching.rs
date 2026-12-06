@@ -13,6 +13,7 @@ use super::commands::{CommandOrigin, WorkspaceFocusOutcome};
 
 mod batch;
 mod launch;
+pub(in crate::app) use launch::CachedServerFrames;
 mod moves;
 mod repeat;
 mod steps;
@@ -33,12 +34,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
-        self.switch_with(
+        self.switch_impl(
             workspace,
             outputs,
             cancelled,
             RepeatSwitch::KeepFocus,
             CommandOrigin::Direct,
+            None,
         )
     }
 
@@ -49,6 +51,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         cancelled: &AtomicBool,
         repeat: RepeatSwitch,
         origin: CommandOrigin,
+    ) -> Result<CycleStatus, WorkerError> {
+        self.switch_impl(workspace, outputs, cancelled, repeat, origin, None)
+    }
+
+    pub(super) fn switch_impl(
+        &mut self,
+        workspace: WorkspaceId,
+        outputs: macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+        repeat: RepeatSwitch,
+        origin: CommandOrigin,
+        offscreen_modal: Option<crate::PhysicalWindowId>,
     ) -> Result<CycleStatus, WorkerError> {
         let selector = self.ensure_managed_workspace(workspace)?;
         let output = output_for(&self.workspaces, workspace, &outputs);
@@ -164,6 +178,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .map(|frame| (window.clone(), frame))
             })
             .collect();
+        // Capture departing child dialogs before revealing incoming windows so a failed
+        // switch rollback keeps incoming `parked_app_dialogs` intact and newly revealed
+        // incoming dialogs are never attributed to outgoing siblings.
+        let departing_dialogs =
+            self.capture_departing_app_dialogs(&outgoing, output, Some(previous), &outputs);
         // One window-server read and one persist for every restore (#628).
         let reveal = self.restore_incoming(&incoming, cancelled);
         for window in &reveal.gone {
@@ -179,24 +198,40 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err(WorkerError::Cancelled);
             }
             Some(BatchStop::Window(window, outcome)) => {
-                log_event!(
-                    "switch rollback: could not restore {:?} ({:?})",
-                    window,
-                    outcome
-                );
+                log_event!("switch rollback: could not restore {window:?} ({outcome:?})");
                 self.rollback_switch(Vec::new(), &restored, &incoming_originals, output, &outputs);
-                return Err(format!(
-                    "Workspace {} could not restore all of its windows",
-                    workspace
-                )
-                .into());
+                let blockers = (outcome == macos::ApplyOutcome::Unavailable).then_some(window);
+                self.rescue_blocking_modals(
+                    blockers.as_slice(),
+                    None,
+                    &[],
+                    offscreen_modal.as_ref(),
+                    output,
+                    &outputs,
+                );
+                return Err(
+                    format!("Workspace {workspace} could not restore all of its windows").into(),
+                );
             }
         }
         if !self.wait_for_reveal(&incoming, cancelled) {
+            let pending: Vec<_> = incoming
+                .iter()
+                .filter(|w| self.parked.contains_key(w))
+                .cloned()
+                .collect();
             self.rollback_switch(Vec::new(), &restored, &incoming_originals, output, &outputs);
             if cancelled.load(Ordering::Acquire) {
                 return Err(WorkerError::Cancelled);
             }
+            self.rescue_blocking_modals(
+                &pending,
+                None,
+                &reveal.gone,
+                offscreen_modal.as_ref(),
+                output,
+                &outputs,
+            );
             return Err(format!(
                 "Workspace {workspace} stayed inactive because its windows did not finish restoring"
             )
@@ -210,11 +245,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Err(WorkerError::Cancelled);
         }
         if layout.blocked {
-            log_event!("switch rollback: workspace {} layout blocked", workspace);
+            log_event!("switch rollback: workspace {workspace} layout blocked");
+            let exclude: Vec<_> = reveal
+                .gone
+                .iter()
+                .chain(&set_aside_floats)
+                .cloned()
+                .collect();
             self.rollback_switch(Vec::new(), &incoming, &incoming_originals, output, &outputs);
+            self.rescue_blocking_modals(
+                &layout.unavailable,
+                Some(&incoming),
+                &exclude,
+                offscreen_modal.as_ref(),
+                output,
+                &outputs,
+            );
             return Err(format!(
-                "Workspace {} stayed inactive because its windows could not be laid out",
-                workspace
+                "Workspace {workspace} stayed inactive because its windows could not be laid out"
             )
             .into());
         }
@@ -232,15 +280,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err(WorkerError::Cancelled);
             }
             Some(BatchStop::Window(window, outcome)) => {
-                log_event!(
-                    "switch rollback: could not park {:?} ({:?})",
-                    window,
-                    outcome
-                );
+                log_event!("switch rollback: could not park {window:?} ({outcome:?})");
                 self.rollback_switch(parks.done, &incoming, &incoming_originals, output, &outputs);
+                self.rescue_blocking_modals(
+                    &[],
+                    None,
+                    &[],
+                    offscreen_modal.as_ref(),
+                    output,
+                    &outputs,
+                );
                 return Err(format!(
-                    "Workspace {} stayed active because a window could not be parked",
-                    previous
+                    "Workspace {previous} stayed active because a window could not be parked"
                 )
                 .into());
             }
@@ -258,12 +309,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // during restore is never chosen over a surviving tile (#308).
         let mut live_incoming = self.workspaces.windows(workspace);
         live_incoming.retain(|w| !set_aside_floats.contains(w) && !reveal.unreachable.contains(w));
-        let outcome = self.focus_workspace_entry(
+        self.record_parked_app_dialogs(departing_dialogs, &parks.done);
+        let (rescued_dialogs, rescue_failed) = self.rescue_switch_modals(
+            &parks.done,
+            &restored,
+            &live_incoming,
+            offscreen_modal.as_ref(),
+            output,
+            &outputs,
+        );
+        let outcome = self.focus_after_switch_modals(
             workspace,
             &live_incoming,
+            &restored,
+            &parks.done,
+            offscreen_modal,
+            &rescued_dialogs,
             reported_focused_before,
             frontmost_before,
-            true,
+            &outputs,
         );
         if origin == CommandOrigin::Explicit
             || (origin == CommandOrigin::Direct && !focus_already_in_workspace)
@@ -279,7 +343,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .saturating_duration_since(switch_started)
                 .as_millis()
         );
-        let mut status = self.status(layout.failed, &outputs);
+        let mut status = self.status(layout.failed + rescue_failed, &outputs);
         status.hud = Some(self.hud_for(workspace, UiHudKind::Workspace, Some(previous), &outputs));
         Ok(status)
     }
@@ -519,49 +583,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         };
         // Off-screen windows uncover nothing; they sort first.
         sort_back_to_front(items, &order, window_id);
-    }
-
-    /// Undo a partially applied switch: bring the outgoing windows back and
-    /// hide any incoming windows that were already revealed.
-    fn rollback_switch(
-        &mut self,
-        parked_outgoing: Vec<crate::PhysicalWindowId>,
-        revealed: &[crate::PhysicalWindowId],
-        incoming_originals: &HashMap<crate::PhysicalWindowId, crate::Rect>,
-        output: crate::Rect,
-        outputs: &macos::DisplayOutputs,
-    ) {
-        self.guard_reported_focus();
-        let _: usize = self.restore_windows(parked_outgoing);
-        for window in revealed {
-            if let Some(&original) = incoming_originals.get(window)
-                && !self.mark_parked(window.clone(), original)
-            {
-                log_event!("rollback mark_parked failed for {:?}", window);
-            }
-            // A pending restore may land after rollback. Supersede that write
-            // even when its recovery entry has not yet been retired.
-            let outcome = self.park_window(window, output, outputs);
-            if !matches!(outcome, macos::ApplyOutcome::Applied) {
-                log_event!("rollback park: {:?} ({:?})", window, outcome);
-            }
-            if !matches!(
-                outcome,
-                macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
-            ) {
-                // An app that is not answering cannot be read, so the park
-                // above was never sent, while the restore written on the
-                // window's cached handle still lands once the app answers.
-                // Send a park on that handle from the recovery frame; it
-                // lands right behind the restore (#722).
-                let _: macos::ApplyOutcome = self.park_from_recovery(window, output, outputs);
-            }
-            // Spaceman revealed this window itself and issued its park. Even
-            // when that write could not land (mid Space slide), seeing it on
-            // screen right after is not the app or the user summoning it, so it
-            // settles like any park and heal leaves it alone (#329).
-            self.parked.park_issued(window, self.backend.now());
-        }
     }
 
     /// Global back-and-forth: move focus to the workspace focused before this

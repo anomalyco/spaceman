@@ -97,16 +97,169 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         true
     }
 
+    pub(in crate::app) fn restore_visible(
+        &mut self,
+        visible: &[ResolvedWorkspace],
+        outputs: &macos::DisplayOutputs,
+        already_rescued: &mut HashSet<u32>,
+        cancelled: &AtomicBool,
+        failed: &mut usize,
+    ) {
+        let mut rescue_apps: HashMap<AppInstanceId, crate::Rect> = self
+            .recently_restored_apps
+            .iter()
+            .map(|(app, (display, _))| {
+                (app.clone(), Self::connected_display_for(*display, outputs))
+            })
+            .collect();
+        let mut newly_restored_apps: HashMap<AppInstanceId, crate::Rect> = HashMap::new();
+        if !self.parked.is_empty() {
+            // A window pinned while it was parked (a pin rule reloaded) shows wherever it lives.
+            let windows: Vec<_> = visible
+                .iter()
+                .flat_map(|resolved| self.workspaces.windows(resolved.workspace))
+                .chain(
+                    self.parked
+                        .keys()
+                        .filter(|window| self.workspaces.is_pinned(window))
+                        .cloned(),
+                )
+                .collect();
+            let displays: Vec<_> = outputs.frames().collect();
+            for window in windows {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if !self.parked.contains_key(&window) {
+                    continue;
+                }
+                let now = self.backend.now();
+                let retry_throttled = self.parked.last_write(&window).is_some_and(|attempted_at| {
+                    now.saturating_duration_since(attempted_at) < RESTORE_RETRY_INTERVAL
+                });
+                if let Some(target) = self.parked.summon_destination(&window) {
+                    let summon_display = crate::geometry::display_for_frame(target, &displays, 1)
+                        .unwrap_or_else(|| outputs.main().frame);
+                    let outcome = self.finish_scratchpad_summon(&window, target, retry_throttled);
+                    let confirmed_or_attempted =
+                        !retry_throttled || !self.parked.contains_key(&window);
+                    if confirmed_or_attempted
+                        && !self.inaccessible_since.contains_key(&window)
+                        && !self.backend.confirms_set_aside(&window)
+                        && matches!(
+                            outcome,
+                            macos::ApplyOutcome::Applied | macos::ApplyOutcome::Unavailable
+                        )
+                    {
+                        rescue_apps
+                            .entry(window.app.clone())
+                            .or_insert(summon_display);
+                        newly_restored_apps
+                            .entry(window.app.clone())
+                            .or_insert(summon_display);
+                        self.note_restored_app(window.app.clone(), summon_display);
+                    }
+                    if !matches!(
+                        outcome,
+                        macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
+                    ) {
+                        *failed += 1;
+                    }
+                    continue;
+                }
+                let target_display = self
+                    .recovery_target(&window)
+                    .and_then(|target| crate::geometry::display_for_frame(target, &displays, 1))
+                    .unwrap_or_else(|| outputs.main().frame);
+                // Throttle retries of restores awaiting window-server confirmation
+                // so a slow app is not written to and logged about every cycle.
+                if retry_throttled {
+                    continue;
+                }
+                let outcome = self.restore_window(&window);
+                if !self.backend.confirms_set_aside(&window)
+                    && (matches!(outcome, macos::ApplyOutcome::Applied)
+                        || (matches!(outcome, macos::ApplyOutcome::Unavailable)
+                            && !self.inaccessible_since.contains_key(&window)))
+                {
+                    rescue_apps
+                        .entry(window.app.clone())
+                        .or_insert(target_display);
+                    newly_restored_apps
+                        .entry(window.app.clone())
+                        .or_insert(target_display);
+                    self.note_restored_app(window.app.clone(), target_display);
+                }
+                if !matches!(
+                    outcome,
+                    macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
+                ) {
+                    *failed += 1;
+                }
+            }
+        }
+        if !cancelled.load(Ordering::Acquire) && !rescue_apps.is_empty() {
+            if !newly_restored_apps.is_empty() {
+                self.prune_parked_app_dialogs(Some(outputs));
+                self.clear_departure_guard_for_returning_apps(&newly_restored_apps);
+            }
+            *failed += self.rescue_offscreen_app_windows(&rescue_apps, outputs, already_rescued);
+        }
+    }
+
     pub(in crate::app) fn restore_all(&mut self) -> usize {
+        self.prune_recently_restored_apps();
         let parked: Vec<_> = self.parked.keys().cloned().collect();
-        self.restore_windows(parked)
+        let known_outputs = self.displays.known_outputs().cloned();
+        let mut restored_apps: HashMap<AppInstanceId, crate::Rect> = self
+            .recently_restored_apps
+            .iter()
+            .map(|(app, (display, _))| {
+                let display = known_outputs.as_ref().map_or(*display, |outputs| {
+                    Self::connected_display_for(*display, outputs)
+                });
+                (app.clone(), display)
+            })
+            .collect();
+        let mut candidate_displays: HashMap<crate::PhysicalWindowId, crate::Rect> = HashMap::new();
+        if let Some(outputs) = &known_outputs {
+            let displays: Vec<_> = outputs.frames().collect();
+            for window in &parked {
+                if let Some(target) = self.recovery_target(window) {
+                    let display = crate::geometry::display_for_frame(target, &displays, 1)
+                        .unwrap_or_else(|| outputs.main().frame);
+                    candidate_displays.insert(window.clone(), display);
+                }
+            }
+        }
+        let (mut failed, eligible) = self.restore_windows_reporting(&parked, false);
+        for window in &eligible {
+            if let Some(&display) = candidate_displays.get(window) {
+                restored_apps.entry(window.app.clone()).or_insert(display);
+                self.note_restored_app(window.app.clone(), display);
+            }
+        }
+        if let Some(outputs) = known_outputs
+            && !restored_apps.is_empty()
+        {
+            let mut rescued = HashSet::new();
+            failed += self.rescue_offscreen_app_windows_unconditional(
+                &restored_apps,
+                &outputs,
+                &mut rescued,
+            );
+        }
+        failed
     }
 
     /// Restores parked windows not owned by any workspace or the Scratchpad.
     /// Windows on another macOS Space (tracked in `inaccessible_since`) are
     /// throttled and reported as failed writes rather than wedging every
     /// display, while reachable orphans still block adoption until recovered.
-    pub(in crate::app) fn recover_unowned_parked(&mut self) -> Result<usize, String> {
+    pub(in crate::app) fn recover_unowned_parked(
+        &mut self,
+        already_rescued: &mut HashSet<u32>,
+    ) -> Result<usize, String> {
         let now = self.backend.now();
         let unowned: Vec<_> = self
             .parked
@@ -133,8 +286,35 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             })
             .cloned()
             .collect();
+        let mut rescue_failed = 0usize;
         if !due_unowned.is_empty() {
-            let _ = self.restore_windows(due_unowned);
+            let known_outputs = self.displays.known_outputs().cloned();
+            let mut candidate_displays: HashMap<crate::PhysicalWindowId, crate::Rect> =
+                HashMap::new();
+            if let Some(outputs) = &known_outputs {
+                let displays: Vec<_> = outputs.frames().collect();
+                for window in &due_unowned {
+                    let display = self
+                        .recovery_target(window)
+                        .and_then(|target| crate::geometry::display_for_frame(target, &displays, 1))
+                        .unwrap_or_else(|| outputs.main().frame);
+                    candidate_displays.insert(window.clone(), display);
+                }
+            }
+            let (_, eligible) = self.restore_windows_reporting(&due_unowned, true);
+            if let Some(outputs) = known_outputs {
+                let mut rescue_apps = HashMap::new();
+                for window in &eligible {
+                    if let Some(&display) = candidate_displays.get(window) {
+                        self.note_restored_app(window.app.clone(), display);
+                        rescue_apps.entry(window.app.clone()).or_insert(display);
+                    }
+                }
+                if !rescue_apps.is_empty() {
+                    rescue_failed +=
+                        self.rescue_offscreen_app_windows(&rescue_apps, &outputs, already_rescued);
+                }
+            }
         }
         let mut reachable_pending = 0usize;
         let mut inaccessible_pending = 0usize;
@@ -152,7 +332,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 "Recovery pending for {reachable_pending} unowned parked window(s)"
             ));
         }
-        Ok(inaccessible_pending)
+        Ok(inaccessible_pending + rescue_failed)
     }
 
     fn observed_unowned_parked(
@@ -195,15 +375,43 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(in crate::app) fn recover_observed_unowned_parked(
         &mut self,
         observation: &crate::NativeObservation,
+        already_rescued: &mut HashSet<u32>,
+        failed: &mut usize,
     ) -> Result<bool, String> {
         let observed_orphans = self.observed_unowned_parked(observation);
         if observed_orphans.is_empty() {
             return Ok(false);
         }
+        let known_outputs = self.displays.known_outputs().cloned();
+        let mut candidate_displays: HashMap<crate::PhysicalWindowId, crate::Rect> = HashMap::new();
+        if let Some(outputs) = &known_outputs {
+            let displays: Vec<_> = outputs.frames().collect();
+            for window in &observed_orphans {
+                let display = self
+                    .recovery_target(window)
+                    .and_then(|target| crate::geometry::display_for_frame(target, &displays, 1))
+                    .unwrap_or_else(|| outputs.main().frame);
+                candidate_displays.insert(window.clone(), display);
+            }
+        }
         for window in &observed_orphans {
             self.inaccessible_since.remove(window);
         }
-        let _ = self.restore_windows(observed_orphans.clone());
+        let (_, eligible_windows) = self.restore_windows_reporting(&observed_orphans, true);
+        if let Some(outputs) = known_outputs
+            && !candidate_displays.is_empty()
+        {
+            let mut eligible = HashMap::new();
+            for window in &eligible_windows {
+                if let Some(&display) = candidate_displays.get(window) {
+                    self.note_restored_app(window.app.clone(), display);
+                    eligible.entry(window.app.clone()).or_insert(display);
+                }
+            }
+            if !eligible.is_empty() {
+                *failed += self.rescue_offscreen_app_windows(&eligible, &outputs, already_rescued);
+            }
+        }
         let still_parked = observed_orphans
             .iter()
             .filter(|window| self.parked.contains_key(window))
@@ -220,12 +428,32 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         windows: Vec<crate::PhysicalWindowId>,
     ) -> usize {
+        self.restore_windows_reporting(&windows, false).0
+    }
+
+    /// Restores `windows` in one persist batch and returns `(still_parked_count, eligible_for_modal_rescue)`
+    /// where `eligible_for_modal_rescue` includes only windows that returned `Applied` or reachable
+    /// `Unavailable` (excluding `Gone`, `Deferred`, cross-Space `inaccessible_since`, and — when
+    /// `skip_set_aside` is true — minimized/hidden `confirms_set_aside` windows).
+    pub(in crate::app) fn restore_windows_reporting(
+        &mut self,
+        windows: &[crate::PhysicalWindowId],
+        skip_set_aside: bool,
+    ) -> (usize, Vec<crate::PhysicalWindowId>) {
         let mut restored = Vec::new();
-        for window in &windows {
+        let mut eligible = Vec::new();
+        for window in windows {
             let Some(record) = self.parked.record(window).cloned() else {
                 continue;
             };
-            self.restore_window_uncommitted(window);
+            let outcome = self.restore_window_uncommitted(window);
+            if (!skip_set_aside || !self.backend.confirms_set_aside(window))
+                && (matches!(outcome, macos::ApplyOutcome::Applied)
+                    || (matches!(outcome, macos::ApplyOutcome::Unavailable)
+                        && !self.inaccessible_since.contains_key(window)))
+            {
+                eligible.push(window.clone());
+            }
             if !self.parked.contains_key(window) {
                 restored.push((window.clone(), record));
             }
@@ -234,10 +462,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Persistence failure rolls recovery entries back into this map. The
         // caller may only exit when both native restoration and durable state
         // removal have completed.
-        windows
+        let still_parked = windows
             .iter()
             .filter(|window| self.parked.contains_key(window))
-            .count()
+            .count();
+        (still_parked, eligible)
     }
 
     pub(in crate::app) fn mark_parked(

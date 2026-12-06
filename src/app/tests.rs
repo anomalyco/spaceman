@@ -2,6 +2,7 @@ mod arrange;
 mod benchmarks;
 mod cross_display;
 mod cross_display_drag;
+mod departure_modal_guards;
 mod dispatch;
 mod display_disconnect;
 mod drag_path;
@@ -11,6 +12,7 @@ mod dwindle;
 mod empty_monitor_focus;
 mod empty_workspace_choice;
 mod empty_workspace_move;
+mod exempt_modal_rescue;
 mod float;
 mod float_regressions;
 mod focus;
@@ -24,6 +26,8 @@ mod layout;
 mod memory;
 mod minimums;
 mod mission_control;
+mod modal_rescue_edge_cases;
+mod modal_rescue_rollbacks;
 mod move_handoff;
 mod move_tab;
 mod move_workspace;
@@ -31,6 +35,7 @@ mod ordered_out;
 mod parking;
 mod per_display_workspaces;
 mod physical_displays;
+mod pinned_modal_rescue;
 mod recent_focus;
 mod reconciliation;
 mod reconnect_unsettled;
@@ -42,6 +47,7 @@ mod restart_recall;
 mod rules;
 mod scratchpad;
 mod settle_grace;
+mod shutdown_modal_rescue;
 mod space_transitions;
 mod spacing;
 mod stacked_resize;
@@ -69,6 +75,7 @@ use super::{
     input::{is_window_drag, is_window_resize},
     parking::REPARK_ATTEMPT_LIMIT,
 };
+use benchmarks::benchmark_backend;
 use support::{rect, ws};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,6 +131,10 @@ struct FakeBackend {
     pauses: Vec<Duration>,
     /// Windows whose position writes went through the parking path.
     parked_writes: Vec<crate::PhysicalWindowId>,
+    /// Off-screen windows classified as ignored chrome (e.g. Emacs posframe or non-dialog layer-3 overlay).
+    ignored_offscreen: HashSet<crate::PhysicalWindowId>,
+    /// Simulated CGWindowLayer for windows in tests (default 0; 3 for JetBrains JDialog, 8 for AppKit modal).
+    window_layers: HashMap<u32, i64>,
     fail_persist: bool,
     frame_outcome: Option<macos::WindowAccessError>,
     managed_outcome: Option<macos::ApplyOutcome>,
@@ -142,6 +153,7 @@ struct FakeBackend {
     /// Windows that refuse every parking write (an app rejecting off-screen
     /// coordinates).
     refuses_parking: HashSet<crate::PhysicalWindowId>,
+    coupled_position: HashMap<crate::PhysicalWindowId, (crate::PhysicalWindowId, crate::Rect)>,
     /// Widths windows refuse to shrink below, clamped synchronously like AppKit.
     minimum_widths: HashMap<crate::PhysicalWindowId, i32>,
     /// Skips managed writes to windows already within the write tolerance of
@@ -159,6 +171,7 @@ struct FakeBackend {
     cancel_on_snapshot: Option<Arc<AtomicBool>>,
     server_snapshot_unavailable: bool,
     server_frames_calls: usize,
+    rescuable_probes: usize,
     running_apps: Option<HashSet<AppInstanceId>>,
     snapshot_count: usize,
     observed_apply_count: usize,
@@ -312,6 +325,48 @@ impl WorkspaceBackend for FakeBackend {
     fn confirms_native_fullscreen(&mut self, window: &crate::PhysicalWindowId) -> bool {
         self.native_fullscreen_probes.push(window.clone());
         self.native_fullscreen.contains(window)
+    }
+
+    fn modal_window_candidates(&mut self) -> Option<Vec<macos::ModalWindowCandidate>> {
+        Some(
+            self.frames
+                .iter()
+                .filter_map(|(w, &frame)| {
+                    let layer = self.window_layers.get(&w.window_id).copied().unwrap_or(0);
+                    matches!(layer, 0 | 3 | 8).then(|| macos::ModalWindowCandidate {
+                        window: w.clone(),
+                        frame,
+                        layer,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn modal_window_frame(&mut self, w: &crate::PhysicalWindowId) -> Option<(crate::Rect, i64)> {
+        let layer = self.window_layers.get(&w.window_id).copied().unwrap_or(0);
+        matches!(layer, 0 | 3 | 8)
+            .then(|| self.frames.get(w).copied().map(|frame| (frame, layer)))
+            .flatten()
+    }
+
+    fn is_rescuable_offscreen_window(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+    ) -> Result<bool, macos::WindowAccessError> {
+        self.rescuable_probes += 1;
+        if self.unanswering.contains(&window.app) {
+            return Err(macos::WindowAccessError::Unavailable);
+        }
+        if self.set_aside.contains(window)
+            || self.native_fullscreen.contains(window)
+            || self.ordered_out.contains(&window.window_id)
+            || self.ignored_offscreen.contains(window)
+            || !self.frames.contains_key(window)
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn snapshot(
@@ -504,6 +559,9 @@ impl WorkspaceBackend for FakeBackend {
         {
             server.x = target.x;
             server.y = target.y;
+        }
+        if let Some((child, child_frame)) = self.coupled_position.remove(window) {
+            self.frames.insert(child, child_frame);
         }
         macos::ApplyOutcome::Applied
     }
@@ -897,50 +955,5 @@ fn observation_for_windows(
                 })
                 .collect(),
         }],
-    }
-}
-
-fn benchmark_backend(window_count: u32) -> FakeBackend {
-    let app = AppInstanceId {
-        pid: 1,
-        launched_at: 1,
-    };
-    let mut frames = HashMap::new();
-    let mut windows = Vec::new();
-    for id in 1..=window_count {
-        let window = crate::PhysicalWindowId {
-            app: app.clone(),
-            window_id: id,
-        };
-        let frame = crate::Rect {
-            x: if id <= window_count / 2 { 50 } else { 1050 },
-            y: 20,
-            width: 400,
-            height: 300,
-        };
-        frames.insert(window.clone(), frame);
-        windows.push(crate::ObservedWindow {
-            id: window,
-            frame,
-            resizable: true,
-            title: None,
-            document: None,
-        });
-    }
-    FakeBackend {
-        frames,
-        observation: Some(crate::NativeObservation {
-            cycle: 0,
-            mouse_down: false,
-            applications: vec![crate::AppObservation::Complete {
-                app: crate::ObservedApplication {
-                    id: app,
-                    bundle_id: "com.example.Benchmark".into(),
-                },
-                focused: None,
-                windows,
-            }],
-        }),
-        ..FakeBackend::default()
     }
 }
