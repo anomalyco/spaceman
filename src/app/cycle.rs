@@ -47,60 +47,6 @@ struct ReconcileDisplayContext<'a> {
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
-    fn restore_visible(
-        &mut self,
-        visible: &[ResolvedWorkspace],
-        cancelled: &AtomicBool,
-        failed: &mut usize,
-    ) {
-        if self.parked.is_empty() {
-            return;
-        }
-        // A window pinned while it was parked (a pin rule reloaded) shows wherever it lives.
-        let windows: Vec<_> = visible
-            .iter()
-            .flat_map(|resolved| self.workspaces.windows(resolved.workspace))
-            .chain(
-                self.parked
-                    .keys()
-                    .filter(|window| self.workspaces.is_pinned(window))
-                    .cloned(),
-            )
-            .collect();
-        for window in windows {
-            if cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            if !self.parked.contains_key(&window) {
-                continue;
-            }
-            let now = self.backend.now();
-            let retry_throttled = self.parked.last_write(&window).is_some_and(|attempted_at| {
-                now.saturating_duration_since(attempted_at) < RESTORE_RETRY_INTERVAL
-            });
-            if let Some(target) = self.parked.summon_destination(&window) {
-                if !matches!(
-                    self.finish_scratchpad_summon(&window, target, retry_throttled),
-                    macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
-                ) {
-                    *failed += 1;
-                }
-                continue;
-            }
-            // Throttle retries of restores awaiting window-server confirmation
-            // so a slow app is not written to and logged about every cycle.
-            if retry_throttled {
-                continue;
-            }
-            if !matches!(
-                self.restore_window(&window),
-                macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
-            ) {
-                *failed += 1;
-            }
-        }
-    }
-
     /// One background cycle; see `cycle`, which times it for Space slides.
     pub(super) fn run_cycle(
         &mut self,
@@ -118,13 +64,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if !self.backend.mouse_down() {
             self.abandon_gesture(Some(&outputs), cancelled);
         }
+        self.prune_recently_restored_apps();
+        self.prune_parked_app_dialogs(Some(&outputs));
         self.note_outputs(&outputs);
         self.follow_displays(&outputs);
         self.settle_empty_choice(&outputs);
+        self.reconcile_recently_restored_for_outputs(&outputs);
+        let mut already_rescued = HashSet::new();
         // Parking is durable before workspace ownership. A crash between those
         // writes must not strand an unowned window behind an otherwise valid state.
         // Hidden scratchpad windows are unowned on purpose until summoned.
-        failed += self.recover_unowned_parked()?;
+        failed += self.recover_unowned_parked(&mut already_rescued)?;
         let visible = self.visible_workspaces(&outputs);
         let frontmost = self.backend.frontmost_application();
         let focused = self.backend.focused_window();
@@ -136,24 +86,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // One window-server snapshot serves every authoritative-frame check in
         // this cycle; per-window queries would each copy the full window list.
         let server_snapshot = self.backend.window_server_frames();
-        // A pinned window shows on every workspace, so focusing it never switches.
-        let focus_workspace = if focused_is_frontmost {
-            focused
-                .as_ref()
-                .filter(|focused| !self.workspaces.is_pinned(focused))
-                .and_then(|focused| self.workspaces.workspace_of_any(focused))
-        } else {
-            // Only windows the window server still lists count: an app whose
-            // windows all just closed has nothing on a hidden workspace to
-            // follow (#516). No snapshot proves nothing closed.
-            frontmost.as_ref().and_then(|app| {
-                self.workspaces.workspace_for_live_app(app, |window| {
-                    server_snapshot
-                        .as_ref()
-                        .is_none_or(|frames| frames.contains_key(&window.window_id))
-                })
-            })
-        };
         // A guard lasts until Accessibility reports a different focus, and a
         // report a focus request in flight explains is no focus change at all:
         // it must neither switch a display nor rewrite history (#399).
@@ -167,7 +99,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             frontmost.as_ref(),
             focused_is_frontmost,
         );
+        let (offscreen_unmanaged_focus, focus_workspace) = self.resolve_cycle_focus_target(
+            suppressed,
+            focused.as_ref(),
+            frontmost.as_ref(),
+            focused_is_frontmost,
+            &visible,
+            server_snapshot.as_ref(),
+            &mut already_rescued,
+            &mut failed,
+            &outputs,
+        );
         if !suppressed
+            && offscreen_unmanaged_focus.is_none()
             && let Some(workspace) = focus_workspace
             && !visible
                 .iter()
@@ -209,13 +153,22 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     );
                     let follow_started = self.backend.now();
                     // A follow answers focus the user already moved: the pointer stays.
-                    let followed = self.switch_with(
-                        workspace,
-                        outputs.clone(),
-                        cancelled,
-                        super::switching::RepeatSwitch::KeepFocus,
-                        super::commands::CommandOrigin::Passive,
-                    );
+                    let followed = if let Some((dialog, _)) = offscreen_unmanaged_focus.clone() {
+                        self.switch_for_offscreen_modal(
+                            workspace,
+                            outputs.clone(),
+                            cancelled,
+                            dialog,
+                        )
+                    } else {
+                        self.switch_with(
+                            workspace,
+                            outputs.clone(),
+                            cancelled,
+                            super::switching::RepeatSwitch::KeepFocus,
+                            super::commands::CommandOrigin::Passive,
+                        )
+                    };
                     // An activation (or a finished drag) cancels background
                     // cycles, often the very one this follow answers (a
                     // notification click). A cancelled follow lets the next cycle
@@ -252,9 +205,47 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Recovery records this cycle did not create: a hidden tab group's outgoing tab may
         // only hand over its tile when it was on screen going in (#753).
         let parked_before: HashSet<_> = self.parked.keys().cloned().collect();
-        self.recover_stale_parked_windows(&outputs, server_frames);
         self.pin_parked_windows_by_rule();
-        self.restore_visible(&visible, cancelled, &mut failed);
+        if cancelled.load(Ordering::Acquire) {
+            return Err(WorkerError::Cancelled);
+        }
+        if let Some((window, frame)) = &offscreen_unmanaged_focus
+            && (!suppressed || self.focus.allows_modal_rescue_retry())
+        {
+            let target_display = focus_workspace
+                .map(|ws| output_for(&self.workspaces, ws, &outputs))
+                .or_else(|| {
+                    self.recently_restored_apps
+                        .get(&window.app)
+                        .map(|(display, _)| Self::connected_display_for(*display, &outputs))
+                })
+                .unwrap_or_else(|| outputs.main().frame);
+            failed += self.rescue_focused_modal(
+                window,
+                *frame,
+                target_display,
+                focus_workspace,
+                &visible,
+                &outputs,
+                &mut already_rescued,
+            );
+        }
+        self.restore_visible(
+            &visible,
+            &outputs,
+            &mut already_rescued,
+            cancelled,
+            &mut failed,
+        );
+        if cancelled.load(Ordering::Acquire) {
+            return Err(WorkerError::Cancelled);
+        }
+        self.recover_stale_parked_windows(
+            &outputs,
+            server_frames,
+            &parked_before,
+            &already_rescued,
+        );
         let mut fullscreen_hud =
             self.park_inactive(&outputs, &visible, server_frames, cancelled, &mut failed);
         self.recover_stranded_visible(&outputs, &visible, server_frames, cancelled, &mut failed);
@@ -266,7 +257,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .snapshot_unless_cancelled(0, &outputs, cancelled)
             .map_err(|error| format!("Observation error: {error}"))?
             .ok_or(WorkerError::Cancelled)?;
-        if self.recover_observed_unowned_parked(&observation)? {
+        if self.recover_observed_unowned_parked(&observation, &mut already_rescued, &mut failed)? {
             observation = self
                 .backend
                 .snapshot_unless_cancelled(0, &outputs, cancelled)

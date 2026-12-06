@@ -36,8 +36,9 @@ use crate::{AppInstanceId, AppObservation, NativeObservation, PhysicalWindowId, 
 
 pub use apply::{
     ApplyOutcome, ApplyResult, WindowAccessError, WindowLookup, WindowRuleProbe, apply,
-    apply_managed, apply_while, focus_window, frame, keeps_failed_handle, raise_window,
-    set_parked_position, set_position_only, set_restore_frame, warp_pointer, window_rule_probe,
+    apply_managed, apply_while, focus_window, frame, is_rescuable_offscreen_window,
+    keeps_failed_handle, raise_window, set_parked_position, set_position_only, set_restore_frame,
+    warp_pointer, window_rule_probe,
 };
 pub use ax::{
     CLICK_THROUGH_OVERLAY_LEVEL, hover_window_at, mission_control_active, onscreen_window_frames,
@@ -65,7 +66,8 @@ pub use tabs::{TabDetachResult, detach_tab, window_has_multiple_tabs};
 
 use apply::evict_managed_app;
 use ax::{
-    application_element, attribute, onscreen_windows, physical_window_id, window_server_windows,
+    application_element, attribute, modal_window_server_entry, modal_window_server_windows,
+    onscreen_windows, physical_window_id, window_server_windows,
 };
 use displays::main_output;
 use observe::{WindowObservation, application_bundle_id, observe_application, observe_window};
@@ -455,6 +457,64 @@ pub fn window_owners(window_ids: &HashSet<u32>) -> HashMap<u32, AppInstanceId> {
                 Some((window.id, app_instance_with_pid(&application, window.pid)))
             })
             .collect()
+    })
+}
+
+/// A visible-alpha window-server entry on a modal-rescue layer (0, 3, or 8) owned by a running
+/// non-prohibited application (#894).
+#[derive(Clone, Debug)]
+pub struct ModalWindowCandidate {
+    pub window: PhysicalWindowId,
+    pub frame: Rect,
+    pub layer: i64,
+}
+
+/// Visible-alpha windows on layers 0, 3 (JetBrains `JDialog`), and 8 (AppKit modal panels)
+/// across all running non-prohibited applications.
+#[must_use]
+pub fn modal_window_candidates() -> Option<Vec<ModalWindowCandidate>> {
+    autoreleasepool(|_| {
+        let windows = modal_window_server_windows()?;
+        let mut apps: HashMap<i32, Option<AppInstanceId>> = HashMap::new();
+        let mut candidates = Vec::new();
+        for window in windows {
+            if window.pid <= 0 {
+                continue;
+            }
+            let app = apps.entry(window.pid).or_insert_with(|| {
+                let application =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)?;
+                if application.activationPolicy() == NSApplicationActivationPolicy::Prohibited
+                    || is_own_application(&application)
+                {
+                    return None;
+                }
+                Some(app_instance_with_pid(&application, window.pid))
+            });
+            let Some(app) = app.clone() else {
+                continue;
+            };
+            candidates.push(ModalWindowCandidate {
+                window: PhysicalWindowId {
+                    app,
+                    window_id: window.id,
+                },
+                frame: window.frame,
+                layer: window.layer,
+            });
+        }
+        Some(candidates)
+    })
+}
+
+/// Frame and layer of `id` if it is a visible-alpha window on a modal-rescue layer (0, 3, 8).
+#[must_use]
+pub fn modal_window_frame(id: &PhysicalWindowId) -> Option<(Rect, i64)> {
+    autoreleasepool(|_| {
+        if !process_incarnation_matches(&id.app) {
+            return None;
+        }
+        modal_window_server_entry(id)
     })
 }
 

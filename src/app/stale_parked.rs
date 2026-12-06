@@ -97,20 +97,30 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: &macos::DisplayOutputs,
         server_frames: &HashMap<u32, crate::Rect>,
+        parked_before: &HashSet<crate::PhysicalWindowId>,
+        already_rescued: &HashSet<u32>,
     ) {
         let displays = outputs.frames().collect::<Vec<_>>();
         let screens = outputs.screens();
-        let parked_ids: HashSet<u32> = self.parked.keys().map(|window| window.window_id).collect();
+        let parked_ids: HashSet<u32> = self
+            .parked
+            .keys()
+            .chain(parked_before.iter())
+            .map(|window| window.window_id)
+            .collect();
         let now = self.backend.now();
+        self.prune_parked_app_dialogs(Some(outputs));
         self.unmovable_stale.refresh(&displays, server_frames);
-        // Almost every window is on screen or parked by Spaceman: both are skipped before any
-        // geometry or window-server lookup. Menu-bar strips (more than the parking strip, give
-        // or take its one-pixel tolerance, shows on a screen), one-pixel and empty windows are
-        // never at a parking spot.
+        // Almost every window is on screen or parked by Spaceman (or just rescued as a modal):
+        // all are skipped before any geometry or window-server lookup. Menu-bar strips (more
+        // than the parking strip, give or take its one-pixel tolerance, shows on a screen),
+        // one-pixel and empty windows are never at a parking spot.
         let mut stale: Vec<(u32, crate::Rect, crate::Rect)> = server_frames
             .iter()
             .filter(|(id, frame)| {
                 !parked_ids.contains(id)
+                    && !already_rescued.contains(id)
+                    && !self.parked_app_dialogs.contains_key(id)
                     && !self.unmovable_stale.waiting(**id, now)
                     && !self.unmovable_stale.ignored.contains_key(*id)
                     && frame.width > 1
@@ -175,6 +185,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             };
             if self.workspaces.workspace_of_any(&window).is_some()
                 || self.workspaces.scratchpad().contains(&window)
+                || self.focus.guards_departing_window(now, &window)
             {
                 continue;
             }

@@ -429,6 +429,61 @@ pub fn onscreen_window_order() -> Option<Vec<CGWindowID>> {
     )
 }
 
+/// Window layers eligible for off-screen modal dialog rescue (#894):
+/// - `0` (`kCGNormalWindowLevel`): normal dialogs and sheets
+/// - `3` (`NSFloatingWindowLevel`): JetBrains Runtime owned `JDialog`s (IntelliJ Confirm Exit)
+/// - `8` (`NSModalPanelWindowLevel`): AppKit `runModalForWindow:` / `NSAlert` panels
+fn is_modal_rescue_layer(layer: i64) -> bool {
+    matches!(layer, 0 | 3 | 8)
+}
+
+/// Visible-alpha windows on modal-rescue layers (0, 3, 8) across the full window server list.
+pub(super) fn modal_window_server_windows() -> Option<Vec<WindowServerWindow>> {
+    let list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    let mut windows = Vec::new();
+    for entry in cf_array_items::<CFDictionary>(&list) {
+        let Some((pid, id, layer)) = window_server_entry(entry) else {
+            continue;
+        };
+        if !is_modal_rescue_layer(layer) || !is_visible_alpha(window_server_alpha(entry)) {
+            continue;
+        }
+        let Some(frame) = window_server_bounds(entry) else {
+            continue;
+        };
+        windows.push(WindowServerWindow {
+            pid,
+            id,
+            layer,
+            frame,
+        });
+    }
+    Some(windows)
+}
+
+/// Frame and layer of `id` if it is a visible-alpha window on a modal-rescue layer (0, 3, 8).
+pub(super) fn modal_window_server_entry(id: &PhysicalWindowId) -> Option<(Rect, i64)> {
+    let list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    for entry in cf_array_items::<CFDictionary>(&list) {
+        if let Some((pid, wid, layer)) = window_server_entry(entry)
+            && pid == id.app.pid
+            && wid == id.window_id
+        {
+            if !is_modal_rescue_layer(layer) || !is_visible_alpha(window_server_alpha(entry)) {
+                return None;
+            }
+            return window_server_bounds(entry).map(|frame| (frame, layer));
+        }
+    }
+    None
+}
+
 /// Window-server frames for every ordinary window currently on screen. A
 /// window listed here exists and is visible even when an app's Accessibility
 /// snapshot momentarily omits it.

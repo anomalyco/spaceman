@@ -692,8 +692,14 @@ mod tests {
             queue.push(QueuedInput::Action(action)).unwrap();
         }
         assert_eq!(queue.drop_switches_to(one), 3);
-        assert_eq!(queue.pop(), Some(QueuedInput::Action(WorkerAction::ToggleLayout)));
-        assert_eq!(queue.pop(), Some(QueuedInput::Action(WorkerAction::SwitchWorkspace(two))));
+        assert_eq!(
+            queue.pop(),
+            Some(QueuedInput::Action(WorkerAction::ToggleLayout))
+        );
+        assert_eq!(
+            queue.pop(),
+            Some(QueuedInput::Action(WorkerAction::SwitchWorkspace(two)))
+        );
         assert!(queue.is_empty());
     }
 

@@ -124,6 +124,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             displaced
         );
 
+        // Capture displaced child dialogs before Phase 1 reveals/relocates windows so a
+        // rollback preserves `source_incoming`'s `parked_app_dialogs` and `moved_ws` dialogs
+        // are never attributed to `displaced_outgoing`.
+        let departing_displaced = self.capture_departing_app_dialogs(
+            &displaced_outgoing,
+            target_output,
+            displaced,
+            &outputs,
+        );
+
         // Phase 1: reveal and lay out the source display's replacement workspace
         // beneath moved_ws before moving anything off the source display.
         let mut restored_source = Vec::new();
@@ -144,15 +154,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if !self.parked.contains_key(window) {
                 continue;
             }
-            restored_source.push(window.clone());
             match self.restore_window(window) {
-                macos::ApplyOutcome::Applied => {}
+                macos::ApplyOutcome::Applied => {
+                    restored_source.push(window.clone());
+                }
                 macos::ApplyOutcome::Gone => {
                     if let Some(replacement) = source_replacement {
                         self.forget_window(replacement, window);
                     }
                 }
                 outcome => {
+                    restored_source.push(window.clone());
                     log_event!(
                         "move-workspace rollback: could not restore {:?} ({:?})",
                         window,
@@ -168,6 +180,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         source_output,
                         outputs: &outputs,
                     });
+                    if outcome == macos::ApplyOutcome::Unavailable {
+                        self.rescue_blocking_modals(
+                            std::slice::from_ref(window),
+                            None,
+                            &[],
+                            None,
+                            source_output,
+                            &outputs,
+                        );
+                    }
                     return Err(format!(
                         "Workspace {moved_ws} stayed on {source_display_name} because the replacement workspace could not restore all of its windows"
                     ).into());
@@ -175,6 +197,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         if !self.wait_for_reveal(&source_incoming, cancelled) {
+            let pending: Vec<_> = restored_source
+                .iter()
+                .filter(|w| self.parked.contains_key(w))
+                .cloned()
+                .collect();
             self.rollback_move_workspace(MoveRollback {
                 moved_ws,
                 moved_relocated: false,
@@ -188,6 +215,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if cancelled.load(Ordering::Acquire) {
                 return Err(WorkerError::Cancelled);
             }
+            self.rescue_blocking_modals(&pending, None, &[], None, source_output, &outputs);
             return Err(format!(
                 "Workspace {moved_ws} stayed on {source_display_name} because replacement windows did not finish restoring"
             ).into());
@@ -196,7 +224,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // A window minimized or hidden while the replacement was away stays
         // set aside, as on an explicit switch (#496, #682).
         if let Some(replacement) = source_replacement {
-            self.release_set_aside(replacement, &mut source_incoming);
+            let set_aside = self.release_set_aside(replacement, &mut source_incoming);
+            restored_source.retain(|w| !set_aside.contains(w) && source_incoming.contains(w));
         }
 
         let mut failed = 0;
@@ -216,11 +245,21 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(WorkerError::Cancelled);
                 }
+                self.rescue_blocking_modals(
+                    &source_layout.unavailable,
+                    Some(&restored_source),
+                    &[],
+                    None,
+                    source_output,
+                    &outputs,
+                );
                 return Err(format!(
                     "Workspace {moved_ws} stayed on {source_display_name} because replacement windows could not be laid out"
                 ).into());
             }
             failed += source_layout.failed;
+            let surviving = self.workspaces.windows(replacement);
+            restored_source.retain(|w| surviving.contains(w));
         }
 
         // Phase 2: lay out moved_ws on the target display (beneath any
@@ -334,7 +373,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 });
                 return Err(WorkerError::Cancelled);
             }
-            match self.park_window(window, target_output, &outputs) {
+            match self.park_window_without_dialog_capture(window, target_output, &outputs) {
                 macos::ApplyOutcome::Applied => parked_displaced.push(window.clone()),
                 macos::ApplyOutcome::Gone => {
                     if let Some(displaced_ws) = displaced {
@@ -416,6 +455,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
         // Translate any floating window still waiting on a pending recovery frame
         // from the old display onto the new display so restore lands there (#286, #304).
+        let mut restored_moved_floating = Vec::new();
         for window in &moved_floating {
             let Some(&recovery) = self.parked.get(window) else {
                 continue;
@@ -430,13 +470,31 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let _: bool = self.record_recovery(window, relocated);
                 self.parked.move_summon(window, relocated);
             }
+            let outcome = self.restore_window(window);
+            if !self.backend.confirms_set_aside(window)
+                && (matches!(outcome, macos::ApplyOutcome::Applied)
+                    || (matches!(outcome, macos::ApplyOutcome::Unavailable)
+                        && !self.inaccessible_since.contains_key(window)))
+            {
+                restored_moved_floating.push(window.clone());
+            }
             if !matches!(
-                self.restore_window(window),
+                outcome,
                 macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
             ) {
                 failed += 1;
             }
         }
+        self.record_parked_app_dialogs(departing_displaced, &parked_displaced);
+        failed += self.reconcile_moved_workspace_modals(
+            &restored_source,
+            &restored_moved_floating,
+            &parked_displaced,
+            moved_ws,
+            source_output,
+            target_output,
+            &outputs,
+        );
 
         let moved_windows = self.workspaces.windows(moved_ws);
         let outcome = self.focus_workspace_entry(
@@ -664,8 +722,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 log_event!("rollback mark_parked failed for {:?}", window);
             }
-            let _: macos::ApplyOutcome =
-                self.park_window(window, state.source_output, state.outputs);
+            let outcome =
+                self.park_window_without_dialog_capture(window, state.source_output, state.outputs);
+            if !matches!(
+                outcome,
+                macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
+            ) {
+                let _: macos::ApplyOutcome =
+                    self.park_from_recovery(window, state.source_output, state.outputs);
+            }
+            self.parked.park_issued(window, self.backend.now());
         }
     }
 }

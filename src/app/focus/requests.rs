@@ -215,7 +215,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         window: Option<crate::PhysicalWindowId>,
         app: Option<AppInstanceId>,
     ) {
-        self.focus.guard_departure(DepartureGuard { window, app });
+        self.focus.guard_departure(DepartureGuard {
+            window,
+            app,
+            modal_rescue_pending: false,
+        });
     }
 
     /// Guards whatever Accessibility reports now (a rollback leaves it behind).

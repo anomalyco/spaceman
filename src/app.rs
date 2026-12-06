@@ -652,6 +652,11 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     .map_err(|error| format!("failed to install app signal handler: {error}"))?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let bridge = UiBridge::new(actions_sender.clone());
+    let initial_outputs = if workspace_state.is_none() && !parked.is_empty() {
+        macos::outputs().ok()
+    } else {
+        None
+    };
     spawn_worker(
         worker_commands,
         worker_results,
@@ -660,6 +665,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
         parked,
         config,
         workspace_state,
+        initial_outputs,
         bridge.clone(),
     );
     Ok((

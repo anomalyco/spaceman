@@ -124,8 +124,9 @@ spaceman config-check "$HOME/Library/Application Support/Spaceman/config.toml"
 
 ## Privacy & Safety
 
-- Uses standard macOS Accessibility APIs to observe, focus, move, and resize eligible normal-level windows (and
-  to press the focused app's `Move Tab to New Window` menu item on `move-tab`), plus narrow private
+- Uses standard macOS Accessibility APIs to observe, focus, move, and resize eligible normal-level windows
+  (plus rescuing off-screen modal dialogs on layers 0, 3, and 8 when their workspace restores or receives
+  focus, and pressing the focused app's `Move Tab to New Window` menu item on `move-tab`), plus narrow private
   window-ID and SkyLight focus/hotkey symbols that work with System Integrity Protection enabled.
   Mac App Store distribution is not supported, and Screen Recording permission is never requested.
 - Keeps window titles and `AXDocument` paths out of logs, `spaceman doctor`, `spaceman ctl debug`,

@@ -62,6 +62,9 @@ pub(super) struct DepartureGuard {
     /// The frontmost application then, for when Accessibility reports no
     /// focused window for it (or one that is not frontmost).
     pub(super) app: Option<AppInstanceId>,
+    /// Keeps rescuing a guarded off-screen modal whose rescue failed transiently even across an
+    /// in-flight focus request or past the 3 s Space-slide window.
+    pub(super) modal_rescue_pending: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,7 +80,7 @@ pub(super) enum FocusPhase {
     /// Focus left behind; only a fresh, different report ends the guard.
     GuardedDeparture {
         guard: DepartureGuard,
-        /// When a focus follow that failed (not cancelled) began.
+        /// When a focus follow that failed (not cancelled) began (for the 3 s Space-slide retry).
         failed_follow_at: Option<Instant>,
     },
 }
@@ -402,6 +405,19 @@ impl FocusTracker {
         }
     }
 
+    /// Removes matching windows from an in-flight focus request's `stale` list (used when a
+    /// departing app returns onto screen within `FOCUS_SETTLE` so its child modal can rescue).
+    pub(super) fn prune_stale_matching(
+        &mut self,
+        mut drop_window: impl FnMut(&PhysicalWindowId) -> bool,
+    ) {
+        if let FocusPhase::InFlight { request, .. } = &mut self.phase {
+            request
+                .stale
+                .retain(|entry| entry.as_ref().is_none_or(|window| !drop_window(window)));
+        }
+    }
+
     /// Whether this report is still the focus left behind (or one a request in
     /// flight explains), so focus follow must not chase it. When the focused
     /// window is missing or lags the frontmost app, the app is the evidence;
@@ -433,6 +449,63 @@ impl FocusTracker {
             guard,
             failed_follow_at: Some(started),
         };
+    }
+
+    /// Marks the guarded window as needing continued off-screen modal rescue retries independently
+    /// of the 3 s Space-slide `failed_follow_at` timer.
+    pub(super) fn mark_modal_rescue_pending(&mut self) {
+        match &mut self.phase {
+            FocusPhase::GuardedDeparture { guard, .. } => guard.modal_rescue_pending = true,
+            FocusPhase::InFlight {
+                departure: Some(guard),
+                ..
+            } => guard.modal_rescue_pending = true,
+            _ => {
+                self.phase = FocusPhase::GuardedDeparture {
+                    guard: DepartureGuard {
+                        modal_rescue_pending: true,
+                        ..DepartureGuard::default()
+                    },
+                    failed_follow_at: None,
+                };
+            }
+        }
+    }
+
+    pub(super) fn clear_modal_rescue_pending(&mut self) {
+        match &mut self.phase {
+            FocusPhase::GuardedDeparture { guard, .. }
+            | FocusPhase::InFlight {
+                departure: Some(guard),
+                ..
+            } => guard.modal_rescue_pending = false,
+            _ => {}
+        }
+    }
+
+    pub(super) const fn modal_rescue_pending(&self) -> bool {
+        matches!(
+            &self.phase,
+            FocusPhase::GuardedDeparture {
+                guard: DepartureGuard {
+                    modal_rescue_pending: true,
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
+    pub(super) const fn allows_modal_rescue_retry(&self) -> bool {
+        self.failed_follow_at().is_some() || self.modal_rescue_pending()
+    }
+
+    /// Whether `window` is currently held back as a departing focus (either in `DepartureGuard`
+    /// or as a stale report of an in-flight focus request) and not awaiting modal rescue retry.
+    pub(super) fn guards_departing_window(&self, now: Instant, window: &PhysicalWindowId) -> bool {
+        !self.allows_modal_rescue_retry()
+            && (self.guard().and_then(|g| g.window.as_ref()) == Some(window)
+                || self.explains(now, Some(window)))
     }
 
     pub(super) const fn failed_follow_at(&self) -> Option<Instant> {

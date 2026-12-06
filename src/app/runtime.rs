@@ -23,6 +23,7 @@ pub(super) struct CycleStatus {
 pub(super) struct LayoutStatus {
     pub(super) failed: usize,
     pub(super) blocked: bool,
+    pub(super) unavailable: Vec<crate::PhysicalWindowId>,
 }
 
 #[derive(Clone)]
@@ -45,6 +46,13 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// Parked windows' recovery frames and parking phases, and the windows
     /// exempt from parking because they keep un-parking themselves.
     pub(super) parked: ParkTable,
+    /// Apps whose parked window(s) were recently restored, keeping them eligible for off-screen
+    /// modal dialog rescue across retry passes and brief post-restore ordering delays (#894).
+    pub(super) recently_restored_apps: HashMap<AppInstanceId, (crate::Rect, Instant)>,
+    /// Unmanaged dialogs that were on-screen alongside an app window when it parked (while a
+    /// sibling of the same app remained visible or restoring), keyed to that parked parent so
+    /// background modal rescue never yanks a parked window's departing child dialog (#894).
+    pub(super) parked_app_dialogs: HashMap<u32, crate::PhysicalWindowId>,
     /// Bound windows omitted from the AX snapshot but still listed by CG,
     /// with their settling and close-recheck state.
     pub(super) omitted_windows: HashMap<crate::PhysicalWindowId, cycle::Omission>,
@@ -450,6 +458,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 super::frame_state::WorkspaceFrameState::default()
             }),
             parked: parked.into(),
+            recently_restored_apps: HashMap::new(),
+            parked_app_dialogs: HashMap::new(),
             omitted_windows: HashMap::new(),
             tab_handoffs: HashMap::new(),
             departed_tiles: HashMap::new(),
@@ -704,7 +714,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     macos::ApplyOutcome::Gone | macos::ApplyOutcome::Unavailable
                 )
             });
-        (LayoutStatus { failed, blocked }, results)
+        let unavailable = results
+            .iter()
+            .filter(|result| result.outcome == macos::ApplyOutcome::Unavailable)
+            .map(|result| result.window.clone())
+            .collect();
+        (
+            LayoutStatus {
+                failed,
+                blocked,
+                unavailable,
+            },
+            results,
+        )
     }
 
     pub(super) fn forget_window(
