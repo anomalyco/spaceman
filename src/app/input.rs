@@ -178,6 +178,17 @@ pub(super) fn held_by_space_change(
     (now < until).then_some(until)
 }
 
+/// The workspace `input` switches to, if it is a plain workspace switch.
+pub(super) const fn switch_target(input: &QueuedInput) -> Option<crate::WorkspaceId> {
+    let QueuedInput::Action(action) = input else {
+        return None;
+    };
+    match action {
+        WorkerAction::SwitchWorkspace(ws) | WorkerAction::SelectWorkspace(ws) => Some(*ws),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum QueuedInput {
     Action(WorkerAction),
@@ -227,6 +238,17 @@ impl InputQueue {
 
     pub(super) fn clear(&mut self) {
         self.0.clear();
+    }
+
+    /// Drop every queued switch to `target` after a switch there failed:
+    /// replaying each one would stall on the same unanswering app again, so
+    /// a few presses during one stall became a long freeze (#899). Switches
+    /// elsewhere and every other input keep their order. Returns how many
+    /// were dropped.
+    pub(super) fn drop_switches_to(&mut self, target: crate::WorkspaceId) -> usize {
+        let before = self.0.len();
+        self.0.retain(|input| switch_target(input) != Some(target));
+        before - self.0.len()
     }
 
     pub(super) fn has_select_workspace(&self, target: crate::WorkspaceId) -> bool {
@@ -651,6 +673,28 @@ mod tests {
             tracker.finish(frames(start(), narrower), None),
             Some(FinalGesture::Resize(neighbor(), narrower))
         );
+    }
+
+    /// #899: presses queued behind a switch that failed on an unanswering
+    /// app are not replayed one stall after another; other input stays.
+    #[test]
+    fn a_failed_switch_drops_only_queued_switches_to_its_workspace() {
+        let one = WorkspaceId::new(1).unwrap();
+        let two = WorkspaceId::new(2).unwrap();
+        let mut queue = InputQueue::default();
+        for action in [
+            WorkerAction::SwitchWorkspace(one),
+            WorkerAction::ToggleLayout,
+            WorkerAction::SelectWorkspace(one),
+            WorkerAction::SwitchWorkspace(two),
+            WorkerAction::SwitchWorkspace(one),
+        ] {
+            queue.push(QueuedInput::Action(action)).unwrap();
+        }
+        assert_eq!(queue.drop_switches_to(one), 3);
+        assert_eq!(queue.pop(), Some(QueuedInput::Action(WorkerAction::ToggleLayout)));
+        assert_eq!(queue.pop(), Some(QueuedInput::Action(WorkerAction::SwitchWorkspace(two))));
+        assert!(queue.is_empty());
     }
 
     #[test]
