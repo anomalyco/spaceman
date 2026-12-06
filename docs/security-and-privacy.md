@@ -69,7 +69,7 @@ atomic replacement; review before sharing):
 - `journal.jsonl` and `journal.jsonl.1` (`0600`, rotated past 4 MiB): arrangement snapshots, diffs,
   debounced anomalies, and Secure Input holds (`>= 1.5 s` or blocking `Option`) for `spaceman doctor`
 - `onboarding-step`, `onboarding-complete`, and `paused-after-skip` (`0600`): setup-tour progress
-  and post-skip pause markers
+  and deferred-start pause marker (written on early tour dismissal or `Undo & restore`)
 - `updates/`: staged update downloads, local rollout bucket, and `installed.json`
 - `command-tab.json` (`0600`): agent and watchdog PIDs while the `⌘Tab` Lab holds Dock `⌘Tab` off
 - `control.sock` and `control.lock` (`0600`): local Unix control socket and single-agent lock

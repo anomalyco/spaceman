@@ -446,6 +446,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.workspaces.show_on(&source_display_id, replacement);
             if self.workspaces.deck(replacement).is_monocle()
                 && let Some(front) = self.workspaces.preferred_focus(replacement)
+                && !self.backend.confirms_set_aside(&front)
             {
                 self.backend.raise_window(&front);
             }
@@ -496,7 +497,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &outputs,
         );
 
-        let moved_windows = self.workspaces.windows(moved_ws);
+        let moved_windows = self.shown_focus_candidates(moved_ws);
         let outcome = self.focus_workspace_entry(
             moved_ws,
             &moved_windows,

@@ -194,3 +194,21 @@ fn a_cancelled_cycle_rechecks_at_the_opening_cadence_until_its_window_closes() {
     assert!(cancelled_cycle_recheck(now + CANCELLED_CYCLE_RETRY, until).is_none());
     assert!(WINDOW_OPENING_RECHECK < FALLBACK_REFRESH_INTERVAL);
 }
+
+#[test]
+fn setup_requests_keeps_pending_manual_start_and_arrangement_until_consumed() {
+    let mut req = super::app_loop::setup::SetupRequests::default();
+    assert!(!req.take_pending_manual_start());
+    req.note_pending_manual_start(false);
+    assert!(!req.take_pending_manual_start());
+    req.note_pending_manual_start(true);
+    // A subsequent non-manual note does not clear an already-sticky manual resume intent.
+    req.note_pending_manual_start(false);
+    assert!(req.consume_manual_start(true));
+    // Must NOT short-circuit when `manual == true`: sticky flag must now be cleared.
+    assert!(!req.take_pending_manual_start());
+    // Deferred `arrange()` / `FinishSetup` reading `manual == false` still consumes sticky intent.
+    req.note_pending_manual_start(true);
+    assert!(req.consume_manual_start(false));
+    assert!(!req.take_pending_manual_start());
+}

@@ -322,6 +322,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.focus.settle_fullscreen(resolved.workspace);
                 continue;
             };
+            if self.backend.confirms_set_aside(&window) {
+                self.focus.settle_fullscreen(resolved.workspace);
+                continue;
+            }
             let restored = if focus_workspace == Some(resolved.workspace) {
                 self.backend.focus_window(&window)
             } else {

@@ -100,7 +100,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         } else {
             self.workspaces.workspace_of_any(reported)
         };
-        if reported_workspace.is_none_or(|workspace| workspace == target_workspace) {
+        if reported_workspace.is_none_or(|workspace| workspace == target_workspace)
+            || self.backend.confirms_set_aside(&target)
+        {
             return;
         }
         if late {

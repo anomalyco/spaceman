@@ -156,10 +156,15 @@ fn footer(p: Paint, view: &View, nothing_to_arrange: bool, width: f32) -> El {
         _ => None,
     };
     let skip = (view.step == Step::Arrange).then(|| {
+        let help = if !view.tiling && !view.manual {
+            "Start tiling without moving windows across workspaces"
+        } else {
+            "Leave every window where it is"
+        };
         controls::button(p, "tour-skip", "Skip", ButtonKind::Secondary, |ui, tx| {
             advance(ui, Input::Skip, tx);
         })
-        .help("Leave every window where it is")
+        .help(help)
     });
     row()
         .key("tour-footer")

@@ -67,7 +67,8 @@ signing identities are installed.
 On a fresh install without Accessibility access, Spaceman opens its setup tour so you can grant
 Accessibility permission in System Settings › Privacy & Security, preview or adjust a title-free
 workspace layout for your open windows, and start tiling with `Arrange & start` (choosing `Skip`
-keeps Spaceman paused across launches until you resume and confirm the arrangement). Once
+starts tiling right away without moving your open windows across workspaces; closing the tour
+window early keeps Spaceman paused across launches until you resume). Once
 Accessibility permission and global shortcuts are available, automatic tiling starts at launch.
 
 | Shortcut | Action |
