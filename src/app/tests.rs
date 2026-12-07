@@ -15,6 +15,7 @@ mod empty_workspace_choice;
 mod empty_workspace_move;
 mod exempt_modal_rescue;
 mod float;
+mod float_new_windows;
 mod float_regressions;
 mod focus;
 mod focus_cues;

@@ -176,3 +176,51 @@ fn config_gets_sets_shows_and_resets_per_display_workspaces() {
     );
     assert!(!temp.read().contains("per_display_workspaces"));
 }
+
+#[test]
+fn config_gets_sets_shows_and_resets_float_new_windows() {
+    assert!(!Config::default().float_new_windows());
+    let temp = TempConfig::new("float-new-windows");
+    assert_eq!(
+        temp.run(&["config", "get", "float_new_windows"])
+            .stdout
+            .as_deref(),
+        Some("false")
+    );
+
+    let set_true = temp.run(&["config", "set", "float_new_windows", "true"]);
+    assert_eq!(set_true.exit_code, 0);
+    assert_eq!(
+        set_true.stdout.as_deref(),
+        Some("set float_new_windows = true")
+    );
+    assert!(Config::parse(&temp.read()).unwrap().float_new_windows());
+
+    let show: Value = serde_json::from_str(
+        temp.run(&["config", "show", "--json"])
+            .stdout
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show["settings"]["float_new_windows"], true);
+
+    let saved = save_workspace_monitor_at(
+        &temp.path,
+        WorkspaceId::named('M').unwrap(),
+        &DisplaySelector::Secondary,
+    )
+    .unwrap();
+    assert!(saved.float_new_windows());
+
+    let bad = temp.run(&["config", "set", "float_new_windows", "maybe"]);
+    assert_ne!(bad.exit_code, 0);
+
+    let reset = temp.run(&["config", "reset", "settings.float_new_windows"]);
+    assert_eq!(reset.exit_code, 0);
+    assert_eq!(
+        reset.stdout.as_deref(),
+        Some("reset float_new_windows = false")
+    );
+    assert!(!temp.read().contains("float_new_windows"));
+}

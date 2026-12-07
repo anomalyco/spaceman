@@ -49,6 +49,7 @@ struct AppSettings {
     menu_bar_icon: MenuBarIcon,
     pause_on_builtin_display: bool,
     per_display_workspaces: bool,
+    float_new_windows: bool,
     spacing: Spacing,
 }
 
@@ -68,6 +69,7 @@ impl Default for AppSettings {
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
             per_display_workspaces: false,
+            float_new_windows: false,
             spacing: Spacing::default(),
         }
     }
@@ -161,6 +163,8 @@ struct RawSettings {
     #[serde(default)]
     per_display_workspaces: bool,
     #[serde(default)]
+    float_new_windows: bool,
+    #[serde(default)]
     single_window_max_width: i64,
     #[serde(default)]
     single_window_max_height: i64,
@@ -186,6 +190,7 @@ impl Default for RawSettings {
             menu_bar_icon: MenuBarIcon::default(),
             pause_on_builtin_display: false,
             per_display_workspaces: false,
+            float_new_windows: false,
             single_window_max_width: 0,
             single_window_max_height: 0,
             workspace_order: Vec::new(),
@@ -407,6 +412,7 @@ impl Config {
                 menu_bar_icon: raw.settings.menu_bar_icon,
                 pause_on_builtin_display: raw.settings.pause_on_builtin_display,
                 per_display_workspaces: raw.settings.per_display_workspaces,
+                float_new_windows: raw.settings.float_new_windows,
                 spacing: raw.settings.spacing()?,
             },
             labs: raw.labs.into(),
@@ -499,6 +505,14 @@ impl Config {
     #[must_use]
     pub const fn per_display_workspaces(&self) -> bool {
         self.settings.per_display_workspaces
+    }
+
+    /// Whether unrecognized newly opened windows start floating instead of tiling
+    /// (`settings.float_new_windows`, default: `false`). Explicit `[[rules]]` and
+    /// remembered relaunch/restart placements still take precedence.
+    #[must_use]
+    pub const fn float_new_windows(&self) -> bool {
+        self.settings.float_new_windows
     }
 
     /// How many fingers the workspace swipe takes: `settings.trackpad_swipe_fingers`

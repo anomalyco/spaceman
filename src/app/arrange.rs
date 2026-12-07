@@ -102,7 +102,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         parked.sort_by(|left, right| left.0.cmp(&right.0));
         for (window, frame) in parked {
-            let resizable = self.workspaces.workspace_of(&window).is_some();
+            let resizable = self.workspaces.workspace_of(&window).is_some()
+                || self.workspaces.is_manual_float(&window);
             if let Some(bundle_id) = self.bundle_id(&window.app).map(str::to_owned) {
                 inventory.add_window(
                     &bundle_id,
@@ -130,6 +131,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .snapshot(0, &outputs)
             .map_err(|error| format!("Observation error: {error}"))?;
         self.arranging = ArrangeState::default();
+        let visible = self.visible_workspaces(&outputs);
         let mut taken: HashMap<&str, usize> = HashMap::new();
         let mut moves = Vec::new();
         let mut floats = Vec::new();
@@ -157,16 +159,37 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let index = taken.entry(arranged.bundle_id.as_str()).or_default();
                 let slot = arranged.slots[(*index).min(arranged.slots.len() - 1)];
                 *index += 1;
-                let owner = self.workspaces.workspace_of_any(&window.id);
                 match slot {
                     ArrangedSlot::Tile(target) if !self.arrangeable(target) => {}
-                    ArrangedSlot::Tile(target) => match owner {
-                        Some(owner) if owner != target => moves.push((window.id.clone(), target)),
-                        Some(_) => {}
-                        None => {
+                    ArrangedSlot::Tile(target) => {
+                        let is_scratchpad = matches!(
+                            self.workspaces.residency(&window.id),
+                            Some(crate::workspace::Residency::Scratchpad { .. })
+                        );
+                        let on_managed_display = visible.iter().any(|resolved| {
+                            self.scope.manages_selector(&resolved.selector)
+                                && resolved.screen.contains_center(window.frame)
+                        });
+                        if self.config.float_new_windows()
+                            && on_managed_display
+                            && self.workspaces.workspace_of(&window.id).is_none()
+                            && !is_scratchpad
+                            && !self.config.patch(&app.bundle_id, window).floats()
+                        {
+                            self.workspaces.forget_floating(&window.id);
                             self.arranging.targets.insert(window.id.clone(), target);
+                        } else {
+                            match self.workspaces.workspace_of_any(&window.id) {
+                                Some(owner) if owner != target => {
+                                    moves.push((window.id.clone(), target));
+                                }
+                                Some(_) => {}
+                                None => {
+                                    self.arranging.targets.insert(window.id.clone(), target);
+                                }
+                            }
                         }
-                    },
+                    }
                     ArrangedSlot::Float => match self.workspaces.workspace_of(&window.id) {
                         Some(owner) => floats.push((window.id.clone(), owner)),
                         None => {

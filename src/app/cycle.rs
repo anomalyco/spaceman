@@ -573,10 +573,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.settle_native_fullscreen_positions(workspace, fullscreen_positions, server_frames);
         self.log_binding_decisions(workspace, &restored_decisions, affinity_policy);
         self.log_binding_decisions(workspace, &added_decisions, affinity_policy);
+        let floated_deferred = self.float_inserted_deferred(
+            workspace,
+            &added_decisions,
+            &affinity_policy.deferred_default_floats,
+            server_frames,
+        );
         for decision in &added_decisions {
             let Decision::WindowInserted { window, .. } = decision else {
                 continue;
             };
+            if floated_deferred.contains(window) {
+                continue;
+            }
             let affinity = affinity_policy.windows.get(window).copied();
             let source = match affinity {
                 Some(FrozenWindowAffinity::ExplicitRoute(_)) => PlacementSource::Rule,
@@ -603,7 +612,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let inserted: Vec<_> = added_decisions
             .iter()
             .filter_map(|decision| match decision {
-                Decision::WindowInserted { window, .. } => Some(window),
+                Decision::WindowInserted { window, .. } if !floated_deferred.contains(window) => {
+                    Some(window)
+                }
                 _ => None,
             })
             .collect();
@@ -621,6 +632,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         self.workspaces.prune_intents(workspace);
         self.clear_fullscreen_restore_if_inactive(workspace);
+        self.released_set_aside_tiles
+            .retain(|window| !bound.contains(window));
         self.frame_state[workspace.index()].retain_windows(&bound);
         let workspaces = &self.workspaces;
         self.minimum_sizes

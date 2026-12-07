@@ -164,3 +164,183 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Some((source.id.clone(), target))
     }
 }
+
+impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
+    /// Whether `window` is a previously tiled window waiting to return from native fullscreen
+    /// (#884), a macOS Desktop Space round trip (#826), or a `⌘M`/`⌘H` set-aside (#668).
+    pub(super) fn is_released_tile(&self, window: &crate::PhysicalWindowId) -> bool {
+        self.fullscreen_home(window).is_some()
+            || self
+                .space_transition
+                .departed_layouts
+                .contains_window(window)
+            || self.released_set_aside_tiles.contains(window)
+    }
+
+    /// Whether an unowned window should default to floating under `settings.float_new_windows`.
+    /// Sits strictly below explicit `[[rules]]`, recalled relaunch placements, setup tour targets,
+    /// saved Desktop Space round trips (#826), released set-aside tiles (#668), and native
+    /// fullscreen returns (#884).
+    pub(super) fn should_default_float(
+        &self,
+        window: &crate::PhysicalWindowId,
+        rule_management: Option<crate::config::Management>,
+        already_floating: bool,
+        has_recall: bool,
+    ) -> bool {
+        self.config.float_new_windows()
+            && self.workspaces.residency(window).is_none()
+            && rule_management.is_none()
+            && !already_floating
+            && !has_recall
+            && self.arranged_target(window).is_none()
+            && !self.is_released_tile(window)
+    }
+
+    /// Gives an already-tiled app's native-tab switches a chance to replace or reserve a slot
+    /// before `settings.float_new_windows` floats an unbound window (#905).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shares per-cycle handoff caches and deferred-float tracking"
+    )]
+    pub(super) fn defer_default_float_for_tab(
+        &mut self,
+        app: &crate::ObservedApplication,
+        window: &crate::ObservedWindow,
+        route_home: Option<WorkspaceId>,
+        focused: Option<&crate::PhysicalWindowId>,
+        windows: &[crate::ObservedWindow],
+        visible: &[ResolvedWorkspace],
+        onscreen: &mut Option<Option<HashMap<u32, crate::Rect>>>,
+        held_apps: &mut HashSet<crate::AppInstanceId>,
+        handoff_recheck: &mut Option<Instant>,
+        deferred: &mut HashSet<crate::PhysicalWindowId>,
+    ) -> Option<super::affinity::FrozenWindowAffinity> {
+        let routes_all =
+            route_home.is_some() && self.config.routes_every_window(&app.bundle_id, window);
+        if routes_all {
+            if self.replaces_native_tab(&app.bundle_id, window, focused, windows, visible) {
+                return Some(super::affinity::FrozenWindowAffinity::CurrentDisplay);
+            }
+            if let Some(deadline) = self.hold_tab_handoff(window, focused, windows, visible) {
+                held_apps.insert(app.id.clone());
+                *handoff_recheck =
+                    Some(handoff_recheck.map_or(deadline, |at: Instant| at.min(deadline)));
+                return Some(super::affinity::FrozenWindowAffinity::Ignored);
+            }
+            return None;
+        }
+        if let Some(resolved) = visible
+            .iter()
+            .find(|resolved| resolved.screen.contains_center(window.frame))
+        {
+            let has_missing_or_unresolved = self
+                .workspaces
+                .engine(resolved.workspace)
+                .model()
+                .workspace
+                .slots
+                .iter()
+                .any(|slot| {
+                    slot.identity_window().app == app.id
+                        && slot
+                            .bound_window()
+                            .is_none_or(|bound| !windows.iter().any(|obs| obs.id == *bound))
+                });
+            if has_missing_or_unresolved {
+                deferred.insert(window.id.clone());
+                return Some(super::affinity::FrozenWindowAffinity::CurrentDisplay);
+            }
+        }
+        let deadline =
+            self.hold_non_routed_tab_handoff(window, focused, windows, visible, onscreen)?;
+        held_apps.insert(app.id.clone());
+        *handoff_recheck = Some(handoff_recheck.map_or(deadline, |at: Instant| at.min(deadline)));
+        Some(super::affinity::FrozenWindowAffinity::Ignored)
+    }
+
+    /// Turns any `deferred_default_floats` candidate that reconciliation emitted as a brand-new
+    /// `WindowInserted` (neither replacing a slot nor reserved as `Unresolved`) into a manual
+    /// float before layout writes run (#905).
+    pub(super) fn float_inserted_deferred(
+        &mut self,
+        workspace: WorkspaceId,
+        decisions: &[Decision],
+        deferred: &HashSet<crate::PhysicalWindowId>,
+        server_frames: Option<&HashMap<u32, crate::Rect>>,
+    ) -> HashSet<crate::PhysicalWindowId> {
+        let mut floated = HashSet::new();
+        for decision in decisions {
+            match decision {
+                Decision::WindowRemoved { window, .. }
+                    if !self.parked.contains_key(window)
+                        && !self.released_set_aside_tiles.contains(window)
+                        && server_frames
+                            .is_some_and(|frames| frames.contains_key(&window.window_id))
+                        && self.backend.confirms_set_aside(window) =>
+                {
+                    self.released_set_aside_tiles.insert(window.clone());
+                }
+                Decision::WindowInserted { window, .. } if deferred.contains(window) => {
+                    self.forget_window(workspace, window);
+                    self.workspaces.float(
+                        window.clone(),
+                        workspace,
+                        crate::workspace::FloatCause::Manual,
+                    );
+                    self.note_placement(window, crate::journal::PlacementSource::Active, workspace);
+                    log_event!(
+                        "adopt deferred floating {:?} -> workspace {}",
+                        window,
+                        workspace
+                    );
+                    floated.insert(window.clone());
+                }
+                _ => {}
+            }
+        }
+        floated
+    }
+
+    pub(super) fn replaces_native_tab(
+        &mut self,
+        bundle_id: &str,
+        window: &crate::ObservedWindow,
+        focused: Option<&crate::PhysicalWindowId>,
+        windows: &[crate::ObservedWindow],
+        visible: &[ResolvedWorkspace],
+    ) -> bool {
+        if !self.has_positive_tab_evidence(&window.id, focused) {
+            return false;
+        }
+        if focused != Some(&window.id) && !self.tab_handoff_settled(&window.id) {
+            return false;
+        }
+        let Some(resolved) = visible
+            .iter()
+            .find(|resolved| resolved.screen.contains_center(window.frame))
+        else {
+            return false;
+        };
+        // The app's windows that workspace's reconciliation would see as new. It never sees
+        // an ignored window, so an ignored one left open on this display must not make the
+        // incoming tab look ambiguous (#598).
+        let unbound: Vec<_> = windows
+            .iter()
+            .filter(|other| {
+                resolved.screen.contains_center(other.frame)
+                    && self.workspaces.workspace_of_any(&other.id).is_none()
+                    && !self.config.patch(bundle_id, other).is_ignored()
+            })
+            .map(|other| other.id.clone())
+            .collect();
+        self.workspaces
+            .engine(resolved.workspace)
+            .replaces_native_tab(
+                &self.layout_settings(resolved.output),
+                windows,
+                &unbound,
+                focused,
+            )
+    }
+}

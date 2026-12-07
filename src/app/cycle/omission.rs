@@ -238,6 +238,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // ⌘H or ⌘M is not a flaky snapshot; reflow now instead of after the settle.
         if !self.parked.contains_key(window) && self.backend.confirms_set_aside(window) {
             self.note_set_aside_app(&window.app);
+            self.released_set_aside_tiles.insert(window.clone());
             return false;
         }
         // Between an AppKit tab leaving the screen and the next arriving, the app has no
@@ -561,6 +562,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     && self.backend.confirms_set_aside(&window)
                 {
                     self.note_set_aside_app(&window.app);
+                    self.released_set_aside_tiles.insert(window.clone());
                     log_event!(
                         "observation omitted {:?}: minimized or hidden; releasing its slot",
                         window

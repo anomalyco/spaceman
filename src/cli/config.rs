@@ -69,6 +69,7 @@ enum SettingKey {
     MenuBarIcon,
     PauseOnBuiltinDisplay,
     PerDisplayWorkspaces,
+    FloatNewWindows,
     Outer,
     Spacing(SpacingKey),
 }
@@ -89,6 +90,7 @@ impl SettingKey {
             "menu_bar_icon" => Ok(Self::MenuBarIcon),
             "pause_on_builtin_display" => Ok(Self::PauseOnBuiltinDisplay),
             "per_display_workspaces" => Ok(Self::PerDisplayWorkspaces),
+            "float_new_windows" => Ok(Self::FloatNewWindows),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
@@ -96,7 +98,7 @@ impl SettingKey {
                      update_channel, mouse_follows_focus, trackpad_swipe, \
                      trackpad_swipe_fingers, trackpad_swipe_threshold, \
                      trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
-                     per_display_workspaces, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
+                     per_display_workspaces, float_new_windows, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
             }),
@@ -118,6 +120,7 @@ impl SettingKey {
             Self::MenuBarIcon => "menu_bar_icon",
             Self::PauseOnBuiltinDisplay => "pause_on_builtin_display",
             Self::PerDisplayWorkspaces => "per_display_workspaces",
+            Self::FloatNewWindows => "float_new_windows",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
@@ -191,6 +194,10 @@ impl SettingKey {
                 let on = settings.effective_per_display_workspaces();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
+            Self::FloatNewWindows => {
+                let on = settings.effective_float_new_windows();
+                (on.to_string(), serde_json::Value::Bool(on))
+            }
             Self::Outer => {
                 let value = settings.effective_outer();
                 (value.to_string(), serde_json::Value::from(value))
@@ -218,6 +225,7 @@ impl SettingKey {
             Self::MenuBarIcon => settings.menu_bar_icon.is_some(),
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display.is_some(),
             Self::PerDisplayWorkspaces => settings.per_display_workspaces.is_some(),
+            Self::FloatNewWindows => settings.float_new_windows.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -239,6 +247,7 @@ impl SettingKey {
             Self::MenuBarIcon => settings.menu_bar_icon = None,
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display = None,
             Self::PerDisplayWorkspaces => settings.per_display_workspaces = None,
+            Self::FloatNewWindows => settings.float_new_windows = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -419,6 +428,7 @@ enum SettingValue {
     MenuBarIcon(MenuBarIcon),
     PauseOnBuiltinDisplay(bool),
     PerDisplayWorkspaces(bool),
+    FloatNewWindows(bool),
     Outer(i64),
     Spacing(SpacingKey, i64),
     Lab(LabFeature, bool),
@@ -491,13 +501,12 @@ impl SettingValue {
             SettingKey::PauseOnBuiltinDisplay => {
                 parse_switch(Key::Setting(key), raw_value).map(Self::PauseOnBuiltinDisplay)
             }
-            SettingKey::PerDisplayWorkspaces => match raw_value {
-                "true" => Ok(Self::PerDisplayWorkspaces(true)),
-                "false" => Ok(Self::PerDisplayWorkspaces(false)),
-                _ => Err(format!(
-                    "invalid value for per_display_workspaces: expected 'true' or 'false', got {raw_value:?}"
-                )),
-            },
+            SettingKey::PerDisplayWorkspaces => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::PerDisplayWorkspaces)
+            }
+            SettingKey::FloatNewWindows => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::FloatNewWindows)
+            }
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
                 spacing::check_outer(parsed)?;
@@ -620,6 +629,13 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 doc.settings.per_display_workspaces = Some(parsed);
                 (
                     format!("set per_display_workspaces = {parsed}"),
+                    serde_json::Value::Bool(parsed),
+                )
+            }
+            SettingValue::FloatNewWindows(parsed) => {
+                doc.settings.float_new_windows = Some(parsed);
+                (
+                    format!("set float_new_windows = {parsed}"),
                     serde_json::Value::Bool(parsed),
                 )
             }

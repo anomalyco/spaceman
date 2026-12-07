@@ -225,6 +225,18 @@ impl Workspaces {
         )
     }
 
+    /// Whether `window` held a tile before its current float residency.
+    #[must_use]
+    pub(crate) fn is_former_tile(&self, window: &PhysicalWindowId) -> bool {
+        self.residency.former_tiles.contains(window)
+    }
+
+    /// Marks an already-floating `window` as having previously held a tile (for example a
+    /// minimized or Space-returning tile that briefly arrived non-resizable or rule-floated).
+    pub(crate) fn mark_former_tile(&mut self, window: PhysicalWindowId) {
+        self.residency.former_tiles.insert(window);
+    }
+
     /// Floats `window`, which held a tile on `workspace` until now, for `cause`, remembering
     /// that it already took its app's first-window route. The window must hold no tile.
     pub(crate) fn float_former_tile(
