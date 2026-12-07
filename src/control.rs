@@ -306,6 +306,7 @@ fn parse_line(line: &str) -> Result<Command, String> {
         ["switch-target", workspace, rest @ ..] => WorkerAction::SwitchTarget {
             workspace: WorkspaceId::parse(workspace)?,
             target: parse_switch_target(rest)?,
+            from_control: true,
         },
         ["back-and-forth"] => WorkerAction::WorkspaceBackAndForth,
         ["move", target] => match WorkspaceStep::parse(target) {
@@ -393,6 +394,7 @@ mod tests {
             WorkerAction::SwitchTarget {
                 workspace: three,
                 target: None,
+                from_control: true,
             }
         );
         assert_eq!(
@@ -400,6 +402,7 @@ mod tests {
             WorkerAction::SwitchTarget {
                 workspace: three,
                 target: Some(SwitchWindowTarget::Slot(crate::SlotId(12))),
+                from_control: true,
             }
         );
         assert_eq!(
@@ -407,6 +410,7 @@ mod tests {
             WorkerAction::SwitchTarget {
                 workspace: WorkspaceId::named('D').unwrap(),
                 target: Some(SwitchWindowTarget::Window(4021)),
+                from_control: true,
             }
         );
         assert!(parse_line("switch-target").is_err());

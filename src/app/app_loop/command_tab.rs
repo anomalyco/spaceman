@@ -365,7 +365,11 @@ impl MainThreadAgent {
         }
         match outcome.command {
             Some(SwitcherCommand::Switch { workspace, target }) => {
-                self.switcher_worker_action(WorkerAction::SwitchTarget { workspace, target });
+                self.switcher_worker_action(WorkerAction::SwitchTarget {
+                    workspace,
+                    target,
+                    from_control: false,
+                });
             }
             Some(SwitcherCommand::Bring {
                 workspace,

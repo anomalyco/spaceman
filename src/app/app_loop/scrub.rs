@@ -412,6 +412,7 @@ mod tests {
         assert!(changes_workspace(&WorkerAction::SwitchTarget {
             workspace: ws1,
             target: None,
+            from_control: false,
         }));
         assert!(changes_workspace(&WorkerAction::SwitcherBring {
             workspace: ws1,
