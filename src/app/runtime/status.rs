@@ -50,12 +50,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
     }
 
-    /// A display's visible workspace and every other one holding windows, in order:
-    /// the rows of its menu section and the stops of a swipe.
-    pub(in crate::app) fn listed_workspaces(
+    /// A display's managed, enabled workspaces in configured order.
+    fn managed_workspaces_for_display(
         &self,
         display_id: &str,
-        current: Option<WorkspaceId>,
         outputs: &macos::DisplayOutputs,
     ) -> Vec<WorkspaceId> {
         self.ordered_workspaces_for_display(display_id, outputs)
@@ -65,8 +63,52 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.workspaces.is_enabled(*workspace)
                     && self.scope.manages_selector(selector)
                     && outputs.resolve(selector).id == display_id
-                    && (current == Some(*workspace)
-                        || !self.workspaces.windows(*workspace).is_empty())
+            })
+            .collect()
+    }
+
+    /// A display's visible workspace and every other one holding windows, in order:
+    /// the rows of the HUD and the stops of a swipe.
+    pub(in crate::app) fn listed_workspaces(
+        &self,
+        display_id: &str,
+        current: Option<WorkspaceId>,
+        outputs: &macos::DisplayOutputs,
+    ) -> Vec<WorkspaceId> {
+        self.managed_workspaces_for_display(display_id, outputs)
+            .into_iter()
+            .filter(|workspace| {
+                current == Some(*workspace) || !self.workspaces.windows(*workspace).is_empty()
+            })
+            .collect()
+    }
+
+    /// A display's status-menu rows: its visible and occupied workspaces, plus its first empty
+    /// enabled workspace (in configured order) when the visible workspace already holds windows,
+    /// so clicking the menu bar can switch straight into an empty workspace.
+    pub(in crate::app) fn menu_workspaces(
+        &self,
+        display_id: &str,
+        current: Option<WorkspaceId>,
+        outputs: &macos::DisplayOutputs,
+    ) -> Vec<WorkspaceId> {
+        let eligible = self.managed_workspaces_for_display(display_id, outputs);
+        let next_empty = current
+            .filter(|workspace| {
+                !eligible.contains(workspace) || !self.workspaces.windows(*workspace).is_empty()
+            })
+            .and_then(|_| {
+                eligible
+                    .iter()
+                    .copied()
+                    .find(|workspace| self.workspaces.windows(*workspace).is_empty())
+            });
+        eligible
+            .into_iter()
+            .filter(|workspace| {
+                current == Some(*workspace)
+                    || next_empty == Some(*workspace)
+                    || !self.workspaces.windows(*workspace).is_empty()
             })
             .collect()
     }

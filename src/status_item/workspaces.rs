@@ -1,10 +1,12 @@
 //! Workspace rows in the status menu: a section per display, a check on each display's visible
-//! workspace, the icons of the apps on it, and its Option shortcut. Choosing a row switches to it.
+//! workspace, the icons of the apps on it (or a muted "Empty" hint when empty), and its Option
+//! shortcut. Choosing a row switches to it.
 
 use objc2::{AnyThread, MainThreadMarker, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::{
-    NSAttachmentAttributeName, NSControlStateValueOn, NSEventModifierFlags, NSFont,
-    NSFontAttributeName, NSImage, NSMenuItem, NSRunningApplication, NSTextAttachment,
+    NSAttachmentAttributeName, NSColor, NSControlStateValueOn, NSEventModifierFlags, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSMenuItem, NSRunningApplication,
+    NSTextAttachment,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
@@ -87,7 +89,9 @@ fn item(
         .filter_map(|app| app.icon())
         .take(MAX_ICONS)
         .collect::<Vec<_>>();
-    if !icons.is_empty() {
+    if workspace.apps.is_empty() {
+        item.setAttributedTitle(Some(&title_empty(&label)));
+    } else if !icons.is_empty() {
         item.setAttributedTitle(Some(&title_with_icons(&label, &icons)));
     }
     let names = apps
@@ -111,6 +115,39 @@ pub(crate) fn key_equivalent(workspace: WorkspaceId) -> String {
 
 /// The character AppKit draws a text attachment in place of (`NSAttachmentCharacter`).
 const OBJECT_REPLACEMENT: &str = "\u{fffc}";
+
+/// `label` in the menu font followed by a muted "Empty" hint aligned with app icon columns.
+fn title_empty(label: &str) -> Retained<NSAttributedString> {
+    let font = NSFont::menuFontOfSize(0.0);
+    let muted = NSColor::secondaryLabelColor();
+    // SAFETY: `NSFontAttributeName` and `NSForegroundColorAttributeName` are immutable AppKit constants.
+    let (font_key, color_key) = unsafe { (NSFontAttributeName, NSForegroundColorAttributeName) };
+    let label_attributes =
+        NSDictionary::<NSString, AnyObject>::from_slices(&[font_key], &[font.as_ref()]);
+    let empty_attributes = NSDictionary::<NSString, AnyObject>::from_slices(
+        &[font_key, color_key],
+        &[font.as_ref(), muted.as_ref()],
+    );
+    // SAFETY: the dictionaries map `NSFontAttributeName` to an `NSFont` and
+    // `NSForegroundColorAttributeName` to an `NSColor`, as AppKit expects.
+    let title = unsafe {
+        NSMutableAttributedString::initWithString_attributes(
+            NSMutableAttributedString::alloc(),
+            &NSString::from_str(&format!("{label}   ")),
+            Some(&label_attributes),
+        )
+    };
+    // SAFETY: as above.
+    let empty = unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str("Empty"),
+            Some(&empty_attributes),
+        )
+    };
+    title.appendAttributedString(&empty);
+    title.into_super()
+}
 
 /// `label` in the menu font followed by `icons`, centred on its cap height.
 fn title_with_icons(label: &str, icons: &[Retained<NSImage>]) -> Retained<NSAttributedString> {
@@ -171,6 +208,12 @@ fn title_with_icons(label: &str, icons: &[Retained<NSImage>]) -> Retained<NSAttr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_title_matches_icon_spacing_with_muted_hint() {
+        let title = title_empty("2");
+        assert_eq!(title.string().to_string(), "2   Empty");
+    }
 
     #[test]
     fn key_equivalents_match_the_global_shortcuts() {

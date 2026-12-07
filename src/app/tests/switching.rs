@@ -593,7 +593,7 @@ fn switch_rollback_preserves_original_recovery_frames_and_suppresses_focus_loop(
 }
 
 #[test]
-fn status_menu_lists_each_displays_visible_and_occupied_workspaces() {
+fn status_menu_lists_each_displays_visible_occupied_and_next_empty_workspace() {
     let app_window = |pid, window_id| crate::PhysicalWindowId {
         app: AppInstanceId {
             pid,
@@ -622,11 +622,13 @@ fn status_menu_lists_each_displays_visible_and_occupied_workspaces() {
                 display: "Main".into(),
                 workspaces: vec![
                     entry(WorkspaceId::ONE, true, &[7, 8]),
+                    entry(WorkspaceId::TWO, false, &[]),
                     entry(three, false, &[9]),
                 ],
             },
             status_item::DisplayWorkspaces {
                 display: "Secondary".into(),
+                // Already sitting on an empty workspace, so no extra empty row is added.
                 workspaces: vec![entry(WorkspaceId::SIX, true, &[])],
             },
         ]
@@ -634,11 +636,11 @@ fn status_menu_lists_each_displays_visible_and_occupied_workspaces() {
 
     runtime.workspaces.switch(three);
     let menu = runtime.status(0, &outputs()).menu;
-
     assert_eq!(
         menu[0].workspaces,
         vec![
             entry(WorkspaceId::ONE, false, &[7, 8]),
+            entry(WorkspaceId::TWO, false, &[]),
             entry(three, true, &[9]),
         ]
     );
