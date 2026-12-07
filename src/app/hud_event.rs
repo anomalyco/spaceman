@@ -4,8 +4,8 @@
 use super::{bridge::hud_preview_rect, *};
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
-    /// Per display (left to right then top to bottom), its visible workspace and every other
-    /// workspace holding windows.
+    /// Per display (left to right then top to bottom), its visible and occupied workspaces, plus
+    /// its first empty enabled workspace when the visible one is already occupied.
     pub(super) fn workspace_menu(
         &self,
         visible: &[ResolvedWorkspace],
@@ -20,7 +20,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .find(|resolved| resolved.display_id == display.id)
                     .map(|resolved| resolved.workspace);
                 let workspaces = self
-                    .listed_workspaces(&display.id, current, outputs)
+                    .menu_workspaces(&display.id, current, outputs)
                     .into_iter()
                     .map(|workspace| {
                         let mut apps = Vec::new();
