@@ -109,6 +109,11 @@ pub(super) struct FocusTracker {
     last_warp: Option<(i32, i32)>,
     /// Managed windows by accepted focus, across workspaces: the Desk Switcher's order.
     mru: crate::window_mru::WindowMru,
+    /// The last accepted focus and the shown workspace it sat on, managed or
+    /// not: a floating or ignored window never leads the history above, and a
+    /// closed float leaves it at once, yet closing either can hand focus to a
+    /// parked sibling (#906).
+    shown_focus: Option<(PhysicalWindowId, WorkspaceId)>,
     /// When focus (or an explicit workspace choice / consumed desktop click) was last
     /// established, so passive empty-desktop click detection only reacts to newer clicks.
     last_focus_at: Option<Instant>,
@@ -546,6 +551,19 @@ impl FocusTracker {
         &mut self.mru
     }
 
+    /// The last accepted focus on a shown workspace, and that workspace.
+    pub(super) const fn shown_focus(&self) -> Option<&(PhysicalWindowId, WorkspaceId)> {
+        self.shown_focus.as_ref()
+    }
+
+    pub(super) fn note_shown_focus(&mut self, window: PhysicalWindowId, workspace: WorkspaceId) {
+        self.shown_focus = Some((window, workspace));
+    }
+
+    pub(super) fn forget_shown_focus(&mut self) {
+        self.shown_focus = None;
+    }
+
     /// Remembers that the workspace took focus. The first record after a launch
     /// seeds the previous workspace from seed, so Option+Tab works at once.
     pub(super) fn record_workspace(
@@ -614,6 +632,11 @@ impl FocusTracker {
         }
         if self.fullscreen_restore.remove(&source) {
             self.fullscreen_restore.insert(target);
+        }
+        if let Some((_, workspace)) = &mut self.shown_focus
+            && *workspace == source
+        {
+            *workspace = target;
         }
     }
 }

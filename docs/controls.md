@@ -48,7 +48,9 @@ its tiles in stable order (if focus is on another display, the first press bring
 second cycles); clicking an active workspace in the menu bar or HUD keeps current focus. Choosing an
 empty workspace makes it the target for subsequent commands until another window takes focus.
 Externally activating a window on a hidden workspace (via the Dock, notifications, or native
-`⌘Tab`) switches its display to that workspace; pinned windows never trigger a switch.
+`⌘Tab`) switches its display to that workspace; pinned windows never trigger a switch. Closing,
+minimizing, or hiding the focused window (tiled, floating, or ignored) keeps its workspace shown
+even when macOS hands focus to another window of the same app on a hidden workspace.
 `Option+Shift+Tab` (`ctl move-workspace`) moves the focused workspace to another display, promotes
 the source display's previous workspace, parks the displaced target workspace, preserves Fullscreen
 Layout and focus, and persists the monitor assignment (or swaps matching `1`–`10` workspaces when

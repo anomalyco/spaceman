@@ -135,6 +135,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if focused_is_frontmost && let Some(reported) = focused.as_ref() {
                 self.note_mru_focus(reported);
             }
+            self.note_shown_focus(
+                focused.as_ref().filter(|_| focused_is_frontmost),
+                frontmost.as_ref(),
+                focus_workspace,
+                &visible,
+                server_snapshot.as_ref(),
+            );
             if let Some(workspace) = focus_workspace {
                 if !visible
                     .iter()
