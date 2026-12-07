@@ -139,6 +139,15 @@ impl DepartedSpaces {
         self.fullscreen_tiles.clear();
     }
 
+    /// Whether `window` belongs to a saved Desktop Space layout waiting to return (#826).
+    pub(in crate::app) fn contains_window(&self, window: &crate::PhysicalWindowId) -> bool {
+        self.by_target
+            .values()
+            .flatten()
+            .chain(self.provisional.values())
+            .any(|snapshot| snapshot.windows.contains(window))
+    }
+
     pub(in crate::app) fn forget_workspace(&mut self, workspace: WorkspaceId) {
         self.by_target.retain(|(ws, _), _| *ws != workspace);
         self.provisional.retain(|(ws, _), _| *ws != workspace);

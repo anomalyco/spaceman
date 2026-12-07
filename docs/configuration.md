@@ -52,6 +52,7 @@ trackpad_swipe_suppress_scroll = true # default: true; suppress app scroll durin
 menu_bar_icon = "full"                # default: "full"; or "compact", "off"
 pause_on_builtin_display = false      # default: false; auto-pause on laptop screen alone
 per_display_workspaces = false        # default: false; independent 1-10 per display
+float_new_windows = false             # default: false; open unrecognized new windows floating
 single_window_max_width = 0           # default: 0 (off); or 320 through 16384 points
 single_window_max_height = 0          # default: 0 (off); or 320 through 16384 points
 workspace_order = []                  # default: []; workspaces listed first, in order
@@ -194,6 +195,8 @@ workspace and applies immediately to future windows without rearranging existing
   their new longer side while preserving order and weights; splits set manually (`Option+/`, pointer
   drops, or perpendicular moves) keep their axis across closes and restarts.
 - `"columns"`: each new window joins the focused tile's split as an equal sibling.
+
+`settings.float_new_windows` (default `false`, TOML/CLI: `spaceman config set float_new_windows true`) opens unrecognized new windows floating at their native size without resizing existing tiles. Precedence is explicit `[[rules]]` first, then saved workspace/relaunch placement, then `float_new_windows`. Already-tiled windows, native-tab switches, and windows returning from native fullscreen stay tiled; press `Option+Shift+Space` to tile any floating window into the chosen `layout` (`dwindle` or `columns`).
 
 ## Gaps, Screen Edges, and Single-Window Width
 

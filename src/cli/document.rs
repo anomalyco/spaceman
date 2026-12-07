@@ -90,6 +90,8 @@ pub(crate) struct SettingsDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_display_workspaces: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_new_windows: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_height: Option<i64>,
@@ -143,6 +145,7 @@ impl SettingsDoc {
             && self.menu_bar_icon.is_none()
             && self.pause_on_builtin_display.is_none()
             && self.per_display_workspaces.is_none()
+            && self.float_new_windows.is_none()
             && self.single_window_max_width.is_none()
             && self.single_window_max_height.is_none()
             && self.workspace_order.is_none()
@@ -269,6 +272,10 @@ impl SettingsDoc {
     pub(crate) fn effective_per_display_workspaces(&self) -> bool {
         self.per_display_workspaces.unwrap_or(false)
     }
+
+    pub(crate) fn effective_float_new_windows(&self) -> bool {
+        self.float_new_windows.unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -313,6 +320,7 @@ pub(crate) struct EffectiveSettings {
     pub menu_bar_icon: &'static str,
     pub pause_on_builtin_display: bool,
     pub per_display_workspaces: bool,
+    pub float_new_windows: bool,
     pub single_window_max_width: i32,
     pub single_window_max_height: i32,
     pub workspace_order: Vec<WorkspaceId>,
@@ -435,6 +443,7 @@ impl ConfigDoc {
             menu_bar_icon: self.settings.effective_menu_bar_icon().as_str(),
             pause_on_builtin_display: self.settings.effective_pause_on_builtin_display(),
             per_display_workspaces: self.settings.effective_per_display_workspaces(),
+            float_new_windows: self.settings.effective_float_new_windows(),
             single_window_max_width: spacing.single_window_max_width,
             single_window_max_height: spacing.single_window_max_height,
             workspace_order: self.settings.workspace_order.clone().unwrap_or_default(),

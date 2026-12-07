@@ -473,6 +473,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 workspace
             );
             self.forget_window(workspace, &window);
+            self.released_set_aside_tiles.insert(window.clone());
             incoming.retain(|other| other != &window);
             released.push(window);
         }
