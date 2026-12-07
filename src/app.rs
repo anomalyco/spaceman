@@ -290,6 +290,10 @@ pub(crate) enum WorkerAction {
     SwitchTarget {
         workspace: WorkspaceId,
         target: Option<crate::window_mru::SwitchWindowTarget>,
+        /// `ctl switch-target`: with per-display workspaces a number names the focused
+        /// display's workspace (as `ctl switch`'s does), or the display whose workspace of that
+        /// number holds `target`. The Desk Switcher names its exact workspace.
+        from_control: bool,
     },
     /// The `⌘Tab` switcher's `M`: move `target` from `workspace` to `to` and focus it there.
     SwitcherBring {
@@ -368,10 +372,12 @@ impl WorkerAction {
             Self::SwitchTarget {
                 workspace,
                 target: Some(target),
+                ..
             } => format!("switch to {target} on workspace {workspace} queued"),
             Self::SwitchTarget {
                 workspace,
                 target: None,
+                ..
             } => format!("switch to workspace {workspace} queued"),
             Self::SwitcherBring { target, to, .. } => {
                 format!("bring {target} to workspace {to} queued")

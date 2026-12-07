@@ -327,7 +327,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             WorkerAction::SelectWorkspace(workspace) => {
                 self.switch_target(workspace, None, outputs, cancelled, origin)
             }
-            WorkerAction::SwitchTarget { workspace, target } => {
+            WorkerAction::SwitchTarget {
+                workspace,
+                target,
+                from_control,
+            } => {
+                let workspace =
+                    self.resolve_switch_target(workspace, target, from_control, &outputs);
                 self.switch_target(workspace, target, outputs, cancelled, origin)
             }
             WorkerAction::SwitcherBring {

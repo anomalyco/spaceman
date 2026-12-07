@@ -356,11 +356,13 @@ have those windows cascaded back onto the display first so recall and tiling can
 
 By default, workspaces `1`–`5` use `main` and `6`–`10` use `secondary`. Setting
 `settings.per_display_workspaces = true` (Settings › Workspaces › `Separate workspaces per display`)
-gives each connected display its own independent workspaces `1`–`10`: shortcuts and `route` rules
-target `1`–`10` on the focused display (ignoring any `[[workspaces]] monitor` setting on `1`–`10`,
-while named workspaces `A`–`Z` keep their `monitor` assignments), `Option+Shift+Tab` moves a
-workspace's windows to the matching number on the next display, and unplugging an external display
-rehomes its windows onto the main display's `1`–`10`.
+gives each connected display its own independent workspaces `1`–`10`: shortcuts, `route` rules, and
+`ctl switch`/`switch-target` target `1`–`10` on the focused display (ignoring any
+`[[workspaces]] monitor` setting on `1`–`10`, while named workspaces `A`–`Z` keep their `monitor`
+assignments), `Option+Shift+Tab` moves a workspace's windows to the matching number on the next
+display, and unplugging an external display rehomes its windows onto the main display's `1`–`10`.
+`ctl switch-target N --window ID` (or `--slot ID`) shows workspace `N` of whichever display holds
+that window.
 
 When `per_display_workspaces = false` (and for named workspaces `A`–`Z`), `[[workspaces]] monitor`
 accepts `"main"`, `"secondary"` (first non-main display), or an exact display UUID or name from
