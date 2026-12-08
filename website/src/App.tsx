@@ -143,7 +143,7 @@ function Product() {
           <p className="text-[13px] leading-5 text-[#6b6e76]">
             Later updates arrive inside the app. Check the download against its{" "}
             <a href={CHECKSUM_URL} className="text-[#9a9ca3] underline decoration-white/20 underline-offset-4 transition-colors hover:text-[#f3f4f6]">SHA-256</a>.
-            {" "}Spaceman isn't on Homebrew: <code className="font-mono text-[12px] text-[#9a9ca3]">brew install spaceman</code> installs a different app with the same name.
+            {" "}On Homebrew, use <code className="font-mono text-[12px] text-[#9a9ca3]">brew install --cask anomalyco/tap/spaceman</code>; bare <code className="font-mono text-[12px] text-[#9a9ca3]">brew install spaceman</code> installs a different app with the same name.
           </p>
         </div>
       </section>
