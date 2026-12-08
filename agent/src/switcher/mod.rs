@@ -20,7 +20,7 @@ mod tests;
 mod tiles;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -49,8 +49,9 @@ use crate::{
 /// exact centre with the desks and their shadows below.
 const PANEL_SIZE: (f32, f32) = (1440.0, 760.0);
 /// Native Liquid Glass views the panel may host: the pill, every desk capsule, every float orb
-/// and the drag ghost.
-const MAX_GLASS: usize = 32;
+/// and the drag ghost. Matches Rune's per-window `MAX_NATIVE_MATERIALS_CAP` (64); Rune creates
+/// `NSGlassEffectView` instances lazily for visible surfaces only.
+const MAX_GLASS: usize = 64;
 /// What each glass surface's Core Animation shadow needs past its edge (14 pt drop, 32 pt blur).
 const SHADOW_REACH: f32 = 48.0;
 
@@ -191,6 +192,10 @@ struct DriverInner {
     handle: OverlayHandle<SwitcherOverlay>,
     apps: apps::Catalog,
     display: Option<String>,
+    /// Bundle IDs whose small icon and display name have already been forwarded into `SwitcherOverlay`.
+    sent_bundles: HashSet<String>,
+    /// Bundle IDs whose large pill icon has already been forwarded into `SwitcherOverlay`.
+    sent_pill_bundles: HashSet<String>,
 }
 
 /// Main-thread handle to the prewarmed Desk Switcher overlay panel.
@@ -247,6 +252,8 @@ pub fn install<S: 'static>(
             handle,
             apps: apps::Catalog::with_shared(shared_apps),
             display: None,
+            sent_bundles: HashSet::new(),
+            sent_pill_bundles: HashSet::new(),
         })),
         open,
     }
@@ -286,8 +293,18 @@ impl SwitcherDriver {
         }
 
         let reduce_motion = overlay::reduce_motion();
-        let (icons, names) = inner.apps.icons_and_names(bundles(&state.snapshot));
-        let pill_icons = inner.apps.large_icons(pill_bundles(&state));
+        let new_bundles = unsent_bundles(bundles(&state.snapshot), &mut inner.sent_bundles);
+        let (icons, names) = if new_bundles.is_empty() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            inner.apps.icons_and_names(&new_bundles)
+        };
+        let new_pill_bundles = unsent_bundles(pill_bundles(&state), &mut inner.sent_pill_bundles);
+        let pill_icons = if new_pill_bundles.is_empty() {
+            HashMap::new()
+        } else {
+            inner.apps.large_icons(&new_pill_bundles)
+        };
         let sizes = display_sizes();
         let placement = target_display(&state.snapshot, &sizes);
         let retarget = inner.display != placement.id;
@@ -310,9 +327,15 @@ impl SwitcherDriver {
             let opening = !overlay.shown;
             overlay.display = placement.native_id;
             overlay.state = state;
-            overlay.icons.extend(icons);
-            overlay.pill_icons.extend(pill_icons);
-            overlay.names.extend(names);
+            if !icons.is_empty() {
+                overlay.icons.extend(icons);
+            }
+            if !pill_icons.is_empty() {
+                overlay.pill_icons.extend(pill_icons);
+            }
+            if !names.is_empty() {
+                overlay.names.extend(names);
+            }
             overlay.reduce_motion = reduce_motion;
             // Keyboard/session state updates take precedence over stale pointer hover.
             if overlay.hovered != overlay.state.selected {
@@ -371,6 +394,21 @@ fn target_display(
         target: DisplayTarget::Primary,
         top_margin: 140.0,
     }
+}
+
+/// Collects bundle IDs not yet recorded in `sent`, inserting each new one once.
+fn unsent_bundles<'a>(
+    bundle_ids: impl IntoIterator<Item = &'a String>,
+    sent: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for bundle_id in bundle_ids {
+        if !sent.contains(bundle_id) {
+            sent.insert(bundle_id.clone());
+            missing.push(bundle_id.clone());
+        }
+    }
+    missing
 }
 
 /// The apps in the top row, whose icons draw big enough to need [`apps::Catalog::large_icons`].
@@ -471,4 +509,27 @@ fn overlay_view(overlay: &SwitcherOverlay, cx: &mut Cx<SwitcherOverlay>) -> El {
                 .center()
                 .children(content),
         )
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn unsent_bundles_returns_only_new_entries_across_hover_updates() {
+        let safari = "com.apple.Safari".to_owned();
+        let terminal = "com.apple.Terminal".to_owned();
+        let notes = "com.apple.Notes".to_owned();
+        let mut sent = HashSet::new();
+
+        assert_eq!(
+            unsent_bundles([&safari, &terminal, &safari], &mut sent),
+            vec![safari.clone(), terminal.clone()]
+        );
+        assert!(unsent_bundles([&safari, &terminal], &mut sent).is_empty());
+        assert_eq!(
+            unsent_bundles([&safari, &notes, &terminal], &mut sent),
+            vec![notes]
+        );
+    }
 }
