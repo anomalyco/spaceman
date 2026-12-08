@@ -275,12 +275,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.omitted_windows.remove(window);
         } else {
             // Undo onto the frame it had, not the display it was heading to.
-            if plan.recovery != plan.original && !self.record_recovery(window, plan.original) {
-                let display = self.recovery_display(plan.original);
-                self.parked.insert(window.clone(), plan.original, display);
+            // If reverting the durable record fails, `record_recovery` already rolled
+            // `self.parked` back to what remains on disk (`plan.recovery`); never
+            // diverge memory from disk by inserting an unpersisted frame.
+            if plan.recovery != plan.original {
+                let _: bool = self.record_recovery(window, plan.original);
             }
             if !plan.was_parked {
-                let _: macos::ApplyOutcome = self.restore_window(window);
+                let target = self.restore_target(plan.original);
+                let _: macos::ApplyOutcome = self.restore_window_to(window, target);
             }
         }
         outcome

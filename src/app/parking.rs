@@ -370,6 +370,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
 
         let mut restored = Vec::new();
+        let mut gone_windows = Vec::new();
         let mut applied_parks = Vec::new();
         for (workspace, window, frame, target, from) in candidates {
             let record = self.parked.record(&window).cloned();
@@ -393,7 +394,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
                 macos::ApplyOutcome::Gone => {
                     restored.extend(self.parked.remove(&window).map(|r| (window.clone(), r)));
-                    self.forget_window(workspace, &window);
+                    gone_windows.push((workspace, window));
                 }
                 _ => {
                     *failed += 1;
@@ -407,6 +408,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.record_parked_app_dialogs(all_departing, &applied_parks);
         self.persist_removals_or_rollback(restored);
+        for (workspace, window) in gone_windows {
+            if !self.parked.contains_key(&window) {
+                self.forget_window(workspace, &window);
+            }
+        }
         fullscreen_hud
     }
 

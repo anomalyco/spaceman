@@ -358,6 +358,11 @@ impl WindowMemory {
                 .returning
                 .iter()
                 .find(|candidate| !self.apps.contains_key(*candidate))
+                .or_else(|| {
+                    self.returning.iter().min_by_key(|candidate| {
+                        self.apps.get(*candidate).map_or(0, |app| app.updated_at)
+                    })
+                })
                 .cloned()
             else {
                 return false;
@@ -1319,5 +1324,36 @@ mod tests {
             ),
         ];
         assert_eq!(assign(&remembered, &same_origin), vec![(30, 1), (40, 0)]);
+    }
+
+    #[test]
+    fn mark_returning_evicts_oldest_updated_at_when_full_and_all_recorded() {
+        let mut memory = WindowMemory::default();
+        let placement = RememberedWindow {
+            workspace: WorkspaceId::ONE,
+            frame: Rect {
+                x: 10,
+                y: 20,
+                width: 400,
+                height: 300,
+            },
+            floating: false,
+            tile: None,
+            document: None,
+            title: None,
+        };
+        for i in 0..MAX_APPS {
+            let bundle = format!("com.example.app{i:03}");
+            // Give app007 the smallest timestamp so eviction proves updated_at order, not lexical.
+            let ts = if i == 7 { 1 } else { (i as u64) + 100 };
+            assert!(memory.record(&bundle, vec![placement.clone()], ts));
+            assert!(memory.mark_returning(&bundle));
+        }
+        assert!(memory.returns("com.example.app007"));
+        assert!(memory.mark_returning("com.example.fresh"));
+        assert!(memory.returns("com.example.fresh"));
+        assert!(!memory.returns("com.example.app007"));
+        assert_eq!(memory.returning.len(), MAX_APPS);
+        memory.validate().unwrap();
     }
 }

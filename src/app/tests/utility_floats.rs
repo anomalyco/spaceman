@@ -941,3 +941,36 @@ fn request_focus_and_cycle_focus_on_dragged_pin_record_live_display_workspace() 
     assert_eq!(rt.focus.shown_focus(), Some(&(pin, secondary_ws)));
     assert!(!status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts);
 }
+
+#[test]
+fn shortcut_section_resolves_hidden_home_pin_to_its_visible_display() {
+    let config = Config::parse(
+        "version = 1
+[settings]
+per_display_workspaces = true
+",
+    )
+    .unwrap();
+    let secondary_shown = WorkspaceId::for_pool(1, 1).unwrap();
+    let secondary_hidden_home = WorkspaceId::for_pool(1, 3).unwrap();
+    let pin = sticky(99);
+    let mut backend = FakeBackend::default();
+    backend
+        .frames
+        .insert(pin.clone(), rect(1100, 120, 320, 220));
+    let mut rt = runtime_with_config(backend, config);
+    rt.note_outputs(&outputs());
+    rt.workspaces
+        .own_floating(pin.clone(), secondary_hidden_home);
+    assert!(rt.workspaces.pin(pin.clone()));
+    rt.workspaces.show_on("secondary-id", secondary_shown);
+    // Simulate a pin focused under its hidden home workspace when no live_shown_focus is recorded.
+    rt.focus.forget_shown_focus();
+    rt.record_focused_workspace(secondary_hidden_home);
+    let visible = rt.visible_workspaces(&outputs());
+    let menu = rt.workspace_menu(&visible, &outputs());
+    assert!(
+        !menu[0].bind_number_shortcuts && menu[1].bind_number_shortcuts,
+        "hidden home workspace on Secondary must bind number shortcuts to Secondary, not Main"
+    );
+}
