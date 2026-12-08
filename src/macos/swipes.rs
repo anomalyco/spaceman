@@ -128,6 +128,22 @@ impl SwipeGate {
         self.scrub.reset()
     }
 
+    /// Whether `report` lands fingers on an idle trackpad, after a gap, or as
+    /// a fresh set replacing the old fingers: the start of a new touch sequence.
+    fn starts_touch_sequence(&self, at: f64, report: TouchReport<'_>) -> bool {
+        let stale_limit = if self.scrub_mode && self.scrub.is_scrubbing() {
+            SCRUB_HOLD_STALE_SECONDS
+        } else {
+            STALE_SECONDS
+        };
+        !report.touching.is_empty()
+            && (!self.touching
+                || self
+                    .last_frame
+                    .is_none_or(|last| !(at >= last && at - last <= stale_limit))
+                || self.touches.are_all_new(report.identities))
+    }
+
     /// Feeds one gesture event as AppKit reported it. Empty and partial
     /// reports made while the fingers stay down are skipped (#781). While
     /// macOS may be sliding between desktops, a skipped report still refreshes
@@ -411,6 +427,18 @@ fn pointer_button_down() -> bool {
         || CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left)
 }
 
+/// Combines the left-button press cached from tap events with the live session
+/// state. At a lift or the start of a new touch sequence, a live "up" clears
+/// the cached press, so a release the tap never saw (e.g. across sleep) cannot
+/// suppress later swipes (#918). Presses and drags made while fingers touch
+/// still suppress the current sequence through [`SwipeGate::pointer_pressed`].
+fn pointer_held(cached: &Cell<bool>, live: bool, sequence_boundary: bool) -> bool {
+    if sequence_boundary && !live {
+        cached.set(false);
+    }
+    cached.get() || live
+}
+
 /// Whether macOS Natural scrolling is on (`com.apple.swipescrolldirection` in the
 /// global domain). A missing value is the macOS default, on. Read on every swipe,
 /// so toggling the setting applies to the next one.
@@ -685,11 +713,6 @@ unsafe extern "C-unwind" fn tap_callback(
             identities.clear();
         }
         let live_button_down = pointer_button_down();
-        if touching.is_empty() && !live_button_down {
-            // Self-heal in case a LeftMouseUp was missed outside the tap.
-            context.left_button_down.set(false);
-        }
-        let button_down = context.left_button_down.get() || live_button_down;
         let Ok(mut gate) = context.gate.try_borrow_mut() else {
             return;
         };
@@ -699,6 +722,9 @@ unsafe extern "C-unwind" fn tap_callback(
             lifted,
             identities: &identities,
         };
+        // Self-heal in case a LeftMouseUp was missed outside the tap.
+        let boundary = touching.is_empty() || gate.starts_touch_sequence(at, report);
+        let button_down = pointer_held(&context.left_button_down, live_button_down, boundary);
         let output = gate.report_event(at, report, button_down);
         let note_space_gesture = gate.take_space_gesture_note();
         drop(gate);
@@ -940,6 +966,65 @@ mod tests {
             lifted: false,
             identities: &[],
         }
+    }
+
+    /// Feeds a three-finger slide through the same cached/live button merge as
+    /// the tap callback, with the live button state fixed for the whole slide.
+    fn tap_sweep(
+        gate: &mut SwipeGate,
+        cached: &Cell<bool>,
+        live: bool,
+        start: f64,
+    ) -> Vec<(Swipe, Fingers)> {
+        (0..=20)
+            .filter_map(|step| {
+                let x = 0.2 + 0.4 * f64::from(step) / 20.0;
+                let touches = fingers(x, 0.5, 3);
+                let at = start + f64::from(step) * 0.01;
+                let report = touching(&touches, if step == 0 { 3 } else { 0 });
+                let boundary = gate.starts_touch_sequence(at, report);
+                let held = pointer_held(cached, live, boundary);
+                gate.report(at, report, held)
+            })
+            .collect()
+    }
+
+    /// #918: a left release the tap never saw (e.g. across sleep) must not
+    /// suppress the next swipe once the live button state reads up, even when
+    /// its first report already has fingers down. A real hold still suppresses.
+    #[test]
+    fn a_missed_mouse_release_does_not_suppress_the_first_swipe_after_a_gap() {
+        let mut gate = SwipeGate::default();
+        let cached = Cell::new(false);
+        // LeftMouseDown with no fingers touching; its LeftMouseUp is lost.
+        cached.set(true);
+        gate.pointer_pressed();
+
+        // A held button (live down) still suppresses a fresh swipe.
+        assert!(tap_sweep(&mut gate, &cached, true, 1.0).is_empty());
+        assert!(cached.get());
+
+        // After a gap the live state reads up: the next swipe fires exactly once.
+        assert_eq!(
+            tap_sweep(&mut gate, &cached, false, 30.0),
+            [(Swipe::Right, Fingers::Three)]
+        );
+        assert!(!cached.get());
+
+        // A press made mid-sequence still suppresses that sequence even if the
+        // live state reads up, until the fingers lift.
+        let landed = fingers(0.2, 0.5, 3);
+        let report = touching(&landed, 3);
+        let held = pointer_held(&cached, false, gate.starts_touch_sequence(60.0, report));
+        assert_eq!(gate.report(60.0, report, held), None);
+        cached.set(true);
+        gate.pointer_pressed();
+        let moved = fingers(0.7, 0.5, 3);
+        let report = touching(&moved, 0);
+        assert!(!gate.starts_touch_sequence(60.01, report));
+        let held = pointer_held(&cached, false, false);
+        assert!(held);
+        assert_eq!(gate.report(60.01, report, held), None);
     }
 
     /// #781: an empty report mid-swipe is not a lift, but it keeps a desktop
