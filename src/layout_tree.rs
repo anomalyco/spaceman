@@ -172,7 +172,9 @@ impl LayoutTree {
             },
         );
         self.root = retain_root(root, &retained, fallback_axis, output, reorient);
-        self.unwrap_single_split_root();
+        if reorient {
+            self.unwrap_single_split_root();
+        }
 
         let mut live_bundles: HashMap<SlotId, &str> = if recalled.is_empty() {
             HashMap::new()
@@ -285,6 +287,7 @@ impl LayoutTree {
     }
 
     pub(crate) fn toggle_root_axis(&mut self) {
+        self.unwrap_single_split_root();
         if let Node::Split {
             axis, auto_axis, ..
         } = &mut self.root
@@ -482,6 +485,9 @@ fn insert_sibling(node: &mut Node, anchor: SlotId, slot: SlotId) -> bool {
 fn validate_node(node: &Node, root: bool, leaves: &mut HashSet<SlotId>) -> Result<(), String> {
     match node {
         Node::Leaf(slot) => {
+            if root {
+                return Err("layout root must be a split".into());
+            }
             if !leaves.insert(*slot) {
                 return Err(format!("layout contains duplicate leaf {}", slot.0));
             }

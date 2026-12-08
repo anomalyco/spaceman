@@ -365,3 +365,47 @@ fn tab_switch_while_scratchpad_summon_is_pending_preserves_scratchpad() {
     assert!(!runtime.parked.contains_key(&tab));
     assert_eq!(runtime.workspaces.workspace_of(&next_tab), None);
 }
+
+#[test]
+fn float_tab_handover_requires_positive_tab_evidence_when_tracking_window_ids() {
+    // 1. Brand-new standalone window (unknown ID, not multi-tabbed) does not inherit the float.
+    let (mut runtime, tab, fresh, neighbor) = floated_group();
+    runtime.backend.tracks_all_window_ids = true;
+    select_next_tab(&mut runtime, &tab, &fresh, &neighbor);
+    runtime
+        .cycle(studio_display(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(runtime.workspaces.floating_workspace_of(&fresh), None);
+    assert_eq!(
+        runtime.workspaces.workspace_of(&fresh),
+        Some(WorkspaceId::ONE)
+    );
+
+    // 2. Brand-new ⌘T tab (unknown ID, focused and multi-tabbed) keeps the float.
+    let (mut runtime, tab, new_tab, neighbor) = floated_group();
+    runtime.backend.tracks_all_window_ids = true;
+    runtime.backend.multi_tab_windows.insert(new_tab.clone());
+    select_next_tab(&mut runtime, &tab, &new_tab, &neighbor);
+    runtime
+        .cycle(studio_display(), &AtomicBool::new(false))
+        .unwrap();
+    assert_float_moved_to(&runtime, &tab, &new_tab, &neighbor);
+
+    // 3. Pre-existing inactive tab (known to WindowServer on prior cycle) keeps the float.
+    let (mut runtime, tab, existing_tab, neighbor) = floated_group();
+    runtime.backend.tracks_all_window_ids = true;
+    runtime
+        .backend
+        .server_frames
+        .insert(existing_tab.clone(), FLOAT);
+    runtime.backend.ordered_out.insert(existing_tab.window_id);
+    runtime
+        .cycle(studio_display(), &AtomicBool::new(false))
+        .unwrap();
+    runtime.backend.ordered_out.remove(&existing_tab.window_id);
+    select_next_tab(&mut runtime, &tab, &existing_tab, &neighbor);
+    runtime
+        .cycle(studio_display(), &AtomicBool::new(false))
+        .unwrap();
+    assert_float_moved_to(&runtime, &tab, &existing_tab, &neighbor);
+}

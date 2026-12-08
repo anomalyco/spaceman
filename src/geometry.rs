@@ -143,11 +143,15 @@ pub fn overlap(a: Rect, b: Rect) -> (i64, i64) {
 pub fn union_rect(left: Rect, right: Rect) -> Rect {
     let x = left.x.min(right.x);
     let y = left.y.min(right.y);
+    let right_edge = (i64::from(left.x) + i64::from(left.width))
+        .max(i64::from(right.x) + i64::from(right.width));
+    let bottom_edge = (i64::from(left.y) + i64::from(left.height))
+        .max(i64::from(right.y) + i64::from(right.height));
     Rect {
         x,
         y,
-        width: (left.x + left.width).max(right.x + right.width) - x,
-        height: (left.y + left.height).max(right.y + right.height) - y,
+        width: (right_edge - i64::from(x)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        height: (bottom_edge - i64::from(y)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
     }
 }
 
@@ -848,5 +852,45 @@ mod tests {
         assert!(parked_at(max, max, 2));
         assert!(!parked_at(min, max, 2));
         assert!(!parked_at(max, max, -1));
+
+        let near_max = Rect {
+            x: i32::MAX - 10,
+            y: i32::MAX - 10,
+            width: 100,
+            height: 50,
+        };
+        let beside_max = Rect {
+            x: i32::MAX - 20,
+            y: i32::MAX - 20,
+            width: 20,
+            height: 20,
+        };
+        assert_eq!(
+            union_rect(near_max, beside_max),
+            Rect {
+                x: i32::MAX - 20,
+                y: i32::MAX - 20,
+                width: 110,
+                height: 60,
+            }
+        );
+        let span = union_rect(
+            Rect {
+                x: i32::MIN,
+                y: i32::MIN,
+                width: 10,
+                height: 10,
+            },
+            Rect {
+                x: i32::MAX - 10,
+                y: i32::MAX - 10,
+                width: 10,
+                height: 10,
+            },
+        );
+        assert_eq!(span.x, i32::MIN);
+        assert_eq!(span.y, i32::MIN);
+        assert_eq!(span.width, i32::MAX);
+        assert_eq!(span.height, i32::MAX);
     }
 }

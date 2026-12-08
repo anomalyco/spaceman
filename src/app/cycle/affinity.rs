@@ -67,83 +67,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
         server_snapshot: Option<&HashMap<u32, crate::Rect>>,
         parked_before: &HashSet<crate::PhysicalWindowId>,
+        window_owners: &mut super::omission::WindowOwnersCache,
     ) -> Result<FrozenAffinityPolicy, String> {
         let empty_server_frames = HashMap::new();
         let server_frames = server_snapshot.unwrap_or(&empty_server_frames);
         // Read once, and shared across absent-app floats, Complete snapshots, and hidden tiles.
         let mut onscreen_frames = None;
-        if self.workspaces.floating_entries().next().is_some() {
-            let observed_apps: HashSet<_> = observation
-                .applications
-                .iter()
-                .map(crate::AppObservation::app_id)
-                .collect();
-            let floating_apps = self
-                .workspaces
-                .floating_entries()
-                .map(|(window, _)| window.app.clone())
-                .collect::<HashSet<_>>();
-            for app in floating_apps {
-                if !self.backend.is_process_running(&app) {
-                    let windows = self.workspaces.floating_windows_for_app(&app);
-                    if self.window_server_lists_app_window(&windows) {
-                        log_event!(
-                            "keeping floating {app:?}: incarnation lookup failed but \
-                             the window server still lists its windows"
-                        );
-                        continue;
-                    }
-                    let mut parked = Vec::new();
-                    for window in windows {
-                        log_event!("forget floating {:?}: app exited", window);
-                        if self.parked.contains_key(&window) {
-                            parked.push(window.clone());
-                        }
-                        self.retire_floating_window(&window);
-                    }
-                    if !parked.is_empty() {
-                        self.restore_windows(parked);
-                    }
-                } else if !observed_apps.contains(&app) {
-                    // Resident apps (1Password, menu-bar utilities) stay running with zero
-                    // on-screen windows after their last window closes, so `snapshot` stops
-                    // listing them. A live minimized, hidden, parked, or other-Space float is
-                    // still listed by `OptionAll`; one the window server dropped is closed.
-                    for window in self.workspaces.floating_windows_for_app(&app) {
-                        if self.parked.contains_key(&window) {
-                            if self.parked.summon_destination(&window).is_none() {
-                                self.omitted_windows.remove(&window);
-                            }
-                        } else if let Some(frames) = server_snapshot {
-                            if frames.contains_key(&window.window_id) {
-                                if self
-                                    .omitted_windows
-                                    .get(&window)
-                                    .is_some_and(Omission::is_off_desktop)
-                                    || (self.space_slide_just_settled()
-                                        && !self.backend.confirms_set_aside(&window)
-                                        && self.omitted_float_is_on_another_desktop(
-                                            &window,
-                                            frames,
-                                            &mut onscreen_frames,
-                                        ))
-                                {
-                                    // Left on another macOS desktop (#768).
-                                } else {
-                                    self.omitted_windows.remove(&window);
-                                }
-                            } else {
-                                log_event!(
-                                    "forget floating {:?}: not in window server and not parked",
-                                    window
-                                );
-                                self.retire_floating_window(&window);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.sweep_floating_apps(observation, server_snapshot, &mut onscreen_frames);
         let has_floating = self.workspaces.floating_entries().next().is_some();
         self.forget_exited_apps_on_hidden_workspaces(visible);
 
@@ -183,56 +113,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 continue;
             };
             if has_floating {
-                let floating_windows = self.workspaces.floating_windows_for_app(&app.id);
-                for window in floating_windows {
-                    let pending_summon = self.parked.summon_destination(&window).is_some();
-                    if windows.iter().any(|observed| observed.id == window)
-                        || (self.parked.contains_key(&window) && !pending_summon)
-                    {
-                        self.omitted_windows.remove(&window);
-                    } else if server_frames.contains_key(&window.window_id)
-                        && self.backend.confirms_set_aside(&window)
-                    {
-                        // Minimized (⌘M) or its app hidden (⌘H): set aside, not closed. It
-                        // keeps its float, so restoring it brings it back floating (#699).
-                        self.note_set_aside_app(&window.app);
-                        self.omitted_windows.remove(&window);
-                    } else if self.hand_float_to_incoming_tab(
-                        &app.bundle_id,
-                        &window,
-                        windows,
-                        server_frames,
-                    ) {
-                        // The tab group now shows another tab, which keeps the float (#747).
-                        self.omitted_windows.remove(&window);
-                    } else if pending_summon {
-                        // Summon still awaiting window-server confirmation: keep its
-                        // Scratchpad residency until confirmed or handed off (#765).
-                        self.omitted_windows.remove(&window);
-                    } else if self.omitted_float_is_on_another_desktop(
-                        &window,
-                        server_frames,
-                        &mut onscreen_frames,
-                    ) {
-                        // Left on the desktop a Space slide left; its omission entry
-                        // remembers that until the window is observed again (#768).
-                    } else if self.omitted_float_awaits_incoming_tab(
-                        &window,
-                        server_frames,
-                        &mut holds.recheck,
-                    ) {
-                        // Ordered out while another tab of its group is still settling (#765).
-                    } else if server_snapshot.is_some()
-                        && !self.omitted_float_is_settling(
-                            &window,
-                            &mut onscreen_frames,
-                            &mut holds.recheck,
-                        )
-                    {
-                        log_event!("forget floating {:?}: not observed and not parked", window);
-                        self.retire_floating_window(&window);
-                    }
-                }
+                self.sweep_complete_app_floats(
+                    app,
+                    focused.as_ref(),
+                    windows,
+                    server_snapshot,
+                    server_frames,
+                    &mut onscreen_frames,
+                    &mut holds.recheck,
+                    window_owners,
+                );
             }
             self.prepare_recall(app, windows, visible);
             let detached_tab = self
@@ -395,6 +285,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     && let Some(owner) = self.claim_hidden_tab_tile(
                         &app.bundle_id,
                         window,
+                        focused.as_ref(),
                         windows,
                         &hidden_tabs,
                         &mut onscreen_frames,
@@ -718,86 +609,89 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Some(*empty_ws)
     }
 
-    /// Hidden workspaces are not reconciled, so an app that quit while its
-    /// windows were parked would otherwise keep their tiles until the
-    /// workspace was shown again.
-    fn forget_exited_apps_on_hidden_workspaces(&mut self, visible: &[ResolvedWorkspace]) {
-        let mut running = HashMap::new();
-        for workspace in WorkspaceId::all_slots() {
-            if visible
-                .iter()
-                .any(|resolved| resolved.workspace == workspace)
-            {
-                continue;
-            }
-            let apps = self
-                .workspaces
-                .app_instances(workspace)
-                .cloned()
-                .collect::<HashSet<_>>();
-            for app in apps {
-                let alive = *running
-                    .entry(app.clone())
-                    .or_insert_with(|| self.backend.is_process_running(&app));
-                if alive {
-                    continue;
-                }
-                let windows = self
-                    .workspaces
-                    .engine(workspace)
-                    .model()
-                    .workspace
-                    .slots
-                    .iter()
-                    .filter(|slot| slot.belongs_to(&app))
-                    .map(|slot| slot.identity_window().clone())
-                    .collect::<Vec<_>>();
-                // A failed incarnation lookup is not proof of exit (#735). A window ID
-                // belongs to the process that created it and dies with it, so the window
-                // server itself (read directly, without asking `NSRunningApplication`)
-                // still listing one of these windows under the app's pid means the app
-                // is alive.
-                if self.window_server_lists_app_window(&windows) {
-                    log_event!(
-                        "workspace {workspace}: keeping {app:?}: incarnation lookup failed but \
-                         the window server still lists its windows"
-                    );
-                    running.insert(app, true);
-                    continue;
-                }
-                self.note_departure(&app);
-                let canvas = self.known_workspace_canvas(workspace);
-                self.workspaces
-                    .forget_app_with(workspace, &app, self.config.layout(), canvas);
-                for window in &windows {
-                    self.forget_window(workspace, window);
-                }
-                self.known_apps[workspace.index()].remove(&app);
-                log_event!(
-                    "workspace {workspace}: forgot {app:?}: app exited while hidden ({} tile(s))",
-                    windows.len()
-                );
-                let parked = windows
-                    .into_iter()
-                    .filter(|window| self.parked.contains_key(window))
-                    .collect();
-                self.restore_windows(parked);
-            }
-        }
-    }
-
-    fn retire_floating_window(&mut self, window: &crate::PhysicalWindowId) {
-        self.workspaces.forget_floating(window);
-        self.omitted_windows.remove(window);
-        self.parked.forget_heals(window);
-        self.inaccessible_since.remove(window);
-        self.float_frames.remove(window);
-    }
-
-    /// Whether the window server lists any of `windows` under its app's pid.
-    fn window_server_lists_app_window(&mut self, windows: &[crate::PhysicalWindowId]) -> bool {
-        windows
+    /// Builds the observation scoped to `workspace` on `screen` without cloning
+    /// held apps' windows or windows routed to other displays.
+    pub(super) fn scope_observation_for_display(
+        &self,
+        observation: &crate::NativeObservation,
+        cycle: u64,
+        workspace: WorkspaceId,
+        screen: crate::Rect,
+        affinity_policy: &FrozenAffinityPolicy,
+    ) -> crate::NativeObservation {
+        let applications = observation
+            .applications
             .iter()
-            .any(|window| self.backend.window_server_frame(window).is_some())
+            .map(|application| match application {
+                crate::AppObservation::Complete {
+                    app,
+                    focused,
+                    windows,
+                } => {
+                    // An app with a native tab held mid-handoff keeps its tiles and focus history
+                    // until the handoff settles (#706).
+                    if let Some(held) = affinity_policy.held_apps.get(&app.id) {
+                        return crate::AppObservation::Unavailable {
+                            app: held.clone(),
+                            error: "native tab handoff settling".into(),
+                        };
+                    }
+                    let scoped: Vec<_> = windows
+                        .iter()
+                        .filter(|window| {
+                            let affinity = affinity_policy
+                                .windows
+                                .get(&window.id)
+                                .copied()
+                                .unwrap_or(FrozenWindowAffinity::CurrentDisplay);
+                            match affinity {
+                                FrozenWindowAffinity::Owned(owner)
+                                | FrozenWindowAffinity::PendingReplacement(owner) => {
+                                    owner == workspace
+                                }
+                                FrozenWindowAffinity::AmbiguousReplacement
+                                | FrozenWindowAffinity::Floating
+                                | FrozenWindowAffinity::Ignored => false,
+                                FrozenWindowAffinity::FocusedEmptyDisplay(target) => {
+                                    target == workspace
+                                }
+                                FrozenWindowAffinity::Inferred(target)
+                                    if affinity_policy.visible_workspaces.contains(&target) =>
+                                {
+                                    target == workspace
+                                }
+                                FrozenWindowAffinity::ExplicitRoute(_)
+                                | FrozenWindowAffinity::DetachedTab(_)
+                                | FrozenWindowAffinity::Inferred(_)
+                                | FrozenWindowAffinity::CurrentDisplay => {
+                                    screen.contains_center(window.frame)
+                                        && self
+                                            .workspaces
+                                            .workspace_of(&window.id)
+                                            .is_none_or(|owner| owner == workspace)
+                                }
+                            }
+                        })
+                        .cloned()
+                        .collect();
+                    let scoped_focus = focused
+                        .as_ref()
+                        .filter(|focused| scoped.iter().any(|window| &window.id == *focused))
+                        .cloned();
+                    crate::AppObservation::Complete {
+                        app: app.clone(),
+                        focused: scoped_focus,
+                        windows: scoped,
+                    }
+                }
+                crate::AppObservation::Unavailable { .. }
+                | crate::AppObservation::Terminated { .. } => application.clone(),
+            })
+            .collect();
+        crate::NativeObservation {
+            cycle,
+            mouse_down: observation.mouse_down,
+            applications,
+        }
     }
 }

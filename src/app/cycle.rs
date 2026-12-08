@@ -1,5 +1,6 @@
 mod affinity;
 mod deck;
+mod float_liveness;
 mod float_tab;
 mod fullscreen_return;
 mod hidden_tab;
@@ -39,6 +40,7 @@ struct ReconcileDisplayContext<'a> {
     pre_focus: Option<&'a crate::PhysicalWindowId>,
     server_frames: Option<&'a HashMap<u32, crate::Rect>>,
     onscreen_frames: Option<&'a HashMap<u32, crate::Rect>>,
+    window_owners: &'a mut omission::WindowOwnersCache,
     cancelled: &'a AtomicBool,
     failed: &'a mut usize,
     close_recheck: &'a mut Option<Instant>,
@@ -274,12 +276,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err("Recovery pending for observed unowned parked window(s)".into());
             }
         }
+        let mut window_owners = omission::WindowOwnersCache::new();
         let mut affinity_policy = self.freeze_window_affinities(
             &observation,
             &visible,
             &outputs,
             server_snapshot.as_ref(),
             &parked_before,
+            &mut window_owners,
         )?;
         self.route_before_reconcile(
             &mut affinity_policy,
@@ -311,6 +315,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     pre_focus: pre_focus.as_ref(),
                     server_frames: server_snapshot.as_ref(),
                     onscreen_frames: onscreen_snapshot.as_ref(),
+                    window_owners: &mut window_owners,
                     cancelled,
                     failed: &mut failed,
                     close_recheck: &mut close_recheck,
@@ -426,6 +431,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             pre_focus,
             server_frames,
             onscreen_frames,
+            window_owners,
             cancelled,
             failed,
             close_recheck,
@@ -442,78 +448,31 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             engine.invalidate();
             engine.begin_cycle()
         };
-        let mut scoped_observation = observation.clone();
-        scoped_observation.cycle = ticket.cycle;
+        let mut scoped_observation = self.scope_observation_for_display(
+            observation,
+            ticket.cycle,
+            workspace,
+            screen,
+            affinity_policy,
+        );
         let mut settings = self.layout_settings(output);
-        for app in &mut scoped_observation.applications {
-            // An app with a native tab held mid-handoff keeps its tiles and focus history
-            // until the handoff settles (#706).
-            if let crate::AppObservation::Complete { app: observed, .. } = app
-                && let Some(held) = affinity_policy.held_apps.get(&observed.id).cloned()
-            {
-                *app = crate::AppObservation::Unavailable {
-                    app: held,
-                    error: "native tab handoff settling".into(),
-                };
-                continue;
-            }
-            if let crate::AppObservation::Complete {
-                app: _,
-                focused,
-                windows,
-            } = app
-            {
-                windows.retain(|window| {
-                    let affinity = affinity_policy
-                        .windows
-                        .get(&window.id)
-                        .copied()
-                        .unwrap_or(FrozenWindowAffinity::CurrentDisplay);
-                    match affinity {
-                        FrozenWindowAffinity::Owned(owner)
-                        | FrozenWindowAffinity::PendingReplacement(owner) => owner == workspace,
-                        FrozenWindowAffinity::AmbiguousReplacement
-                        | FrozenWindowAffinity::Floating
-                        | FrozenWindowAffinity::Ignored => false,
-                        FrozenWindowAffinity::FocusedEmptyDisplay(target) => target == workspace,
-                        FrozenWindowAffinity::Inferred(target)
-                            if affinity_policy.visible_workspaces.contains(&target) =>
-                        {
-                            target == workspace
-                        }
-                        FrozenWindowAffinity::ExplicitRoute(_)
-                        | FrozenWindowAffinity::DetachedTab(_)
-                        | FrozenWindowAffinity::Inferred(_)
-                        | FrozenWindowAffinity::CurrentDisplay => {
-                            screen.contains_center(window.frame)
-                                && self
-                                    .workspaces
-                                    .workspace_of(&window.id)
-                                    .is_none_or(|owner| owner == workspace)
-                        }
-                    }
-                });
-                if focused
-                    .as_ref()
-                    .is_some_and(|focused| !windows.iter().any(|window| &window.id == focused))
-                {
-                    *focused = None;
-                }
-            }
-        }
-        self.guard_omitted_windows(
+        self.guard_omitted_windows_with_cache(
             workspace,
             &mut scoped_observation,
             server_frames,
             onscreen_frames,
             close_recheck,
+            window_owners,
         );
+        let observed_frames = live::observed_frames(&scoped_observation);
         let apps_with_window_server_evidence = self.apps_with_window_server_evidence(
             workspace,
             &scoped_observation,
+            &observed_frames,
             server_frames,
             onscreen_frames,
             close_recheck,
+            window_owners,
         );
         live::add_absent_applications_with(
             &mut scoped_observation,
@@ -638,7 +597,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let workspaces = &self.workspaces;
         self.minimum_sizes
             .retain(|window, _| workspaces.workspace_of(window).is_some());
-        let observed_frames = live::observed_frames(&scoped_observation);
         let engine = self.workspaces.engine_mut(workspace);
         engine.fit_minimums(&settings, &self.minimum_sizes);
         let mut placements = engine.placements(&settings);

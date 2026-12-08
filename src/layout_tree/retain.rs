@@ -27,7 +27,14 @@ pub(super) fn retain_root(
                     auto_axis,
                     children: Vec::new(),
                 },
-                1 if matches!(surviving[0].node, Node::Split { .. }) => {
+                1 if matches!(
+                    surviving[0].node,
+                    Node::Split {
+                        axis: child_axis,
+                        ..
+                    } if reorient || child_axis == axis
+                ) =>
+                {
                     let mut promoted = surviving.remove(0).node;
                     if reorient && shrank {
                         reorient_dwindle(&mut promoted, output);
