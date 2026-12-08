@@ -70,7 +70,7 @@ pub struct MainThreadAgent {
     scope: ManagementScope,
     events: macos::WindowEventMonitor,
     controls: Receiver<ControlRequest>,
-    _control_server: control::Server,
+    _control_server: Option<control::Server>,
     bridge: UiBridge,
     callbacks: HostCallbacks,
     /// The hotkeys and their table, the key tap, Secure Input, the holds on them, and the
@@ -224,7 +224,7 @@ impl MainThreadAgent {
             scope: init.scope,
             events: init.events,
             controls: init.controls,
-            _control_server: init.control_server,
+            _control_server: Some(init.control_server),
             bridge: init.bridge,
             callbacks: init.callbacks,
             input,
@@ -321,6 +321,9 @@ impl MainThreadAgent {
     /// handles queued actions, and dispatches pending input to the worker immediately instead of
     /// waiting for the 25 ms `NSTimer` tick.
     pub fn drain_fast_actions(&mut self) -> TickOutcome {
+        if self.exit_intent.is_some() {
+            self.drain_actions();
+        }
         if let Some(outcome) = self.drain_results() {
             return outcome;
         }
@@ -478,11 +481,20 @@ impl MainThreadAgent {
                     if self.exit_intent == Some(ExitIntent::Update) =>
                 {
                     match self.updater.install() {
-                        Ok(version) => {
+                        Ok(crate::updater::InstallOutcome::Installed(version)) => {
                             log_event!("update {version} installed; relaunching");
                             self.worker.stop();
                             termination::allow_next();
                             return Some(TickOutcome::Quit);
+                        }
+                        Ok(crate::updater::InstallOutcome::NeedsReopen { version, error }) => {
+                            log_event!(
+                                "update {version} installed; manual reopen required: {error}"
+                            );
+                            let message = format!(
+                                "{UPDATE_REOPEN_PREFIX}Spaceman {version} is installed; quit and reopen Spaceman ({error})"
+                            );
+                            self.finish_update_without_exit(message, false);
                         }
                         Err(error) => self.update_failed(&error),
                     }
@@ -527,6 +539,9 @@ impl MainThreadAgent {
     }
 
     pub fn tick(&mut self) -> TickOutcome {
+        if self.exit_intent.is_some() {
+            self.drain_actions();
+        }
         let now = Instant::now();
         self.check_restart_deadline(now);
         if let Some(outcome) = self.check_quit_deadline(now) {
@@ -626,6 +641,21 @@ impl MainThreadAgent {
         status_item::set_automatic(false);
     }
 
+    /// Leaves `ExitIntent::Update` without exiting after parked windows have
+    /// restored, recording `message` and optionally resuming automatic tiling.
+    pub(super) fn finish_update_without_exit(&mut self, message: String, resume: bool) {
+        self.worker.finish_restore();
+        self.exit_intent = None;
+        self.pending_restart = None;
+        let should_resume = std::mem::take(&mut self.resume_after_update) && resume;
+        self.last_error = Some(message.clone());
+        self.ui_dirty = true;
+        status_item::set_status(&message);
+        if should_resume {
+            self.pending_automatic_start = true;
+        }
+    }
+
     pub(super) fn clear_update_failed_error(&mut self) {
         if is_update_failed_error(self.last_error.as_deref()) {
             self.last_error = None;
@@ -682,5 +712,215 @@ fn show_result(result: Result<CycleStatus, WorkerError>, status_text: Option<&st
     match status_text {
         Some(status) => status_item::set_status(status),
         None => status_item::clear_status(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use super::*;
+
+    fn test_agent() -> (
+        MainThreadAgent,
+        Sender<Action>,
+        Sender<WorkerResult>,
+        Receiver<WorkerCommand>,
+    ) {
+        let (actions_sender, actions) = channel();
+        let (commands_tx, commands_rx) = channel();
+        let (results_tx, results) = channel();
+        let (_controls_tx, controls) = channel();
+        let hotkey_wake: HotkeyWake = Arc::new(|| {});
+        let bridge = UiBridge::new(actions_sender.clone());
+        let port = input::CarbonPort::new(
+            actions_sender.clone(),
+            Arc::clone(&hotkey_wake),
+            bridge.clone(),
+        );
+        let input = input::Input::new(
+            port,
+            Vec::new(),
+            crate::shortcuts::Shortcuts::default(),
+            false,
+        );
+        let now = Instant::now();
+        let agent = MainThreadAgent {
+            actions,
+            actions_sender,
+            hotkey_wake,
+            worker: WorkerDispatch::new(commands_tx),
+            results,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            scope: ManagementScope::Both,
+            events: macos::WindowEventMonitor::inert(),
+            controls,
+            _control_server: None,
+            bridge,
+            callbacks: HostCallbacks {
+                open_settings: Box::new(|| Ok(())),
+                open_target: Box::new(|_| Ok(())),
+                open_setup: Box::new(|| Ok(())),
+                open_arrange: Box::new(|| Ok(())),
+                save_hud: Box::new(|_| Ok(())),
+                wake_main_loop: Arc::new(|| {}),
+            },
+            input,
+            accessibility: true,
+            automatic: false,
+            hud: false,
+            trackpad_swipe: false,
+            swipe_fingers: Fingers::default(),
+            swipe_threshold: SwipeThreshold::default(),
+            trackpad_swipe_suppress_scroll: false,
+            focus_follows_mouse: false,
+            hover: hover::HoverTracker::default(),
+            window_overlay: window_overlay::WindowOverlay::default(),
+            last_drag_outline: None,
+            focus_border: false,
+            dim_inactive_displays: false,
+            latest_focus_cues: UiFocusCues::default(),
+            published_focus_cues: UiFocusCues::default(),
+            worker_gesture_in_flight: false,
+            switch_in_flight: None,
+            command_tab: command_tab::CommandTab::new(false),
+            swipe_scrub: false,
+            active_scrub: None,
+            last_scrub_commit: None,
+            pause_on_builtin_display: false,
+            builtin_display: builtin_display::BuiltinDisplayPolicy::default(),
+            last_display_topology_check: now,
+            display_topology_dirty: false,
+            awaiting_accessibility: false,
+            startup_tiling: TilingStartup::new(false, false),
+            accessibility_requested: false,
+            last_accessibility_poll: now,
+            return_from_settings: permission_guide::ReturnFromSettings::default(),
+            exit_intent: None,
+            pending_restart: None,
+            pending_quit: None,
+            next_restore_retry: None,
+            active_workspaces: Vec::new(),
+            last_error: None,
+            debug_requests: controls::DebugRequests::default(),
+            last_mc_probe: None,
+            last_expose_active: false,
+            pending_inputs: InputQueue::default(),
+            retile_before_input: false,
+            space_hold_until: None,
+            gesture_tracker: GestureTracker::default(),
+            last_refresh: now,
+            observation_recheck: None,
+            opening_until: None,
+            cancelled_retry_until: None,
+            last_activity: now,
+            last_frontmost_check: now,
+            last_ui_refresh: now,
+            config_stamp: None,
+            launch_at_login: UiLaunchAtLogin::from_result(Err(String::new())),
+            probe: probe::Prober::inert(),
+            ui_dirty: false,
+            mouse_was_down: false,
+            frontmost_application: None,
+            activation_refresh_at: None,
+            swipes: None,
+            option_click_guard: None,
+            updater: crate::updater::Updater::start(),
+            update_revision: 0,
+            resume_after_update: false,
+            pending_automatic_start: false,
+            setup: setup::SetupRequests::default(),
+        };
+        let actions_tx = agent.actions_sender.clone();
+        (agent, actions_tx, results_tx, commands_rx)
+    }
+
+    #[test]
+    fn terminate_and_restored_in_same_tick_upgrades_update_before_relaunch() {
+        for use_fast_path in [false, true] {
+            let (mut agent, actions_tx, results_tx, _commands_rx) = test_agent();
+            agent.exit_intent = Some(ExitIntent::Update);
+            agent.pending_restart = Some(restart::PendingRestart::new(
+                Instant::now() - restart::RESTART_RESTORE_DEADLINE,
+                true,
+            ));
+            agent.resume_after_update = true;
+            agent.worker.request_restore(RestoreKind::Restore);
+
+            actions_tx.send(Action::Terminate).unwrap();
+            results_tx
+                .send(WorkerResult::Restored { failed: 0 })
+                .unwrap();
+
+            let outcome = if use_fast_path {
+                agent.drain_fast_actions()
+            } else {
+                agent.tick()
+            };
+            assert_eq!(
+                outcome,
+                TickOutcome::TerminateAppKit,
+                "fast={use_fast_path}"
+            );
+            assert_eq!(agent.exit_intent, Some(ExitIntent::Terminate));
+            assert_eq!(agent.pending_restart, None);
+            assert!(!agent.resume_after_update);
+            assert_eq!(
+                agent.last_error, None,
+                "must not run ExitIntent::Update install/relaunch path when Terminate arrived"
+            );
+        }
+    }
+
+    #[test]
+    fn terminate_during_quit_replies_to_appkit_even_when_deadline_elapsed() {
+        let (mut agent, actions_tx, _results_tx, _commands_rx) = test_agent();
+        agent.exit_intent = Some(ExitIntent::Quit);
+        agent.pending_quit = Some(exit::PendingQuit::new(
+            Instant::now() - exit::QUIT_RESTORE_DEADLINE,
+        ));
+        agent.worker.request_restore(RestoreKind::Restore);
+        agent.worker.defer_restore_retry();
+
+        actions_tx.send(Action::Terminate).unwrap();
+        assert_eq!(agent.tick(), TickOutcome::TerminateAppKit);
+        assert_eq!(agent.exit_intent, Some(ExitIntent::Terminate));
+    }
+
+    #[test]
+    fn finish_update_without_exit_and_clear_update_failed_keep_reopen_notice() {
+        let (mut agent, _actions_tx, _results_tx, _commands_rx) = test_agent();
+        agent.exit_intent = Some(ExitIntent::Update);
+        agent.pending_restart = Some(restart::PendingRestart::new(Instant::now(), true));
+        agent.resume_after_update = true;
+        agent.worker.request_restore(RestoreKind::Restore);
+
+        let reopen = format!(
+            "{UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+        );
+        agent.finish_update_without_exit(reopen.clone(), false);
+        assert_eq!(agent.exit_intent, None);
+        assert_eq!(agent.pending_restart, None);
+        assert!(!agent.resume_after_update);
+        assert!(!agent.pending_automatic_start);
+        assert!(agent.ui_dirty);
+        assert_eq!(agent.last_error.as_deref(), Some(reopen.as_str()));
+
+        // Revision updates outside `Failed` must never clear the manual-reopen notice.
+        agent.clear_update_failed_error();
+        assert_eq!(agent.last_error.as_deref(), Some(reopen.as_str()));
+
+        // By contrast, `update_failed` resumes automatic tiling and clears cleanly.
+        agent.exit_intent = Some(ExitIntent::Update);
+        agent.resume_after_update = true;
+        agent.worker.request_restore(RestoreKind::Restore);
+        agent.update_failed("swap refused");
+        assert!(agent.pending_automatic_start);
+        assert_eq!(
+            agent.last_error.as_deref(),
+            Some("Update failed: swap refused")
+        );
+        agent.clear_update_failed_error();
+        assert_eq!(agent.last_error, None);
     }
 }

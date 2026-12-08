@@ -7,19 +7,27 @@ pub(super) fn is_update_failed_error(error: Option<&str>) -> bool {
     error.is_some_and(|error| error.starts_with(UPDATE_FAILED_PREFIX))
 }
 
+pub(super) fn is_update_reopen_error(error: Option<&str>) -> bool {
+    error.is_some_and(|error| error.starts_with(UPDATE_REOPEN_PREFIX))
+}
+
+pub(super) fn is_retained_update_error(error: Option<&str>) -> bool {
+    is_update_failed_error(error) || is_update_reopen_error(error)
+}
+
 pub(super) fn is_shortcuts_not_applied_error(error: Option<&str>) -> bool {
     error.is_some_and(|error| error.starts_with(live_shortcuts::NOT_APPLIED))
 }
 
 /// Updates `last_error` when automatic tiling starts and returns the status text
-/// to show in the menu bar. A failed update installation is unrelated to tiling
-/// and survives the automatic resume that follows it; an unapplied shortcut table
-/// also stays retained while the previous table remains active.
+/// to show in the menu bar. A failed update installation or manual-reopen notice
+/// is unrelated to tiling and survives automatic tiling start; an unapplied
+/// shortcut table also stays retained while the previous table remains active.
 pub(super) fn automatic_started_status<'a>(
     last_error: &'a mut Option<String>,
     automatic_status: &'a str,
 ) -> &'a str {
-    if is_update_failed_error(last_error.as_deref()) {
+    if is_retained_update_error(last_error.as_deref()) {
         last_error.as_deref().unwrap_or(automatic_status)
     } else {
         if !is_shortcuts_not_applied_error(last_error.as_deref()) {
@@ -81,7 +89,7 @@ pub(super) fn worker_status_update(
             // retained window-operation failure stays in the menu too, so the
             // menu and `ctl status` agree (#694).
             let retained = last_error.as_deref().is_some_and(|error| {
-                is_update_failed_error(Some(error)) || is_window_operations_failed_error(error)
+                is_retained_update_error(Some(error)) || is_window_operations_failed_error(error)
             });
             retained.then(|| last_error.clone()).flatten()
         }
@@ -90,7 +98,7 @@ pub(super) fn worker_status_update(
             Some(error.clone())
         }
         Ok(failed) => {
-            let keep_update = is_update_failed_error(last_error.as_deref());
+            let keep_update = is_retained_update_error(last_error.as_deref());
             let keep = keep_shortcuts || keep_update;
             if failed > 0 {
                 let status = window_operations_failed_status(failed);
@@ -306,5 +314,42 @@ mod tests {
             shortcuts.as_deref(),
             Some("Shortcuts not applied: conflict")
         );
+    }
+
+    #[test]
+    fn automatic_start_and_worker_cycles_retain_manual_reopen_notice() {
+        let notice = format!(
+            "{UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+        );
+        let mut last_error = Some(notice.clone());
+        assert!(!is_update_failed_error(last_error.as_deref()));
+        assert!(is_retained_update_error(last_error.as_deref()));
+
+        assert_eq!(
+            automatic_started_status(
+                &mut last_error,
+                "Automatic tiling enabled · Workspaces 1 / 6",
+            ),
+            notice
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
+
+        assert_eq!(
+            worker_status_update(&mut last_error, false, Ok(0)).as_deref(),
+            Some(notice.as_str())
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
+
+        assert_eq!(
+            worker_status_update(&mut last_error, false, Err(&WorkerError::Cancelled)).as_deref(),
+            Some(notice.as_str())
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
+
+        assert_eq!(
+            worker_status_update(&mut last_error, false, Ok(2)).as_deref(),
+            Some("2 window operations failed")
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
     }
 }

@@ -110,6 +110,8 @@ use worker::spawn_worker;
 pub const TICK_INTERVAL: Duration = Duration::from_millis(25);
 /// Prefix on `UiAgentSnapshot::last_error` when installing a staged update fails.
 pub const UPDATE_FAILED_PREFIX: &str = "Update failed: ";
+/// Prefix on `UiAgentSnapshot::last_error` when an update was swapped in but relaunching failed.
+pub const UPDATE_REOPEN_PREFIX: &str = "Update installed: ";
 
 /// The menu and `ctl status` text for a cycle that left `failed` window operations failed.
 pub fn window_operations_failed_status(failed: usize) -> String {

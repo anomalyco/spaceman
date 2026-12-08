@@ -87,6 +87,19 @@ enum Phase {
     Failed,
     /// Swapped in; the process is about to exit, so nothing may change it.
     Installed,
+    /// Swapped in, but relaunching failed; waits for the user to quit and reopen.
+    NeedsReopen(String),
+}
+
+/// Successful `RENAME_SWAP` outcome of [`Updater::install`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum InstallOutcome {
+    Installed(String),
+    /// Swapped in and receipt written, but relaunching failed; the user must quit and reopen.
+    NeedsReopen {
+        version: String,
+        error: String,
+    },
 }
 
 /// A verified update waiting for Install & restart.
@@ -115,6 +128,9 @@ impl Core {
         match (&self.phase, &self.staged) {
             (Phase::Disabled(status), _) => status.clone(),
             (Phase::Installed, _) => UiUpdateStatus::Installing,
+            (Phase::NeedsReopen(version), _) => UiUpdateStatus::NeedsReopen {
+                version: version.clone(),
+            },
             (
                 Phase::Available(Available::Switch {
                     channel, version, ..
@@ -141,7 +157,10 @@ impl Core {
     }
 
     fn live(&self) -> bool {
-        !matches!(self.phase, Phase::Disabled(_) | Phase::Installed)
+        !matches!(
+            self.phase,
+            Phase::Disabled(_) | Phase::Installed | Phase::NeedsReopen(_)
+        )
     }
 
     /// Adopts a newly staged update unless one was already installed; returns
@@ -300,7 +319,7 @@ impl Updater {
 
     /// Swaps in the staged update and schedules its launch for when this
     /// process exits. Call only once every parked window has been restored.
-    pub(crate) fn install(&self) -> Result<String, String> {
+    pub(crate) fn install(&self) -> Result<InstallOutcome, String> {
         self.apply_for(configured_channel(), updates_dir(), |staged| {
             bundle::install(staged, true)
         })
@@ -319,7 +338,7 @@ impl Updater {
         &self,
         selected: Option<UpdateChannel>,
         updates: Result<PathBuf, String>,
-        install: impl FnOnce(&bundle::Staged) -> Result<(), String>,
+        install: impl FnOnce(&bundle::Staged) -> Result<(), bundle::InstallError>,
     ) -> Option<Result<String, String>> {
         let discarded = {
             let mut core = self.shared.lock();
@@ -339,15 +358,21 @@ impl Updater {
             self.shared.changed();
             return None;
         }
-        Some(self.apply_for(selected, updates, install))
+        Some(
+            self.apply_for(selected, updates, install)
+                .map(|outcome| match outcome {
+                    InstallOutcome::Installed(version)
+                    | InstallOutcome::NeedsReopen { version, .. } => version,
+                }),
+        )
     }
 
     fn apply_for(
         &self,
         selected: Option<UpdateChannel>,
         updates: Result<PathBuf, String>,
-        install: impl FnOnce(&bundle::Staged) -> Result<(), String>,
-    ) -> Result<String, String> {
+        install: impl FnOnce(&bundle::Staged) -> Result<(), bundle::InstallError>,
+    ) -> Result<InstallOutcome, String> {
         let mut core = self.shared.lock();
         if !core.live() {
             return Err("no update is ready".into());
@@ -369,21 +394,33 @@ impl Updater {
         let update = core.staged.take().ok_or("no update is ready")?;
         let result = updates
             .and_then(|updates| write_receipt(&updates, &update))
+            .map_err(bundle::InstallError::BeforeSwap)
             .and_then(|()| install(&update.staged));
-        match &result {
+        let (discard, outcome) = match result {
             Ok(()) => {
                 core.phase = Phase::Installed;
                 core.stop = true;
+                (false, Ok(InstallOutcome::Installed(update.version)))
             }
-            Err(_) => {
-                bundle::discard(&update.staged);
+            Err(bundle::InstallError::Relaunch(error)) => {
+                // Swap succeeded: keep the previous bundle in staging and stop future checks.
+                let version = update.version;
+                core.phase = Phase::NeedsReopen(version.clone());
+                core.stop = true;
+                (false, Ok(InstallOutcome::NeedsReopen { version, error }))
+            }
+            Err(bundle::InstallError::BeforeSwap(error)) => {
                 core.phase = Phase::Failed;
+                (true, Err(error))
             }
-        }
+        };
         drop(core);
+        if discard {
+            bundle::discard(&update.staged);
+        }
         self.shared.changed();
         self.shared.signal.notify_all();
-        result.map(|()| update.version)
+        outcome
     }
 }
 
@@ -602,6 +639,9 @@ fn check(
     let decision = protocol::decide(APP, ARTIFACT, channel.as_str(), &manifest, &install);
     let (confirmed, staged) = {
         let mut core = shared.lock();
+        if !core.live() {
+            return Ok(Phase::Idle);
+        }
         let staged = core
             .staged
             .as_ref()
@@ -640,6 +680,9 @@ fn check(
             shared.set_phase(Phase::Downloading);
             transport::prune(&updates, Some(&target.sha256));
             let file = transport::download(&url, &user_agent, &target, &updates)?;
+            if !shared.lock().live() {
+                return Ok(Phase::Idle);
+            }
             let name = format!("{version}-{}", &target.sha256[..12]);
             let staged = bundle::stage(&file, installed, &name)?;
             transport::prune(&updates, None);
@@ -657,19 +700,25 @@ fn check(
                 version,
                 executable,
             };
-            let mut core = shared.lock();
-            let kept = update.staged.update.clone();
-            match core.adopt(update) {
-                Some(discarded) if discarded.staged.update != kept => {
-                    bundle::discard(&discarded.staged);
-                }
-                Some(_) | None => {}
-            }
-            if core.live() {
-                bundle::remove_beside(installed, Some(&kept));
-            }
+            finish_stage(shared, installed, update);
             Ok(Phase::Idle)
         }
+    }
+}
+
+fn finish_stage(shared: &Shared, installed: &Path, update: StagedUpdate) {
+    let kept = update.staged.update.clone();
+    let mut core = shared.lock();
+    let live = core.live();
+    let discarded = core
+        .adopt(update)
+        .filter(|discarded| !live || discarded.staged.update != kept);
+    drop(core);
+    if let Some(discarded) = discarded {
+        bundle::discard(&discarded.staged);
+    }
+    if live {
+        bundle::remove_beside(installed, Some(&kept));
     }
 }
 

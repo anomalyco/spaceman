@@ -152,17 +152,17 @@ impl MainThreadAgent {
     /// running and resume tiling as it was.
     pub(super) fn update_failed(&mut self, error: &str) {
         log_event!("update install failed: {error}");
-        self.worker.finish_restore();
-        self.exit_intent = None;
-        self.pending_restart = None;
-        let message = format!("{UPDATE_FAILED_PREFIX}{error}");
-        self.last_error = Some(message.clone());
-        self.ui_dirty = true;
-        status_item::set_status(&message);
-        if std::mem::take(&mut self.resume_after_update) {
-            self.pending_automatic_start = true;
-        }
+        self.finish_update_without_exit(format!("{UPDATE_FAILED_PREFIX}{error}"), true);
     }
+}
+
+#[cfg(test)]
+pub(super) fn retrying_worker() -> (WorkerDispatch, std::sync::mpsc::Receiver<WorkerCommand>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut worker = WorkerDispatch::new(tx);
+    worker.request_restore(RestoreKind::Restore);
+    worker.defer_restore_retry();
+    (worker, rx)
 }
 
 #[cfg(test)]
@@ -170,14 +170,6 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-
-    fn retrying_worker() -> (WorkerDispatch, mpsc::Receiver<WorkerCommand>) {
-        let (tx, rx) = mpsc::channel();
-        let mut worker = WorkerDispatch::new(tx);
-        worker.request_restore(RestoreKind::Restore);
-        worker.defer_restore_retry();
-        (worker, rx)
-    }
 
     #[test]
     fn a_stalled_quit_or_terminate_exits_at_the_deadline() {

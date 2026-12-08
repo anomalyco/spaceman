@@ -154,6 +154,21 @@ impl WindowEventMonitor {
         }
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn inert() -> Self {
+        Self {
+            invalidation: Arc::new(EventInvalidation::default()),
+            waker: Arc::new(Waker {
+                writer: Mutex::new(None),
+            }),
+            stopped: Arc::new(AtomicBool::new(true)),
+            thread: None,
+            workspace_observers: Vec::new(),
+            last_title_refresh: Cell::new(None),
+        }
+    }
+
     /// Whether windows changed since the last call. Title-only changes count
     /// at most once per `TITLE_REFRESH_INTERVAL`; the rest stay pending.
     pub fn take_dirty(&self) -> bool {
@@ -196,10 +211,12 @@ impl Default for WindowEventMonitor {
 
 impl Drop for WindowEventMonitor {
     fn drop(&mut self) {
-        let center = NSWorkspace::sharedWorkspace().notificationCenter();
-        for observer in self.workspace_observers.drain(..) {
-            // SAFETY: `observer` is a token returned by `addObserverForName:...` on this center.
-            unsafe { center.removeObserver(observer.as_ref()) };
+        if !self.workspace_observers.is_empty() {
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            for observer in self.workspace_observers.drain(..) {
+                // SAFETY: `observer` is a token returned by `addObserverForName:...` on this center.
+                unsafe { center.removeObserver(observer.as_ref()) };
+            }
         }
         self.stopped.store(true, Ordering::Release);
         // Closing the write end wakes `CFFileDescriptor` immediately with EOF.
