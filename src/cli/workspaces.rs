@@ -76,7 +76,7 @@ pub(crate) fn run(executable: &str, args: &[&str], path_override: Option<&Path>)
     }
 }
 
-fn split_json_flag<'a>(args: &[&'a str]) -> Result<(bool, Vec<&'a str>), String> {
+pub(super) fn split_json_flag<'a>(args: &[&'a str]) -> Result<(bool, Vec<&'a str>), String> {
     let mut json = false;
     let mut positional = Vec::new();
     let mut after_double_dash = false;

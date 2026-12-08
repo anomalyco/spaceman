@@ -18,7 +18,7 @@ use super::{
     apply::{cache_managed_window, prune_managed_app},
     ax::{
         application_element, attribute, cf_array_items, is_non_standard_window_element,
-        is_settable, optional_bool_attribute, physical_window_id, set_ax_timeout,
+        optional_bool_attribute, physical_window_id, set_ax_timeout,
     },
     classify::{
         DialogHint, OffscreenDialogTraits, TitleBar, TitleButton, WindowSubrole, is_chromium_popup,
@@ -66,6 +66,16 @@ impl ObserveDiagnosticLog {
 
 pub(super) fn is_transient_ax_error(error: AXError) -> bool {
     matches!(error, AXError::CannotComplete | AXError::APIDisabled)
+}
+
+/// Aborts before `is_settable("AXPosition")` when reading the frame already hit a transient
+/// Accessibility failure (e.g. hung-app `CannotComplete` timeout), avoiding a second timeout.
+fn frame_before_settable(result: Result<Option<Rect>, AXError>) -> Result<Option<Rect>, AXError> {
+    match result {
+        Ok(frame) => Ok(frame),
+        Err(error) if is_transient_ax_error(error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 fn loggable_ignored_frame(attributes: &WindowAttributes<'_>, output: Rect) -> bool {
@@ -138,12 +148,7 @@ pub(super) fn is_rescuable_window_element(
         Err(error) if is_transient_ax_error(error) => return Err(error),
         Err(_) => false,
     };
-    let position_settable = match is_settable(window, "AXPosition") {
-        Ok(value) => value,
-        Err(error) if is_transient_ax_error(error) => return Err(error),
-        Err(_) => return Ok(false),
-    };
-    if minimized || fullscreen_native || !position_settable {
+    if minimized || fullscreen_native {
         return Ok(false);
     }
     let frame = match attributes.frame_result() {
@@ -155,6 +160,14 @@ pub(super) fn is_rescuable_window_element(
     if frame.width < MIN_MANAGEABLE_WINDOW_DIMENSION
         || frame.height < MIN_MANAGEABLE_WINDOW_DIMENSION
     {
+        return Ok(false);
+    }
+    let position_settable = match attributes.is_settable("AXPosition") {
+        Ok(value) => value,
+        Err(error) if is_transient_ax_error(error) => return Err(error),
+        Err(_) => return Ok(false),
+    };
+    if !position_settable {
         return Ok(false);
     }
     let document = optional_attr::<CFString>(&attributes, WindowAttribute::Document)?
@@ -433,7 +446,10 @@ pub(super) fn observe_window(
     {
         return Ok(WindowObservation::Ignored);
     }
-    let frame = attributes.frame();
+    let frame = match frame_before_settable(attributes.frame_result()) {
+        Ok(frame) => frame,
+        Err(error) => return Err(format!("AX frame: {error:?}")),
+    };
     if let Some(frame) = frame
         && (frame.width < MIN_MANAGEABLE_WINDOW_DIMENSION
             || frame.height < MIN_MANAGEABLE_WINDOW_DIMENSION
@@ -441,7 +457,8 @@ pub(super) fn observe_window(
     {
         return Ok(WindowObservation::Ignored);
     }
-    if !is_settable(window, "AXPosition")
+    if !attributes
+        .is_settable("AXPosition")
         .map_err(|error| format!("AXPosition settable: {error:?}"))?
     {
         if regular && frame.is_some() {
@@ -517,7 +534,9 @@ pub(super) fn observe_window(
     }
     let dialog = is_dialog(accessory, subrole, modal, bar, hint);
     let resizable = !dialog
-        && is_settable(window, "AXSize").map_err(|error| format!("AXSize settable: {error:?}"))?;
+        && attributes
+            .is_settable("AXSize")
+            .map_err(|error| format!("AXSize settable: {error:?}"))?;
     let title = attributes
         .get::<CFString>(WindowAttribute::Title)
         .ok()
@@ -613,6 +632,31 @@ mod tests {
         assert!(!is_transient_ax_error(AXError::NoValue));
         assert!(!is_transient_ax_error(AXError::AttributeUnsupported));
         assert!(!is_transient_ax_error(AXError::InvalidUIElement));
+    }
+
+    #[test]
+    fn frame_before_settable_propagates_transient_errors_and_defers_missing_frames() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(frame_before_settable(Ok(Some(rect))), Ok(Some(rect)));
+        assert_eq!(frame_before_settable(Ok(None)), Ok(None));
+        assert_eq!(
+            frame_before_settable(Err(AXError::CannotComplete)),
+            Err(AXError::CannotComplete)
+        );
+        assert_eq!(
+            frame_before_settable(Err(AXError::APIDisabled)),
+            Err(AXError::APIDisabled)
+        );
+        assert_eq!(frame_before_settable(Err(AXError::NoValue)), Ok(None));
+        assert_eq!(
+            frame_before_settable(Err(AXError::AttributeUnsupported)),
+            Ok(None)
+        );
     }
 
     #[test]

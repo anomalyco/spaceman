@@ -392,10 +392,12 @@ impl Updater {
             return Err("no update is ready".into());
         }
         let update = core.staged.take().ok_or("no update is ready")?;
-        let result = updates
-            .and_then(|updates| write_receipt(&updates, &update))
-            .map_err(bundle::InstallError::BeforeSwap)
-            .and_then(|()| install(&update.staged));
+        let result = install(&update.staged);
+        if matches!(result, Ok(()) | Err(bundle::InstallError::Relaunch(_)))
+            && let Ok(updates) = updates
+        {
+            drop(write_receipt(&updates, &update));
+        }
         let (discard, outcome) = match result {
             Ok(()) => {
                 core.phase = Phase::Installed;

@@ -137,27 +137,64 @@ pub fn apply(placements: &[Placement], settings: &Settings) -> Vec<ApplyResult> 
 pub fn apply_while(
     placements: &[Placement],
     settings: &Settings,
-    mut should_continue: impl FnMut() -> bool,
+    should_continue: impl FnMut() -> bool,
 ) -> Vec<ApplyResult> {
     autoreleasepool(|_| {
-        let onscreen = onscreen_windows().unwrap_or_default();
-        placements
+        apply_with_onscreen(
+            placements,
+            onscreen_windows().as_ref(),
+            mouse_down,
+            should_continue,
+            |window, frame, onscreen| apply_window(window, frame, settings, onscreen),
+        )
+    })
+}
+
+fn apply_with_onscreen(
+    placements: &[Placement],
+    onscreen: Option<&HashMap<i32, HashMap<CGWindowID, i64>>>,
+    is_mouse_down: impl Fn() -> bool,
+    mut should_continue: impl FnMut() -> bool,
+    mut apply_one: impl FnMut(
+        &PhysicalWindowId,
+        Rect,
+        &HashMap<i32, HashMap<CGWindowID, i64>>,
+    ) -> Option<ApplyResult>,
+) -> Vec<ApplyResult> {
+    let Some(onscreen) = onscreen else {
+        // Without a WindowServer snapshot we cannot tell gone windows from live ones.
+        let outcome = if is_mouse_down() {
+            ApplyOutcome::Deferred
+        } else {
+            ApplyOutcome::Unavailable
+        };
+        return placements
             .iter()
             .take_while(|_| should_continue())
             .filter_map(|placement| {
-                placement.window.as_ref().map(|window| {
-                    apply_window(window, placement.frame, settings, &onscreen).unwrap_or_else(
-                        || ApplyResult {
-                            window: window.clone(),
-                            target: placement.frame,
-                            actual: None,
-                            outcome: ApplyOutcome::Gone,
-                        },
-                    )
+                placement.window.as_ref().map(|window| ApplyResult {
+                    window: window.clone(),
+                    target: placement.frame,
+                    actual: None,
+                    outcome,
                 })
             })
-            .collect()
-    })
+            .collect();
+    };
+    placements
+        .iter()
+        .take_while(|_| should_continue())
+        .filter_map(|placement| {
+            placement.window.as_ref().map(|window| {
+                apply_one(window, placement.frame, onscreen).unwrap_or_else(|| ApplyResult {
+                    window: window.clone(),
+                    target: placement.frame,
+                    actual: None,
+                    outcome: ApplyOutcome::Gone,
+                })
+            })
+        })
+        .collect()
 }
 
 /// What window rules match on, for a window no observation lists (one an app reopened at a
@@ -738,12 +775,12 @@ mod tests {
     use objc2_core_foundation::CFString;
 
     use super::{
-        ApplyOutcome, WindowAccessError, WindowLookup, enhanced_ui_on, enhanced_ui_unsupported,
-        evict_managed_app,
+        ApplyOutcome, WindowAccessError, WindowLookup, apply_with_onscreen, enhanced_ui_on,
+        enhanced_ui_unsupported, evict_managed_app,
         frame::{FrameWrite, WritePlan, arrived_short, frame_outcome, write_frame},
         interpret_ax_title, keep_cached_window, keeps_failed_handle, warp_sequence,
     };
-    use crate::{AppInstanceId, PhysicalWindowId, Rect, Settings};
+    use crate::{AppInstanceId, PhysicalWindowId, Placement, Rect, Settings};
 
     /// #722: a busy app keeps its window's handle, so a park written after a
     /// timed-out restore is still sent and lands behind it; once the app
@@ -1024,5 +1061,46 @@ mod tests {
             &current
         ));
         assert!(keep_cached_window(&unrelated, &current_app, &current));
+    }
+
+    #[test]
+    fn apply_with_missing_onscreen_snapshot_reports_unavailable_instead_of_gone() {
+        let window = PhysicalWindowId {
+            app: AppInstanceId {
+                pid: 42,
+                launched_at: 100,
+            },
+            window_id: 7,
+        };
+        let frame = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let placements = vec![Placement {
+            slot: crate::SlotId(1),
+            window: Some(window.clone()),
+            frame,
+        }];
+        let unavailable = apply_with_onscreen(
+            &placements,
+            None,
+            || false,
+            || true,
+            |_, _, _| panic!("must not apply without WindowServer snapshot"),
+        );
+        assert_eq!(unavailable.len(), 1);
+        assert_eq!(unavailable[0].outcome, ApplyOutcome::Unavailable);
+
+        let deferred = apply_with_onscreen(
+            &placements,
+            None,
+            || true,
+            || true,
+            |_, _, _| panic!("must not apply while mouse is down"),
+        );
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].outcome, ApplyOutcome::Deferred);
     }
 }

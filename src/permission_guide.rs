@@ -27,7 +27,6 @@ pub const RETURN_FROM_SETTINGS_WINDOW: Duration = Duration::from_secs(3);
 /// Main-thread snapshot of System Settings and Spaceman window focus.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SettingsFocus {
-    pub settings_open: bool,
     pub settings_frontmost: bool,
     pub spaceman_active: bool,
 }
@@ -161,17 +160,16 @@ pub fn prompt_accessibility_trust() -> bool {
     unsafe { spaceman_prompt_accessibility_trust() }
 }
 
-/// Reads whether System Settings has an on-screen window, whether System
-/// Settings is frontmost, and whether Spaceman is active. Main thread only.
+/// Reads whether System Settings is frontmost and whether Spaceman is active.
+/// Main thread only.
 #[must_use]
 pub fn settings_focus() -> SettingsFocus {
     if MainThreadMarker::new().is_none() {
         return SettingsFocus::default();
     }
-    // SAFETY: Verified on the main thread; returns a bitmask of AppKit/CG state.
+    // SAFETY: Verified on the main thread; returns a bitmask of AppKit state.
     let bits = unsafe { spaceman_permission_settings_state() };
     SettingsFocus {
-        settings_open: bits & 1 != 0,
         settings_frontmost: bits & 2 != 0,
         spaceman_active: bits & 4 != 0,
     }
@@ -287,17 +285,14 @@ mod tests {
     fn return_from_settings_brings_spaceman_back_only_from_system_settings() {
         let t0 = Instant::now();
         let in_settings = SettingsFocus {
-            settings_open: true,
             settings_frontmost: true,
             spaceman_active: false,
         };
         let sheet_closing = SettingsFocus {
-            settings_open: true,
             settings_frontmost: false,
             spaceman_active: false,
         };
         let back_in_spaceman = SettingsFocus {
-            settings_open: true,
             settings_frontmost: false,
             spaceman_active: true,
         };

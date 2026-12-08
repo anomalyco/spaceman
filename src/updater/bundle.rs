@@ -12,7 +12,7 @@ use std::ffi::{CString, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -113,13 +113,93 @@ fn unpack(archive: &Path, staging: &Path) -> Result<PathBuf, String> {
     }
     let entries = fs::read_dir(staging)
         .map_err(|error| error.to_string())?
-        .flatten()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?
+        .into_iter()
         .map(|entry| entry.file_name())
         .collect::<Vec<_>>();
     if entries.len() != 1 || entries[0] != APP {
         return Err("the update must hold exactly Spaceman.app".into());
     }
-    Ok(staging.join(APP))
+    let app = staging.join(APP);
+    verify_confined(staging, &app)?;
+    Ok(app)
+}
+
+/// Ensures the unpacked `Spaceman.app` is a real directory with no traversal components
+/// and no symlinks (direct or chained) resolving outside `staging/Spaceman.app`.
+fn verify_confined(staging: &Path, app: &Path) -> Result<(), String> {
+    let staging_root = fs::canonicalize(staging).map_err(|error| error.to_string())?;
+    let meta = fs::symlink_metadata(app).map_err(|error| error.to_string())?;
+    if !meta.file_type().is_dir() {
+        return Err("the update must hold a real Spaceman.app directory".into());
+    }
+    let bundle_root = staging_root.join(APP);
+    let mut dirs = vec![bundle_root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let name = entry.file_name();
+            let mut components = Path::new(&name).components();
+            if !matches!(components.next(), Some(Component::Normal(_)))
+                || components.next().is_some()
+            {
+                return Err("the update archive contains an unsafe path component".into());
+            }
+            let path = dir.join(&name);
+            let kind = fs::symlink_metadata(&path)
+                .map_err(|error| error.to_string())?
+                .file_type();
+            if kind.is_symlink() {
+                let target = fs::read_link(&path).map_err(|error| error.to_string())?;
+                let mut hops = 0;
+                if resolve_symlink_within(&bundle_root, &dir, &target, &mut hops).is_none() {
+                    return Err("the update archive contains a symlink outside the bundle".into());
+                }
+            } else if kind.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_symlink_within(
+    root: &Path,
+    start_dir: &Path,
+    target: &Path,
+    hops: &mut usize,
+) -> Option<PathBuf> {
+    // Bound total symlink traversals (like POSIX/XNU ELOOP), not just recursion
+    // stack depth, so doubling chains (`s1 -> s0/s0`, `s2 -> s1/s1`, ...) fail fast.
+    const MAX_SYMLINK_HOPS: usize = 32;
+    *hops += 1;
+    if *hops > MAX_SYMLINK_HOPS || target.is_absolute() {
+        return None;
+    }
+    let mut current = start_dir.to_path_buf();
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if current == root || !current.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                {
+                    let next = fs::read_link(&current).ok()?;
+                    let parent = current.parent()?;
+                    current = resolve_symlink_within(root, parent, &next, hops)?;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    current.starts_with(root).then_some(current)
 }
 
 /// Checks the bundle's code signature against `requirement`, its identifier, and its
@@ -600,6 +680,60 @@ mod tests {
 
         remove_beside(&installed, None);
         assert!(!third.exists());
+        drop(fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn verify_confined_allows_internal_symlinks_and_rejects_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary("confined");
+        let staging = root.join(format!("{PREFIX}9.9.9"));
+        let app = staging.join(APP);
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        fs::write(app.join("Contents/Resources/data"), "ok").unwrap();
+
+        // Relative symlink staying inside Spaceman.app is allowed.
+        symlink("../Resources/data", app.join("Contents/MacOS/data")).unwrap();
+        verify_confined(&staging, &app).unwrap();
+
+        // Escaping relative symlink is rejected.
+        symlink("../../../outside", app.join("Contents/MacOS/escape")).unwrap();
+        assert!(verify_confined(&staging, &app).is_err());
+        fs::remove_file(app.join("Contents/MacOS/escape")).unwrap();
+
+        // Absolute symlink is rejected.
+        symlink("/etc/hosts", app.join("Contents/MacOS/abs")).unwrap();
+        assert!(verify_confined(&staging, &app).is_err());
+        fs::remove_file(app.join("Contents/MacOS/abs")).unwrap();
+
+        // Chained symlink whose combined traversal escapes Spaceman.app is rejected.
+        symlink("..", app.join("Contents/MacOS/up")).unwrap();
+        symlink("up/../../outside", app.join("Contents/MacOS/chained")).unwrap();
+        assert!(verify_confined(&staging, &app).is_err());
+        fs::remove_file(app.join("Contents/MacOS/chained")).unwrap();
+        fs::remove_file(app.join("Contents/MacOS/up")).unwrap();
+
+        // Doubling symlink chain (exponential expansion under depth-only caps) fails fast.
+        symlink(".", app.join("Contents/MacOS/s0")).unwrap();
+        for i in 1..=10 {
+            let prev = format!("s{}/s{}", i - 1, i - 1);
+            symlink(&prev, app.join(format!("Contents/MacOS/s{i}"))).unwrap();
+        }
+        assert!(verify_confined(&staging, &app).is_err());
+        for i in 0..=10 {
+            fs::remove_file(app.join(format!("Contents/MacOS/s{i}"))).unwrap();
+        }
+
+        // Symlinked Spaceman.app root is rejected.
+        let real_outside = root.join("outside.app");
+        fs::create_dir_all(&real_outside).unwrap();
+        let sym_staging = root.join(format!("{PREFIX}9.9.10"));
+        fs::create_dir_all(&sym_staging).unwrap();
+        symlink(&real_outside, sym_staging.join(APP)).unwrap();
+        assert!(verify_confined(&sym_staging, &sym_staging.join(APP)).is_err());
+
         drop(fs::remove_dir_all(root));
     }
 }

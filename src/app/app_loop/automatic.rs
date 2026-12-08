@@ -131,8 +131,8 @@ impl MainThreadAgent {
             && self
                 .gesture_tracker
                 .should_sample_frames(pointer, Instant::now())
-            // One window-list copy per moved/settling preview tick, however many candidates exist.
-            && let Some(frames) = macos::window_server_frames().inspect(|_| {
+            // One on-screen window-list copy per moved/settling preview tick, however many candidates exist.
+            && let Some(frames) = macos::onscreen_window_frames().inspect(|_| {
                 self.gesture_tracker.note_frames_sampled(pointer);
             })
             && let Some(gesture) = self.gesture_tracker.preview(
