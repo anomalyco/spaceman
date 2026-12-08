@@ -355,6 +355,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &self.minimum_sizes,
         );
         let failed = if changed {
+            self.space_transition
+                .departed_layouts
+                .forget_active_return(workspace);
             self.layout_workspace_during_drag(workspace, output, Some(&window), cancelled)
                 .failed
         } else {

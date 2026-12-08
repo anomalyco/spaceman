@@ -88,6 +88,7 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) released_set_aside_tiles: HashSet<crate::PhysicalWindowId>,
     pub(super) exact_spacing_workspaces: HashSet<WorkspaceId>,
     pub(super) persisted_workspace_state: crate::workspace::WorkspaceState,
+    last_state_error: Option<String>,
     /// Title-free placements that survive application relaunches and reboots.
     pub(super) memory: MemoryState,
     pub(super) journal: JournalState,
@@ -485,6 +486,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             released_set_aside_tiles: HashSet::new(),
             exact_spacing_workspaces: WorkspaceId::all_slots().filter(|_| has_spacing).collect(),
             persisted_workspace_state,
+            last_state_error: None,
             memory: MemoryState::default(),
             journal: JournalState::default(),
             displays: super::displays::DisplayWatch::default(),
@@ -769,9 +771,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     pub(super) fn flush_workspace_state(&mut self) {
-        if let Err(error) = self.persist_workspace_state_if_changed() {
-            log_event!("failed to persist workspace state: {error}");
-        }
+        drop(self.persist_workspace_state_if_changed());
         self.backend.flush_state();
     }
 
@@ -780,7 +780,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if state == self.persisted_workspace_state {
             return Ok(());
         }
-        self.backend.persist_workspace_state(&state)?;
+        let persisted = state
+            .validate()
+            .map_err(|error| format!("invalid workspace state: {error}"))
+            .and_then(|()| self.backend.persist_workspace_state(&state));
+        if let Err(msg) = persisted {
+            if self.last_state_error.replace(msg.clone()).as_deref() != Some(&msg) {
+                log_event!("failed to persist workspace state: {msg}");
+            }
+            return Err(msg);
+        }
+        self.last_state_error = None;
         self.persisted_workspace_state = state;
         Ok(())
     }

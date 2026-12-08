@@ -453,3 +453,87 @@ fn a_frame_matched_tab_with_lagging_focus_does_not_bounce_to_route_all_after_set
         slot
     );
 }
+
+#[test]
+fn stale_tab_handoff_on_ignored_sibling_is_dropped_while_other_tab_is_held() {
+    let config = Config::parse(
+        r#"
+version = 1
+[[rules]]
+bundle_id = "com.example.Test"
+title = "IgnoreMe"
+action = "ignore"
+[[rules]]
+bundle_id = "com.example.Test"
+action = "route"
+workspace = 6
+windows = "all"
+"#,
+    )
+    .unwrap();
+    let (previous, replacement, ignored) = (window(10), window(11), window(12));
+    let mut backend = FakeBackend {
+        observation: Some(observation(&previous, frame(50))),
+        focused: Some(previous.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(previous.clone(), frame(50));
+    let mut runtime = runtime_with_config(backend, config);
+    bind(&mut runtime, WorkspaceId::ONE, &previous);
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    let accepted = runtime.backend.frames[&previous];
+    runtime.backend.observation = Some(observation(&previous, accepted));
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+
+    runtime.backend.frames.insert(replacement.clone(), accepted);
+    runtime.backend.frames.insert(ignored.clone(), frame(200));
+    runtime.tab_handoffs.insert(
+        ignored.clone(),
+        runtime.backend.now() - Duration::from_secs(60),
+    );
+    runtime.backend.observation = Some(crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: previous.app.clone(),
+                bundle_id: "com.example.Test".into(),
+            },
+            focused: Some(previous.clone()),
+            windows: vec![
+                crate::ObservedWindow {
+                    id: previous.clone(),
+                    frame: accepted,
+                    resizable: true,
+                    title: None,
+                    document: None,
+                },
+                crate::ObservedWindow {
+                    id: replacement.clone(),
+                    frame: accepted,
+                    resizable: true,
+                    title: None,
+                    document: None,
+                },
+                crate::ObservedWindow {
+                    id: ignored.clone(),
+                    frame: frame(200),
+                    resizable: true,
+                    title: Some("IgnoreMe".into()),
+                    document: None,
+                },
+            ],
+        }],
+    });
+
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+
+    assert!(
+        runtime.tab_handoffs.contains_key(&replacement),
+        "active incoming tab remains held"
+    );
+    assert!(
+        !runtime.tab_handoffs.contains_key(&ignored),
+        "stale handoff timestamp on rule-ignored sibling must be dropped"
+    );
+}

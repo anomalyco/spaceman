@@ -157,7 +157,9 @@ impl Workspaces {
         workspace: WorkspaceId,
         cause: FloatCause,
     ) {
-        debug_assert!(self.workspace_of(&window).is_none());
+        if self.workspace_of(&window).is_some() {
+            return;
+        }
         let pin = match self.residency.get(&window) {
             Some(Residency::Floating { pin, .. }) => pin,
             _ => Pin::default(),
@@ -177,6 +179,9 @@ impl Workspaces {
     /// A summoned scratchpad window moved to another workspace leaves the scratchpad and
     /// floats there by hand.
     pub(crate) fn own_floating(&mut self, window: PhysicalWindowId, workspace: WorkspaceId) {
+        if self.workspace_of(&window).is_some() {
+            return;
+        }
         let cause = match self.residency.get(&window) {
             Some(Residency::Floating { cause, .. }) => cause,
             Some(Residency::Scratchpad {
@@ -184,7 +189,8 @@ impl Workspaces {
                 ..
             }) if shown == workspace => return,
             Some(Residency::Scratchpad { .. }) => FloatCause::Manual,
-            Some(Residency::Tiled { .. }) | None => FloatCause::Automatic,
+            Some(Residency::Tiled { .. }) => return,
+            None => FloatCause::Automatic,
         };
         self.float(window, workspace, cause);
     }
@@ -245,6 +251,9 @@ impl Workspaces {
         workspace: WorkspaceId,
         cause: FloatCause,
     ) {
+        if self.workspace_of(&window).is_some() {
+            return;
+        }
         self.float(window.clone(), workspace, cause);
         self.residency.former_tiles.insert(window);
     }
@@ -288,6 +297,9 @@ impl Workspaces {
     /// A shown scratchpad window hands over its scratchpad entry, toggle order and size
     /// included, so the group stays in the scratchpad (#754).
     pub(crate) fn hand_float_to(&mut self, from: &PhysicalWindowId, to: &PhysicalWindowId) -> bool {
+        if self.workspace_of(to).is_some() {
+            return false;
+        }
         match self.residency.get(from) {
             Some(residency) if residency.floating_workspace().is_some() => {
                 let former_tile = self.residency.former_tiles.contains(from);
@@ -426,10 +438,12 @@ impl Workspaces {
     /// Hides a window that holds no tile in the scratchpad, at the back of the toggle order.
     /// Returns false if it was already there.
     pub(crate) fn stash(&mut self, window: PhysicalWindowId, size: Option<(i32, i32)>) -> bool {
-        if matches!(
-            self.residency.get(&window),
-            Some(Residency::Scratchpad { .. })
-        ) {
+        if self.workspace_of(&window).is_some()
+            || matches!(
+                self.residency.get(&window),
+                Some(Residency::Scratchpad { .. })
+            )
+        {
             return false;
         }
         self.forget_floating(&window);

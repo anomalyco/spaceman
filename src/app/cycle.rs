@@ -367,7 +367,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.record_window_memory(server_frames, &observation);
         self.prune_float_frames();
-        self.settle_pending_launches();
+        self.settle_pending_launches(&affinity_policy.launch_candidates);
         // Creation can wake the worker before CG orders the window on screen.
         // Only a recent create/activation on the main thread enables retries.
         let missing_frontmost_window = frontmost.clone().filter(|app| {
@@ -389,7 +389,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             mission_control_clear: true,
         });
         self.journal.observation = Some(observation);
-        self.persist_workspace_state_if_changed()?;
+        drop(self.persist_workspace_state_if_changed());
         let mut status = self.status_for_visible(failed, &visible, &outputs);
         if let Some(workspace) = fullscreen_hud.filter(|&ws| self.is_stacked_fullscreen(ws)) {
             status.hud = Some(self.hud_for(

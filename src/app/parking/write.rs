@@ -56,6 +56,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             original,
         );
         let outcome = self.backend.set_parked_position(window, target);
+        self.omitted_windows.remove(window);
         log_event!(
             "park from recovery: {:?} from {:?} ({:?})",
             window,
@@ -271,6 +272,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if matches!(outcome, macos::ApplyOutcome::Applied) {
             self.parked
                 .park_applied_from(window, self.backend.now(), plan.frame);
+            self.omitted_windows.remove(window);
         } else {
             // Undo onto the frame it had, not the display it was heading to.
             if plan.recovery != plan.original && !self.record_recovery(window, plan.original) {

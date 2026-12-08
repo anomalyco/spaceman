@@ -270,7 +270,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// the app to `Unavailable` so reconciliation keeps its slots instead of
     /// retiring one and re-adopting the window as new a cycle later. The
     /// omission is believed once it outlasts [`OMISSION_SETTLE`].
-    pub(super) fn guard_omitted_windows(
+    pub(in crate::app) fn guard_omitted_windows(
         &mut self,
         workspace: WorkspaceId,
         observation: &mut crate::NativeObservation,
@@ -281,21 +281,67 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if observation.mouse_down {
             return;
         }
-        let Some(onscreen_frames) = onscreen_frames else {
-            return;
-        };
         let bound = self.workspaces.engine(workspace).bound_windows();
         if bound.is_empty() && self.omitted_windows.is_empty() {
             return;
         }
         let observed: HashSet<_> = live::observed_frames(observation).into_keys().collect();
-        self.omitted_windows
-            .retain(|window, _| match self.workspaces.workspace_of(window) {
+        let parked = &self.parked;
+        let workspaces = &self.workspaces;
+        self.omitted_windows.retain(|window, _| {
+            if parked.contains_key(window) && !parked.is_restoring(window) {
+                return false;
+            }
+            match workspaces.workspace_of(window) {
                 Some(owner) => owner != workspace || !observed.contains(window),
                 // An omitted float's settle is tracked by affinity freezing.
-                None => self.workspaces.floating_workspace_of(window).is_some(),
-            });
+                None => workspaces.floating_workspace_of(window).is_some(),
+            }
+        });
         let now = self.backend.now();
+        let Some(onscreen_frames) = onscreen_frames else {
+            // A failed window-server read proves nothing closed: fail open and
+            // protect omitted bound tiles still listed by the window server,
+            // bounded by `OMISSION_SETTLE` so a permanently failing snapshot
+            // does not loop every 75 ms forever.
+            for app_observation in &mut observation.applications {
+                let crate::AppObservation::Complete { app, .. } = app_observation else {
+                    continue;
+                };
+                let settling = bound
+                    .iter()
+                    .filter(|window| {
+                        window.app == app.id
+                            && !observed.contains(*window)
+                            && server_frames
+                                .is_none_or(|frames| frames.contains_key(&window.window_id))
+                    })
+                    .filter(|window| {
+                        let omission = self
+                            .omitted_windows
+                            .entry((*window).clone())
+                            .or_insert_with(|| Omission::new(now));
+                        if omission.is_settling(now) {
+                            let deadline = omission.next_recheck(now);
+                            *close_recheck =
+                                Some(close_recheck.map_or(deadline, |other| other.min(deadline)));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .count();
+                if settling > 0 {
+                    *app_observation = crate::AppObservation::Unavailable {
+                        app: app.id.clone(),
+                        error: format!(
+                            "on-screen window snapshot unavailable while {settling} bound window(s) omitted"
+                        ),
+                    };
+                }
+            }
+            return;
+        };
         for app_observation in &mut observation.applications {
             let crate::AppObservation::Complete {
                 app,
@@ -500,7 +546,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         .keys()
                         .any(|window| onscreen.contains_key(&window.window_id))
             })
-            .filter(|_| self.space_slide_just_settled());
+            .filter(|_| {
+                self.space_slide_just_settled() || self.has_active_space_return(workspace, None)
+            });
         // A window this cycle is about to adopt counts too: after a desktop
         // swipe the arriving desktop's window is often not a tile yet, and
         // keeping the outgoing desktop's slot would tile the two together

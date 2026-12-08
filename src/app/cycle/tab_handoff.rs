@@ -12,6 +12,26 @@ use super::*;
 /// How long an incoming tab at its tile's frame may wait for the evidence of a replacement.
 pub(in crate::app) const TAB_HANDOFF_SETTLE: Duration = Duration::from_secs(1);
 
+/// Per-cycle record of exact windows held mid-handoff so `tab_handoffs`
+/// retains only windows that actually entered a hold this cycle.
+#[derive(Default)]
+pub(super) struct HandoffHolds {
+    pub(super) windows: HashSet<crate::PhysicalWindowId>,
+    pub(super) recheck: Option<Instant>,
+}
+
+impl HandoffHolds {
+    pub(super) fn record(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        deadline: Instant,
+    ) -> super::affinity::FrozenWindowAffinity {
+        self.windows.insert(window.clone());
+        self.recheck = Some(self.recheck.map_or(deadline, |at| at.min(deadline)));
+        super::affinity::FrozenWindowAffinity::Ignored
+    }
+}
+
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Whether `window` was held mid-handoff and its settle window has now
     /// expired, so a frame-matched single-slot replacement can proceed even if
@@ -145,7 +165,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .tab_handoffs
                     .get(&window.id)
                     .is_some_and(|since| now >= *since + TAB_HANDOFF_SETTLE)
-                && self.workspaces.workspace_of_any(&window.id).is_none()
+                && self.workspaces.residency(&window.id).is_none()
                 && window
                     .frame
                     .approximately_equals(source.frame, settings.frame_tolerance)
@@ -212,8 +232,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         windows: &[crate::ObservedWindow],
         visible: &[ResolvedWorkspace],
         onscreen: &mut Option<Option<HashMap<u32, crate::Rect>>>,
-        held_apps: &mut HashSet<crate::AppInstanceId>,
-        handoff_recheck: &mut Option<Instant>,
+        holds: &mut HandoffHolds,
         deferred: &mut HashSet<crate::PhysicalWindowId>,
     ) -> Option<super::affinity::FrozenWindowAffinity> {
         let routes_all =
@@ -223,10 +242,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Some(super::affinity::FrozenWindowAffinity::CurrentDisplay);
             }
             if let Some(deadline) = self.hold_tab_handoff(window, focused, windows, visible) {
-                held_apps.insert(app.id.clone());
-                *handoff_recheck =
-                    Some(handoff_recheck.map_or(deadline, |at: Instant| at.min(deadline)));
-                return Some(super::affinity::FrozenWindowAffinity::Ignored);
+                return Some(holds.record(&window.id, deadline));
             }
             return None;
         }
@@ -254,9 +270,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let deadline =
             self.hold_non_routed_tab_handoff(window, focused, windows, visible, onscreen)?;
-        held_apps.insert(app.id.clone());
-        *handoff_recheck = Some(handoff_recheck.map_or(deadline, |at: Instant| at.min(deadline)));
-        Some(super::affinity::FrozenWindowAffinity::Ignored)
+        Some(holds.record(&window.id, deadline))
     }
 
     /// Turns any `deferred_default_floats` candidate that reconciliation emitted as a brand-new
