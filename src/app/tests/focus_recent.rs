@@ -258,7 +258,10 @@ fn pinned_window_with_hidden_home_can_be_toggled_without_recording_hidden_home()
 
     // Focusing the pin must not have poisoned back-and-forth with its hidden home (workspace 2).
     act(&mut runtime, WorkerAction::WorkspaceBackAndForth).unwrap();
-    assert_eq!(runtime.workspaces.active_for(&DisplaySelector::Main), Some(ws3));
+    assert_eq!(
+        runtime.workspaces.active_for(&DisplaySelector::Main),
+        Some(ws3)
+    );
 }
 
 #[test]
