@@ -334,6 +334,8 @@ pub(crate) enum WorkerAction {
     CycleFocus,
     /// Option-Shift-backtick: the same ring as `CycleFocus`, walked backward.
     CycleFocusPrevious,
+    /// `focus recent`: the most recently focused window on the focused workspace.
+    FocusRecent,
     Focus(Direction),
     Reorder(Direction),
     ToggleLayout,
@@ -414,6 +416,7 @@ impl WorkerAction {
             } => format!("move tab and switch to workspace {target} queued"),
             Self::CycleFocus => "focus cycle queued".into(),
             Self::CycleFocusPrevious => "reverse focus cycle queued".into(),
+            Self::FocusRecent => "focus recent queued".into(),
             Self::Focus(_) => "focus queued".into(),
             Self::Reorder(_) => "directional move queued".into(),
             Self::ToggleLayout => "layout toggle queued".into(),

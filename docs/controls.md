@@ -14,6 +14,7 @@ reports `Hotkeys unavailable`.
 | `Option+Tab` | Focus the previously focused workspace across displays |
 | `Option+Shift+Tab` | Move the focused workspace to the next display (left to right) |
 | Option-backtick / `+Shift` | Focus the next or previous window on the workspace (tiles, then floats, wrapping) |
+| *(unbound)* | **Last used window** (Settings › Shortcuts; bind `focus recent` in `[shortcuts.bindings]`) toggles between the two most recently focused windows on the current workspace |
 | `Option+H/J/K/L` | Focus the nearest tile left/down/up/right, including across displays |
 | `Option+Shift+H/J/K/L` | Move or nest the focused tile in that direction |
 | `Option+/` | Toggle the active workspace layout's root horizontal/vertical axis |
@@ -47,6 +48,9 @@ behind whatever covers them. Pressing an already-focused workspace's switch shor
 its tiles in stable order (if focus is on another display, the first press brings focus back and the
 second cycles); clicking an active workspace in the menu bar or HUD keeps current focus. Choosing an
 empty workspace makes it the target for subsequent commands until another window takes focus.
+**Last used window** (`focus recent`, unbound by default) toggles focus between the two most
+recently focused windows on the current workspace — tiles, floats and pins alike — and never
+switches workspaces; a closed window falls through to the next most recent live one.
 Externally activating a window on a hidden workspace (via the Dock, notifications, or native
 `⌘Tab`) switches its display to that workspace; pinned windows never trigger a switch. Closing,
 minimizing, or hiding the focused window (tiled, floating, or ignored) keeps its workspace shown
@@ -229,7 +233,7 @@ links `~/.local/bin/spaceman`, and direct ZIP installs bundle
 | `spaceman ctl move WORKSPACE\|next\|prev [--follow]` | Move the focused window to a workspace or step along its display |
 | `spaceman ctl move-tab WORKSPACE [--follow]` | Send the focused window's active tab to `WORKSPACE` ([Send Tab to Workspace](#send-tab-to-workspace)) |
 | `spaceman ctl move-app BUNDLE_ID WORKSPACE` | Move every managed window of `BUNDLE_ID` to `WORKSPACE` |
-| `spaceman ctl focus left\|down\|up\|right\|next\|prev` | Focus in a direction (including empty adjacent displays) or cycle workspace windows |
+| `spaceman ctl focus left\|down\|up\|right\|next\|prev\|recent` | Focus in a direction (including empty adjacent displays), cycle workspace windows, or toggle to the last used window on the current workspace |
 | `spaceman ctl move-direction left\|down\|up\|right` | Move or nest the focused tile in that direction |
 | `spaceman ctl layout` / `fullscreen` / `float` / `pin` | Toggle root split axis, Fullscreen Layout, floating, or cross-workspace pin |
 | `spaceman ctl resize shrink\|grow` | Shrink or grow the focused tile by 50 points at its immediate split |

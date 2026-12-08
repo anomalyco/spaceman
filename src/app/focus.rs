@@ -14,6 +14,7 @@ use crate::{AppInstanceId, PhysicalWindowId};
 mod chosen;
 mod cues;
 mod hover;
+mod recent;
 mod requests;
 mod target;
 

@@ -20,6 +20,7 @@ mod float_regressions;
 mod focus;
 mod focus_cues;
 mod focus_follows_mouse;
+mod focus_recent;
 mod fullscreen;
 mod gestures;
 mod journal;

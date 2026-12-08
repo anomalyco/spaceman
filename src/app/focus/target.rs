@@ -352,10 +352,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if let Some(workspace) = self.workspaces.workspace_of(target) {
             self.remember_fullscreen_focus(workspace, target)?;
         }
-        if let Some(workspace) = self.workspaces.workspace_of_any(target) {
-            if self.stays_on_screen(target) {
-                self.note_requested_shown_focus(target, workspace, outputs);
-            }
+        if let Some(home) = self.workspaces.workspace_of_any(target) {
+            let workspace = if self.stays_on_screen(target) {
+                self.note_requested_shown_focus(target, home, outputs)
+            } else {
+                home
+            };
             self.record_focused_workspace(workspace);
             let display = outputs.resolve(self.workspaces.assignment(workspace));
             let output = display.frame;

@@ -112,6 +112,7 @@ pub const WORKSPACE_STEP_ACTIONS: &[Action] = &[
 pub const LAYOUT_ACTIONS: &[Action] = &[
     action("focus-next", "Next window", "focus next"),
     action("focus-prev", "Previous window", "focus prev"),
+    action("focus-recent", "Last used window", "focus recent"),
     action("focus-left", "Focus left", "focus left"),
     action("focus-down", "Focus down", "focus down"),
     action("focus-up", "Focus up", "focus up"),
@@ -380,6 +381,22 @@ mod tests {
         assert_eq!(
             find("switch-prev").unwrap().title,
             "Step to previous workspace on display"
+        );
+    }
+
+    #[test]
+    fn the_last_used_window_action_starts_unbound() {
+        let action = find("focus-recent").unwrap();
+        assert_eq!(action.title, "Last used window");
+        assert_eq!(action.default, None);
+        assert!(action.chords(&Shortcuts::default(), &[]).is_empty());
+        // Every other action keeps a distinct title, so Settings rows stay unambiguous.
+        assert_eq!(all().filter(|other| other.title == action.title).count(), 1);
+        let bound = parse("\"ctrl+alt+r\" = \"focus recent\"");
+        assert_eq!(action.chords(&bound, &[]), [chord("ctrl+alt+r")]);
+        assert_eq!(
+            occupant(&bound, &[], chord("ctrl+alt+r")),
+            Some(Occupant::Action(action))
         );
     }
 

@@ -36,6 +36,7 @@ impl CommandOrigin {
             | WorkerAction::MoveWorkspaceToDisplay(_)
             | WorkerAction::CycleFocus
             | WorkerAction::CycleFocusPrevious
+            | WorkerAction::FocusRecent
             | WorkerAction::Focus(_)
             | WorkerAction::MoveFocused(_)
             | WorkerAction::MoveFocusedFollow(_)
@@ -300,7 +301,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// The workspace whose ring window cycling walks. A focused pin away from its hidden home
     /// cycles the workspace shown on the display it is on, entering that ring at either end,
     /// and never reveals its home (#592).
-    fn focused_cycle_workspace(
+    pub(super) fn focused_cycle_workspace(
         &mut self,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
