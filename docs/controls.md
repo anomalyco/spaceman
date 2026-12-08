@@ -45,7 +45,7 @@ chords first, enabled named workspace letters win over overlapping built-in lett
 Spaceman remembers each workspace's last-focused window (tile or float, keeping the last tile as a
 fallback) and focuses only that window so sibling windows of the same app on other displays stay
 behind whatever covers them. Pressing an already-focused workspace's switch shortcut again cycles
-its tiles in stable order (if focus is on another display, the first press brings focus back and the
+its live windows in stable order (tiles, then floats, wrapping) (if focus is on another display, the first press brings focus back and the
 second cycles); clicking an active workspace in the menu bar or HUD keeps current focus. Choosing an
 empty workspace makes it the target for subsequent commands until another window takes focus.
 **Last used window** (`focus recent`, unbound by default) toggles focus between the two most
