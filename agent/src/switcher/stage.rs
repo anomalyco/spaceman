@@ -48,6 +48,7 @@ const SETTINGS: &str = "com.apple.systempreferences";
 pub struct SwitcherPreview {
     state: UiSwitcherState,
     icons: Icons,
+    pill_icons: Icons,
     names: HashMap<String, String>,
     drag: Option<DragState>,
     /// Forces Dark (`true`) or Light (`false`) appearance, whatever the window's.
@@ -68,9 +69,11 @@ impl SwitcherPreview {
         };
         let mut catalog = apps::Catalog::default();
         let (icons, names) = catalog.icons_and_names(super::bundles(&state.snapshot));
+        let pill_icons = catalog.large_icons(super::pill_bundles(&state));
         Self {
             state,
             icons,
+            pill_icons,
             names,
             drag: None,
             dark: None,
@@ -596,6 +599,7 @@ pub fn stage(preview: &SwitcherPreview, hair: f32, dark: bool, reduce_motion: bo
         fresh: false,
         still: reduce_motion,
         icons: &preview.icons,
+        pill_icons: &preview.pill_icons,
         names: &preview.names,
         hair,
         pal: look::Palette::new(preview.dark.unwrap_or(dark)),

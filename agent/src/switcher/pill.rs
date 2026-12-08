@@ -237,7 +237,14 @@ fn cell(
         .unwrap_or_else(|| format!("window-{index}"));
     let mut icon = app.bundle.as_deref().map_or_else(
         || el().size(layout.icon, layout.icon),
-        |bundle| app_icon(view.icons, bundle, layout.icon),
+        |bundle| {
+            let icons = if view.pill_icons.contains_key(bundle) {
+                view.pill_icons
+            } else {
+                view.icons
+            };
+            app_icon(icons, bundle, layout.icon)
+        },
     );
     icon = icon.key(format!("app-icon-{key}")).absolute(0.0, 0.0);
     if view.drag.as_ref().is_some_and(|drag| drag.is_from_app(app)) {

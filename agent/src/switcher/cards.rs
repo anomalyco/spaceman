@@ -39,6 +39,8 @@ pub struct StageView<'a> {
     /// Reduce Motion: fade in place, cross-fade focus ring without travel.
     pub still: bool,
     pub icons: &'a Icons,
+    /// Sharper icons for the top row, which draws them far bigger than [`Self::icons`] covers.
+    pub pill_icons: &'a Icons,
     pub names: &'a HashMap<String, String>,
     pub hair: f32,
     /// Dark or Light appearance.
