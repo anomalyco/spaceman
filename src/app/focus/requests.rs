@@ -83,10 +83,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let is_shown =
             |workspace: WorkspaceId| visible.iter().any(|shown| shown.workspace == workspace);
         let now = self.backend.now();
-        let (target, late) = match self.focus.sibling_target(now, reported) {
-            Some(target) => (target, false),
+        let (target, late) = match self
+            .focus
+            .sibling_target(now, reported)
+            .and_then(|target| Some((target, self.focus.in_flight(now)?.issued_at)))
+        {
+            Some((target, issued_at)) if !self.input_since_or(now, issued_at, false) => {
+                (target, false)
+            }
+            Some(_) => return,
             None => match self.focus.late_sibling_target(now, reported) {
-                Some((target, issued_at)) if !self.input_since(now, issued_at) => (target, true),
+                Some((target, issued_at)) if !self.input_since_or(now, issued_at, true) => {
+                    (target, true)
+                }
                 _ => return,
             },
         };
@@ -134,11 +143,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let _: bool = self.backend.focus_window(&target);
     }
 
-    /// Whether the user pressed a key or clicked since `since`. With no
-    /// reading it may have been, so a late report is followed as before.
-    fn input_since(&mut self, now: Instant, since: Instant) -> bool {
+    /// Whether the user pressed a key or clicked since `since`. When the
+    /// backend has no reading, `when_unknown` applies (`false` while a request
+    /// is still in flight so backends without input timing still guard #534/#591,
+    /// `true` for a late handoff after `FOCUS_SETTLE` so it is followed).
+    fn input_since_or(&mut self, now: Instant, since: Instant, when_unknown: bool) -> bool {
         let Some(input) = self.backend.recent_input() else {
-            return true;
+            return when_unknown;
         };
         let elapsed = now.saturating_duration_since(since).as_secs_f64();
         input.key_down.min(input.mouse_down) < elapsed

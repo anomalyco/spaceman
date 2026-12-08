@@ -28,6 +28,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         );
         let record = self.commit_unparked(window);
         self.persist_removals_or_rollback(record.map(|record| (window.clone(), record)));
+        if self.parked.contains_key(window) {
+            return false;
+        }
         self.forget_window(workspace, window);
         true
     }
@@ -126,9 +129,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 )
                 .collect();
             let displays: Vec<_> = outputs.frames().collect();
+            let mut to_confirm: Vec<(crate::PhysicalWindowId, crate::Rect)> = Vec::new();
+            let mut retired: Vec<(crate::PhysicalWindowId, ParkRecord)> = Vec::new();
             for window in windows {
                 if cancelled.load(Ordering::Acquire) {
-                    return;
+                    break;
                 }
                 if !self.parked.contains_key(&window) {
                     continue;
@@ -167,16 +172,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     }
                     continue;
                 }
-                let target_display = self
-                    .incoming_recovery_target(&window, outputs)
-                    .and_then(|target| crate::geometry::display_for_frame(target, &displays, 1))
+                let Some(target) = self.incoming_recovery_target(&window, outputs) else {
+                    continue;
+                };
+                let target_display = crate::geometry::display_for_frame(target, &displays, 1)
                     .unwrap_or_else(|| outputs.main().frame);
                 // Throttle retries of restores awaiting window-server confirmation
                 // so a slow app is not written to and logged about every cycle.
                 if retry_throttled {
                     continue;
                 }
-                let outcome = self.restore_incoming_window(&window, outputs);
+                let record = self.parked.record(&window).cloned();
+                let outcome = self.write_recovery_frame(&window, target);
+                match outcome {
+                    macos::ApplyOutcome::Applied => to_confirm.push((window.clone(), target)),
+                    macos::ApplyOutcome::Gone if !self.parked.contains_key(&window) => {
+                        retired.extend(record.map(|record| (window.clone(), record)));
+                    }
+                    _ => {}
+                }
                 if !self.backend.confirms_set_aside(&window)
                     && (matches!(outcome, macos::ApplyOutcome::Applied)
                         || (matches!(outcome, macos::ApplyOutcome::Unavailable)
@@ -197,6 +211,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     *failed += 1;
                 }
             }
+            if !to_confirm.is_empty() {
+                let server_frames = self.backend.window_server_frames();
+                for (window, target) in to_confirm {
+                    let actual = match server_frames.as_ref() {
+                        Some(frames) => frames.get(&window.window_id).copied(),
+                        None => self.backend.window_server_frame(&window),
+                    };
+                    if let Some(entry) = self.confirm_restored_window(&window, target, actual, true)
+                    {
+                        retired.push(entry);
+                    }
+                }
+            }
+            self.persist_removals_or_rollback(retired);
         }
         if !cancelled.load(Ordering::Acquire) && !rescue_apps.is_empty() {
             if !newly_restored_apps.is_empty() {
@@ -243,11 +271,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             && !restored_apps.is_empty()
         {
             let mut rescued = HashSet::new();
-            failed += self.rescue_offscreen_app_windows_unconditional(
+            let modal_failed = self.rescue_offscreen_app_windows_unconditional(
                 &restored_apps,
                 &outputs,
                 &mut rescued,
             );
+            if modal_failed > 0 {
+                log_event!(
+                    "restore_all: {modal_failed} off-screen app window(s) remain unrestored"
+                );
+            }
+            failed += modal_failed;
         }
         failed
     }
@@ -548,7 +582,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.restore_window_to(window, target)
     }
 
-    fn restore_window_to(
+    pub(super) fn restore_window_to(
         &mut self,
         window: &crate::PhysicalWindowId,
         target: crate::Rect,

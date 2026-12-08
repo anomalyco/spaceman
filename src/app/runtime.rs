@@ -1,9 +1,12 @@
 use super::*;
 
 mod debug;
+mod outputs;
 mod per_display;
 mod status;
 pub(super) use debug::RuntimeDebug;
+use outputs::selector_available;
+pub(super) use outputs::{failed_results, output_for};
 
 pub(super) struct CycleStatus {
     pub(super) missing_frontmost_window: Option<AppInstanceId>,
@@ -795,23 +798,4 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.persisted_workspace_state = state;
         Ok(())
     }
-}
-
-pub(super) fn output_for(
-    workspaces: &Workspaces,
-    workspace: WorkspaceId,
-    outputs: &macos::DisplayOutputs,
-) -> crate::Rect {
-    outputs.resolve(workspaces.assignment(workspace)).frame
-}
-
-fn selector_available(selector: &DisplaySelector, outputs: &macos::DisplayOutputs) -> bool {
-    outputs.resolve_exact(selector).is_some()
-}
-
-pub(super) fn failed_results(results: &[macos::ApplyResult]) -> usize {
-    results
-        .iter()
-        .filter(|r| r.outcome != macos::ApplyOutcome::Applied)
-        .count()
 }

@@ -97,3 +97,29 @@ fn switch_target_number_means_the_focused_display_and_the_switcher_stays_exact()
     );
     assert_eq!(status.active, vec![ws(2), sec_ws(3)]);
 }
+
+#[test]
+fn switch_target_focus_failure_returns_err_and_restores_focus_intent() {
+    let mut rt = desks(&window(10));
+    let other = sec_window(31);
+    rt.backend
+        .frames
+        .insert(other.clone(), main_parked_frame(frame(1200)));
+    rt.mark_parked(other.clone(), frame(1200));
+    bind(&mut rt, sec_ws(3), &other);
+    rt.workspaces.remember_focus(sec_ws(3), &sec_window(30));
+    let intent_before = rt.workspaces.focus_intent(sec_ws(3));
+
+    rt.backend.focus_outcome = Some(false);
+    let Some(WorkerResult::Status { result, .. }) = rt.execute(
+        WorkerCommand::Action(ctl(ws(3), Some(SwitchWindowTarget::Window(31))), outputs()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("missing worker status");
+    };
+    assert!(
+        result.is_err(),
+        "failed settle_target_focus must return Err"
+    );
+    assert_eq!(rt.workspaces.focus_intent(sec_ws(3)), intent_before);
+}

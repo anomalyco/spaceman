@@ -54,16 +54,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 RepeatSwitch::KeepFocus,
                 origin,
             )
-            .map(|mut status| {
-                if self.settle_target_focus(workspace, &window, &outputs) {
+            .and_then(|mut status| {
+                if self.settle_target_focus(workspace, &window, &outputs)? {
                     let visible = self.visible_workspaces(&outputs);
                     status.menu = self.workspace_menu(&visible, &outputs).into_boxed_slice();
                 }
-                status
+                Ok(status)
             })
         };
         if result.is_err() {
             self.workspaces.restore_focus_intent(workspace, intent);
+            drop(self.persist_workspace_state_if_changed());
         }
         result
     }
@@ -104,19 +105,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         window: &crate::PhysicalWindowId,
         outputs: &macos::DisplayOutputs,
-    ) -> bool {
+    ) -> Result<bool, WorkerError> {
         let reported = self.backend.focused_window();
         if self.effective_focus(reported.clone()).as_ref() == Some(window) {
-            return false;
+            return Ok(false);
         }
         if self.request_focus(window, [reported]) {
             if self.stays_on_screen(window) {
                 self.note_requested_shown_focus(window, workspace, outputs);
             }
-            true
+            Ok(true)
         } else {
             log_event!("switch target: could not focus {:?}", window);
-            false
+            Err(format!("Workspace {workspace} could not focus the window asked for").into())
         }
     }
 }

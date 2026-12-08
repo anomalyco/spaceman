@@ -576,6 +576,8 @@ impl WorkspaceBackend for MacWorkspaceBackend {
 }
 
 const STATE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Generous upper bound on `window-memory.json` before parsing (128 apps × 32 windows).
+const MAX_WINDOW_MEMORY_BYTES: u64 = 4 * 1024 * 1024;
 
 fn window_memory_path() -> Option<PathBuf> {
     crate::config::application_support_path("window-memory.json")
@@ -587,19 +589,68 @@ pub(super) fn load_window_memory() -> crate::window_memory::WindowMemory {
     let Some(path) = window_memory_path() else {
         return crate::window_memory::WindowMemory::default();
     };
-    let memory = load_json::<crate::window_memory::WindowMemory>(&path, "window memory").and_then(
-        |memory| {
-            let memory = memory.unwrap_or_default();
-            memory
-                .validate()
-                .map(|()| memory)
-                .map_err(|error| format!("window memory is invalid: {error}"))
-        },
-    );
+    load_window_memory_from(&path)
+}
+
+fn load_window_memory_from(path: &std::path::Path) -> crate::window_memory::WindowMemory {
+    let memory = load_bounded_owner_only_json::<crate::window_memory::WindowMemory>(
+        path,
+        "window memory",
+        MAX_WINDOW_MEMORY_BYTES,
+    )
+    .and_then(|memory| {
+        let memory = memory.unwrap_or_default();
+        memory
+            .validate()
+            .map(|()| memory)
+            .map_err(|error| format!("window memory is invalid: {error}"))
+    });
     memory.unwrap_or_else(|error| {
         log_event!("ignoring {error}");
         crate::window_memory::WindowMemory::default()
     })
+}
+
+fn load_bounded_owner_only_json<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    state: &str,
+    max_bytes: u64,
+) -> Result<Option<T>, String> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("failed to read {state} state: {error}")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect {state} state: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o777 != 0o600
+            && let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        {
+            log_event!("could not tighten {state} permissions to 0600: {error}");
+        }
+    }
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "{state} state exceeds maximum size of {max_bytes} bytes"
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("failed to read {state} state: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{state} state exceeds maximum size of {max_bytes} bytes"
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("{state} state is invalid: {error}"))
 }
 
 fn parked_path() -> Option<PathBuf> {
@@ -675,4 +726,46 @@ fn persist_json(
         .map_err(|error| format!("failed to serialize {state} state: {error}"))?;
     crate::state_file::write_atomic(path, &bytes)
         .map_err(|error| format!("failed to write {state} state: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn load_window_memory_tightens_permissions_and_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "spaceman-window-memory-load-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("window-memory.json");
+
+        let mut memory = crate::window_memory::WindowMemory::default();
+        assert!(memory.mark_returning("com.example.App"));
+        std::fs::write(&path, serde_json::to_vec(&memory).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let loaded = load_window_memory_from(&path);
+        assert!(loaded.returns("com.example.App"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let oversized = vec![b' '; usize::try_from(MAX_WINDOW_MEMORY_BYTES + 1).unwrap()];
+        std::fs::write(&path, oversized).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let rejected = load_window_memory_from(&path);
+        assert!(rejected.is_empty());
+        assert!(!rejected.returns("com.example.App"));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
