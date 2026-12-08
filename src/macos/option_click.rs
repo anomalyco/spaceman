@@ -181,9 +181,7 @@ unsafe extern "C-unwind" fn tap_callback(
     autoreleasepool(|_| {
         let raw_point = CGEvent::location(Some(cg_event));
         let point = (raw_point.x.round() as i32, raw_point.y.round() as i32);
-        let menu_bar_strips = super::displays::outputs()
-            .map(|outputs| outputs.menu_bar_strips())
-            .unwrap_or_default();
+        let menu_bar_strips = super::displays::menu_bar_strips();
         if menu_bar_strips
             .iter()
             .any(|strip| strip.contains(point.0, point.1))

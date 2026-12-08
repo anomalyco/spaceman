@@ -433,22 +433,24 @@ pub(super) fn observe_window(
     {
         return Ok(WindowObservation::Ignored);
     }
+    let frame = attributes.frame();
+    if let Some(frame) = frame
+        && (frame.width < MIN_MANAGEABLE_WINDOW_DIMENSION
+            || frame.height < MIN_MANAGEABLE_WINDOW_DIMENSION
+            || !output.contains_center(frame))
+    {
+        return Ok(WindowObservation::Ignored);
+    }
     if !is_settable(window, "AXPosition")
         .map_err(|error| format!("AXPosition settable: {error:?}"))?
     {
-        if regular && loggable_ignored_frame(&attributes, output) {
+        if regular && frame.is_some() {
             log_observe_once(&id.app, bundle_id, "ignored", "AXPosition not settable");
         }
         return Ok(WindowObservation::Ignored);
     }
 
-    let frame = attributes.frame().ok_or("AX frame was unavailable")?;
-    if frame.width < MIN_MANAGEABLE_WINDOW_DIMENSION
-        || frame.height < MIN_MANAGEABLE_WINDOW_DIMENSION
-        || !output.contains_center(frame)
-    {
-        return Ok(WindowObservation::Ignored);
-    }
+    let frame = frame.ok_or("AX frame was unavailable")?;
     let document = attributes
         .get::<CFString>(WindowAttribute::Document)
         .ok()
