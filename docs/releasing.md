@@ -78,8 +78,10 @@ Builds `<= 0.3.2` read `SUFeedURL` on R2 (`spaceman-releases`), so keep `SU*` ke
 
 Before dispatching `stable`, bump `Cargo.toml`/`Cargo.lock` and `app/Info.plist`
 (`CFBundleShortVersionString` and `CFBundleVersion`), add `changelog/<version>.md` (`date`/`summary`
-frontmatter, then `## Major`, `## Improvements`, `## Fixes`), and update versioned website metadata
-(`website/public/llms.txt`), then deploy `website/` (`bun run deploy`) after publication. Never
+frontmatter, then `## Major`, `## Improvements`, `## Fixes`), and update versioned website and agent metadata
+(`website/src/release.ts`, `website/public/llms.txt`, `website/public/llms-full.txt`, and
+`skills/spaceman-setup/SKILL.md`), then deploy `website/` by fast-forwarding `production` to `dev`
+after publication. Never
 reuse version numbers.
 
 ## Source Build

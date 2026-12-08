@@ -103,8 +103,8 @@ The bundled `spaceman` CLI communicates with the running agent over an owner-onl
 ## Recovery and Privacy Guarantees
 
 - **Durable restoration:** Spaceman persists each window's original on-screen frame to `parked-windows.json` before parking it for an inactive workspace, and restores parked windows before pausing, quitting, or installing an update.
-- **Relaunch recall:** Per-bundle window placements are remembered across app restarts and reboots without storing window titles.
-- **Privacy:** Window titles are used only in memory for optional `title` rule matching and never enter persisted state, logs, journals, debug snapshots, or CLI output. Spaceman sends no telemetry.
+- **Relaunch recall:** Per-bundle window placements are remembered across app restarts and reboots in owner-only (mode `0600`) `window-memory.json`, storing local window titles and `AXDocument` paths solely to match multi-window apps.
+- **Privacy:** Window titles and `AXDocument` paths stay inside mode-`0600` `window-memory.json` and never enter logs, journals, `spaceman doctor`, HUD/switcher output, debug snapshots, or CLI responses. Spaceman sends no telemetry.
 - **Recovery:** Preserve `parked-windows.json` until pause or quit restoration is confirmed. Reopen the same installed app after a crash and let it restore before deleting or editing state.
 
 ## Release Notes
