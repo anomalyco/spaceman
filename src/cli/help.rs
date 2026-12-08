@@ -198,6 +198,7 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  - Respects SPACEMAN_CONFIG and SPACEMAN_APPLICATION_SUPPORT.",
         "  - Every write is validated against version-1 schema and replaced atomically.",
         "  - 'reset' removes a key, and any table it empties, back to its default.",
+        "  - settings.workspace_order is file-only (edit in config.toml; visible in 'config show').",
     ]
     .join("\n")
 }
@@ -282,7 +283,7 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "  move-app <bundle-id> <ws>  Move an application's windows to a workspace",
         "",
         "Windows & layout:",
-        "  focus <left|down|up|right|next|prev>",
+        "  focus <left|down|up|right|next|prev|recent>",
         "                             Move focus by direction or cycle through the workspace's windows",
         "  move-direction <left|down|up|right>",
         "                             Reorder the focused window in a direction",
@@ -312,4 +313,15 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "  restart | quit             Restore parked windows and exit the agent (does not relaunch)",
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_lists_focus_recent_and_file_only_workspace_order() {
+        assert!(ctl_help("spaceman").contains("focus <left|down|up|right|next|prev|recent>"));
+        assert!(config_help("spaceman").contains("settings.workspace_order"));
+    }
 }

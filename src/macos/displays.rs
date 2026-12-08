@@ -383,7 +383,7 @@ const fn menu_bar_strip(full: Rect, visible: Rect) -> Option<Rect> {
 /// collapses into one screen. Returns `None` when Core Graphics reports no online displays.
 #[must_use]
 pub fn display_topology() -> Option<DisplayTopology> {
-    let displays = online_displays()?;
+    let displays = online_displays().filter(|displays| !displays.is_empty())?;
     let flags = displays.iter().map(|&display_id| {
         // SAFETY: `CGDisplayIsBuiltin` queries Core Graphics display metadata for a display ID
         // and returns a `boolean_t` (0 = false, non-zero = true) without taking pointers.
@@ -394,27 +394,35 @@ pub fn display_topology() -> Option<DisplayTopology> {
 
 /// Whether no online display is awake: the lid is closed with no external display, or every
 /// display sleeps (including a background "dark" wake). Accessibility can stop reaching windows
-/// then, so its failures prove nothing about them (#739).
+/// then, so its failures prove nothing about them (#739). A Core Graphics query failure fails
+/// awake so fallback refreshes are not suppressed.
 #[must_use]
 pub fn displays_asleep() -> bool {
-    online_displays().is_none_or(|displays| {
-        displays.iter().all(|&display_id| {
-            // SAFETY: `CGDisplayIsAsleep` queries Core Graphics display state for a display ID
-            // and returns a `boolean_t` (0 = false, non-zero = true) without taking pointers.
-            unsafe { CGDisplayIsAsleep(display_id) != 0 }
-        })
+    let displays = online_displays();
+    all_displays_asleep(displays.as_deref(), |display_id| {
+        // SAFETY: `CGDisplayIsAsleep` queries Core Graphics display state for a display ID
+        // and returns a `boolean_t` (0 = false, non-zero = true) without taking pointers.
+        unsafe { CGDisplayIsAsleep(display_id) != 0 }
     })
 }
 
-/// Core Graphics IDs of the online displays, including hardware mirror set members;
-/// `None` when it reports none.
+fn all_displays_asleep(online: Option<&[u32]>, is_asleep: impl Fn(u32) -> bool) -> bool {
+    online.is_some_and(|displays| displays.iter().all(|&display_id| is_asleep(display_id)))
+}
+
+/// Core Graphics IDs of the online displays, including hardware mirror set members.
+/// Returns `Some(vec![])` when Core Graphics succeeds with zero online displays (closed lid
+/// with no external display), and `None` when `CGGetOnlineDisplayList` fails.
 fn online_displays() -> Option<Vec<u32>> {
     let mut count: u32 = 0;
     // SAFETY: Passing a null buffer with `max_displays = 0` queries the number of online
     // displays without writing through the buffer pointer; `count` is a valid out-pointer.
     let status = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count) };
-    if status != 0 || count == 0 {
+    if status != 0 {
         return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
     }
     let capacity = count.saturating_add(4);
     let mut displays = vec![0u32; usize::try_from(capacity).ok()?];
@@ -422,7 +430,7 @@ fn online_displays() -> Option<Vec<u32>> {
     // SAFETY: `displays` holds `capacity` elements and `filled` is a valid out-pointer;
     // Core Graphics writes at most `capacity` online display IDs.
     let status = unsafe { CGGetOnlineDisplayList(capacity, displays.as_mut_ptr(), &mut filled) };
-    if status != 0 || filled == 0 {
+    if status != 0 {
         return None;
     }
     displays.truncate(usize::try_from(filled).ok()?);
@@ -907,5 +915,13 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn displays_asleep_fails_awake_on_cg_error_and_treats_empty_online_list_as_asleep() {
+        assert!(!all_displays_asleep(None, |_| true));
+        assert!(all_displays_asleep(Some(&[]), |_| false));
+        assert!(all_displays_asleep(Some(&[1, 2]), |_| true));
+        assert!(!all_displays_asleep(Some(&[1, 2]), |id| id == 1));
     }
 }

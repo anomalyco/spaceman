@@ -182,6 +182,12 @@ workspace = 3
     );
     assert!(config.routes_every_window("com.apple.Safari", &window(Some("work — notes"))));
     assert_eq!(
+        Config::parse("version = 1\n[[rules]]\ntitle = ''\naction = 'float'")
+            .err()
+            .as_deref(),
+        Some("title cannot be empty")
+    );
+    assert_eq!(
         Config::parse("version = 1\n[[rules]]\ntitle_contains = ''\naction = 'float'")
             .err()
             .as_deref(),

@@ -343,6 +343,9 @@ impl Config {
                 validate_bundle_id(bundle_id)
                     .map_err(|reason| format!("window rule bundle_id {reason}"))?;
             }
+            if rule.title.as_deref().is_some_and(str::is_empty) {
+                return Err("title cannot be empty".into());
+            }
             if rule.title_contains.as_deref().is_some_and(str::is_empty) {
                 return Err("title_contains cannot be empty".into());
             }

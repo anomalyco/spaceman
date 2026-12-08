@@ -13,7 +13,7 @@ use objc2_core_foundation::{
 
 use crate::Rect;
 
-use super::ax::attribute;
+use super::ax::{attribute, is_settable as ax_is_settable};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum WindowAttribute {
@@ -120,6 +120,15 @@ impl<'a> WindowAttributes<'a> {
         }
     }
 
+    /// Returns the batch failure when `copy_multiple` already timed out or could not complete,
+    /// avoiding a second Accessibility timeout on the same hung app.
+    pub(super) fn is_settable(&self, attribute_name: &'static str) -> Result<bool, AXError> {
+        if let Values::Failed(error) = self.values {
+            return Err(error);
+        }
+        ax_is_settable(self.element, attribute_name)
+    }
+
     /// The same result [`super::ax::window_frame`] gives.
     pub(super) fn frame(&self) -> Option<Rect> {
         self.frame_result().ok().flatten()
@@ -210,4 +219,24 @@ fn embedded_error(value: &AXValue) -> Option<AXError> {
     } else {
         AXError::Failure
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_settable_short_circuits_after_batch_cannot_complete() {
+        // SAFETY: Creating the singleton system-wide element performs no IPC.
+        let element = unsafe { AXUIElement::new_system_wide() };
+        let attrs = WindowAttributes {
+            element: &element,
+            values: Values::Failed(AXError::CannotComplete),
+        };
+        assert_eq!(
+            attrs.is_settable("AXPosition"),
+            Err(AXError::CannotComplete)
+        );
+        assert_eq!(attrs.is_settable("AXSize"), Err(AXError::CannotComplete));
+    }
 }

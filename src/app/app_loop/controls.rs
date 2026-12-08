@@ -93,7 +93,11 @@ impl MainThreadAgent {
                 ControlCommand::Pause if self.automatic => {
                     self.queue_action(Action::Ui(UiAction::ToggleAutomatic), "pause queued")
                 }
-                ControlCommand::Pause => Ok("already paused".into()),
+                ControlCommand::Pause => retry_paused_restore(
+                    &mut self.worker,
+                    &mut self.next_restore_retry,
+                    self.exit_intent.is_some(),
+                ),
                 ControlCommand::Resume if self.worker.is_restoring_or_pending() => {
                     Err("windows are still being restored".into())
                 }
@@ -168,6 +172,23 @@ impl MainThreadAgent {
 
     pub(super) fn fail_pending_debug(&mut self, reason: &str) {
         self.debug_requests.fail_all(reason);
+    }
+}
+
+fn retry_paused_restore(
+    worker: &mut WorkerDispatch,
+    next_restore_retry: &mut Option<Instant>,
+    exiting: bool,
+) -> Result<String, String> {
+    if exiting {
+        return Err("Spaceman agent is stopping".into());
+    }
+    *next_restore_retry = None;
+    worker.request_restore(RestoreKind::Restore);
+    if worker.is_restoring_or_pending() {
+        Ok("already paused; restore queued".into())
+    } else {
+        Err("Spaceman worker is unavailable".into())
     }
 }
 
@@ -263,5 +284,45 @@ mod tests {
         // RestoreRetryDue stays intact so the next timer tick retries restoration.
         assert!(worker.is_restoring());
         assert!(!worker.is_busy());
+    }
+
+    #[test]
+    fn pause_while_already_paused_retries_restoration_and_clears_retry_timer() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = WorkerDispatch::new(tx);
+        let mut retry = None;
+
+        // Idle while already paused (for example paused startup with parked windows):
+        // triggers a RestoreAll immediately.
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, false),
+            Ok("already paused; restore queued".into())
+        );
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::RestoreAll(_))));
+        assert!(worker.is_restoring());
+
+        // Deferred retry timer is cleared and retried immediately on another pause.
+        worker.defer_restore_retry();
+        retry = Some(Instant::now() + std::time::Duration::from_secs(5));
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, false),
+            Ok("already paused; restore queued".into())
+        );
+        assert!(retry.is_none());
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::RestoreAll(_))));
+
+        // While stopping, pause reports an error without queueing a new restore.
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, true),
+            Err("Spaceman agent is stopping".into())
+        );
+
+        // With a disconnected worker, pause reports worker unavailability honestly.
+        drop(rx);
+        worker.finish_restore();
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, false),
+            Err("Spaceman worker is unavailable".into())
+        );
     }
 }

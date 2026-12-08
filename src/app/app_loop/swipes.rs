@@ -75,16 +75,7 @@ impl MainThreadAgent {
             self.swipe_threshold,
             want_scrub,
             want_suppress,
-            move |event| match event {
-                macos::SwipeEvent::Step(swipe, fingers, point) => {
-                    let swipe = WorkerAction::Swipe(swipe, fingers, point);
-                    drop(sender.send(Action::Worker(swipe)));
-                }
-                macos::SwipeEvent::Scrub(scrub, point) => {
-                    drop(sender.send(Action::SwipeScrub(scrub, point)));
-                    wake();
-                }
-            },
+            move |event| dispatch_swipe_event(event, &sender, &*wake),
         ) {
             Ok(monitor) => self.swipes = Some(monitor),
             Err(error) => log_event!("trackpad swipes unavailable: {error}"),
@@ -97,6 +88,21 @@ impl MainThreadAgent {
             swipes.set_threshold(threshold);
         }
     }
+}
+
+fn dispatch_swipe_event(
+    event: macos::SwipeEvent,
+    sender: &std::sync::mpsc::Sender<Action>,
+    wake: impl FnOnce(),
+) {
+    let action = match event {
+        macos::SwipeEvent::Step(swipe, fingers, point) => {
+            Action::Worker(WorkerAction::Swipe(swipe, fingers, point))
+        }
+        macos::SwipeEvent::Scrub(scrub, point) => Action::SwipeScrub(scrub, point),
+    };
+    drop(sender.send(action));
+    wake();
 }
 
 #[cfg(test)]
@@ -137,5 +143,43 @@ mod tests {
             desired_swipe_monitor_mode(true, false, false, false),
             SwipeMonitorMode::ListenOnly
         );
+    }
+
+    #[test]
+    fn both_step_and_scrub_swipe_events_wake_the_run_loop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut wakes = 0usize;
+        dispatch_swipe_event(
+            macos::SwipeEvent::Step(
+                crate::swipe::Swipe::Left,
+                crate::swipe::Fingers::Three,
+                (100, 200),
+            ),
+            &tx,
+            || wakes += 1,
+        );
+        assert_eq!(wakes, 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Worker(WorkerAction::Swipe(
+                crate::swipe::Swipe::Left,
+                crate::swipe::Fingers::Three,
+                (100, 200),
+            )))
+        ));
+
+        dispatch_swipe_event(
+            macos::SwipeEvent::Scrub(crate::swipe::ScrubEvent::Cancel, (100, 200)),
+            &tx,
+            || wakes += 1,
+        );
+        assert_eq!(wakes, 2);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::SwipeScrub(
+                crate::swipe::ScrubEvent::Cancel,
+                (100, 200)
+            ))
+        ));
     }
 }
