@@ -16,7 +16,8 @@ Spaceman uses macOS Accessibility APIs and needs no System Integrity Protection 
 
 - [Setup skill](https://anoma.ly/spaceman/skill.md): install, configure, verify, troubleshoot or uninstall Spaceman, including moving over from another window manager and recovering off-screen windows.
 - [Full documentation](https://anoma.ly/spaceman/llms-full.txt): installation, keyboard shortcuts, configuration rules, CLI commands and recovery guarantees in one document.
-- [Source and issues](https://github.com/anomalyco/spaceman): the public repository, changelog and releases.
+- [Changelog](https://anoma.ly/spaceman/changelog): release notes for every Spaceman version.
+- [Source and issues](https://github.com/anomalyco/spaceman): the public repository and releases.
 
 ## Compare
 

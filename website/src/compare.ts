@@ -50,9 +50,9 @@ export const RECTANGLE_PRO: Comparison = {
   id: "rectangle-pro",
   name: "Rectangle Pro",
   slug: "vs-rectangle-pro",
-  title: "Spaceman vs Rectangle Pro: automatic tiling against paid window snapping",
+  title: "Spaceman vs Rectangle Pro — Tiling vs Snapping",
   description:
-    "Rectangle Pro is a $9.99 closed-source Mac window snapper; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, nested split layouts, the Workspace HUD and what comes back after a reboot.",
+    "Compare Spaceman, a free MIT-licensed macOS tiling window manager, against Rectangle Pro ($9.99 window snapper): workspaces, nested splits, and reboot recall.",
   lede: "Both arrange windows on macOS. Rectangle Pro snaps a window to a size and position you choose; Spaceman tiles windows into nested workspaces that keep their layout and come back after a reboot. Rectangle Pro is $9.99 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
     ["How windows move", SPACEMAN_TILING, "You throw, snap or drag each window to one of 16 sizes and positions"],
@@ -100,9 +100,9 @@ export const MAGNET: Comparison = {
   id: "magnet",
   name: "Magnet",
   slug: "vs-magnet",
-  title: "Spaceman vs Magnet: automatic tiling or paid window snapping",
+  title: "Spaceman vs Magnet — Tiling vs Snapping",
   description:
-    "Magnet is a $4.99 closed-source Mac window snapper on the App Store; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, nested splits, the Workspace HUD and multi-display workspace pinning.",
+    "Compare Spaceman, a free MIT-licensed macOS tiling window manager, against Magnet ($4.99 window snapper): automatic workspaces, nested splits, and displays.",
   lede: "Both arrange windows on macOS. Magnet snaps the window you drag to halves, quarters and thirds; Spaceman tiles windows automatically into nested workspaces, one set per display, and keeps their layout. Magnet is $4.99 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
     ["How windows move", SPACEMAN_TILING, "Drag a window to an edge or press a shortcut to snap halves, quarters or thirds"],
@@ -150,9 +150,9 @@ export const MOOM: Comparison = {
   id: "moom",
   name: "Moom",
   slug: "vs-moom",
-  title: "Spaceman vs Moom: persistent tiling against saved window layouts",
+  title: "Spaceman vs Moom — Tiling vs Saved Layouts",
   description:
-    "Moom is a $15 closed-source Mac window manager built on saved layouts and a grid; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, a live Workspace HUD, persistent tiling trees and the spaceman doctor CLI.",
+    "Compare Spaceman, a free MIT-licensed macOS tiling window manager, against Moom ($15 saved layouts): automatic workspaces, live HUD, and persistent splits.",
   lede: "Both arrange windows on macOS. Moom moves and zooms the window in front of you from a grid, a saved layout or a pop-up palette; Spaceman tiles windows into nested workspaces that keep their layout and restore themselves. Moom is $15 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
     ["How windows move", SPACEMAN_TILING, "Hover the green button or press a shortcut to move and zoom the window in front of you"],
@@ -453,6 +453,7 @@ ${faq}
         <span>©2026 <a href="https://anoma.ly">Anomaly</a></span>
         <nav aria-label="Documentation">
           <a href="${REPO}">GitHub</a>
+          <a href="${BASE}changelog">Changelog</a>
           <a href="${BASE}llms-full.txt">Documentation</a>
           <a href="${BASE}llms.txt">llms.txt</a>
         </nav>
