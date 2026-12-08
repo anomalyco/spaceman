@@ -1,7 +1,7 @@
 use serde_json::Value;
 use spaceman::{
     WorkspaceId,
-    config::{Config, WindowDisposition},
+    config::{Config, DispositionPatch, WindowDisposition},
 };
 
 use super::{TempConfig, sample_window};
@@ -61,23 +61,23 @@ fn rules_list_add_position_and_remove_by_index_and_bundle_id() {
     // Validate with real Config::parse and check first-match semantics
     let config = Config::parse(&temp.read()).unwrap();
     assert_eq!(
-        config.disposition(
+        config.patch(
             "com.tinyspeck.slackmacgap",
             &sample_window(Some("Preferences"))
         ),
-        WindowDisposition::Floating
+        DispositionPatch::from(WindowDisposition::Floating)
     );
     assert_eq!(
-        config.disposition("com.tinyspeck.slackmacgap", &sample_window(Some("General"))),
-        WindowDisposition::Route(WorkspaceId::TWO)
+        config.patch("com.tinyspeck.slackmacgap", &sample_window(Some("General"))),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::TWO))
     );
     assert_eq!(
-        config.disposition("ai.opencode.desktop", &sample_window(None)),
-        WindowDisposition::Route(WorkspaceId::named('D').unwrap())
+        config.patch("ai.opencode.desktop", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::named('D').unwrap()))
     );
     assert_eq!(
-        config.disposition("com.granola.app", &sample_window(None)),
-        WindowDisposition::Ignored
+        config.patch("com.granola.app", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Ignored)
     );
 
     // List as JSON
@@ -142,8 +142,8 @@ fn rules_add_tile_writes_a_tile_rule() {
     );
     let config = Config::parse(&temp.read()).unwrap();
     assert_eq!(
-        config.disposition("com.apple.systempreferences", &sample_window(None)),
-        WindowDisposition::Tiled
+        config.patch("com.apple.systempreferences", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Tiled)
     );
 
     for conflicting in [
@@ -279,4 +279,18 @@ fn rules_add_accepts_literal_help_flag_as_title() {
             .as_deref()
             .is_some_and(|out| out.contains("Manage ordered, first-match window rules"))
     );
+}
+
+#[test]
+fn rules_remove_matches_bundle_id_ascii_case_insensitively() {
+    let config = TempConfig::new("rules-remove-case-insensitive");
+    let added = config.run(&["rules", "add", "--app", "com.apple.Safari", "--float"]);
+    assert_eq!(added.exit_code, 0, "stderr: {:?}", added.stderr);
+
+    let removed = config.run(&["rules", "remove", "COM.APPLE.SAFARI", "--json"]);
+    assert_eq!(removed.exit_code, 0, "stderr: {:?}", removed.stderr);
+    let parsed: Value =
+        serde_json::from_str(removed.stdout.as_deref().unwrap()).expect("valid json output");
+    assert_eq!(parsed["removed"][0]["bundle_id"], "com.apple.Safari");
+    assert_eq!(parsed["remaining"], 0);
 }

@@ -1,7 +1,7 @@
 use serde_json::Value;
 use spaceman::{
     WorkspaceId,
-    config::{Config, HudStyle, WindowDisposition},
+    config::{Config, DispositionPatch, HudStyle, WindowDisposition},
 };
 
 use super::{TempConfig, sample_window};
@@ -54,12 +54,12 @@ fn edits_preserve_other_sections_and_named_rule_workspaces_appear_in_list() {
     assert!(!parsed.hud());
     assert_eq!(parsed.hud_style(), HudStyle::Icons);
     assert_eq!(
-        parsed.disposition("com.example.Writer", &sample_window(None)),
-        WindowDisposition::Route(WorkspaceId::named('W').unwrap())
+        parsed.patch("com.example.Writer", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::named('W').unwrap()))
     );
     assert_eq!(
-        parsed.disposition("com.granola.app", &sample_window(None)),
-        WindowDisposition::Ignored
+        parsed.patch("com.granola.app", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Ignored)
     );
     // The appended [shortcuts] table survives every edit above.
     assert!(parsed.shortcuts().defaults);

@@ -949,7 +949,11 @@ fn reveal_confirms_windows_that_already_arrived_without_sleeping_or_rewriting() 
         HashMap::from([(incoming.clone(), normal)]),
     );
 
-    assert!(runtime.wait_for_reveal(std::slice::from_ref(&incoming), &AtomicBool::new(false)));
+    assert!(runtime.wait_for_reveal(
+        std::slice::from_ref(&incoming),
+        &outputs(),
+        &AtomicBool::new(false)
+    ));
 
     // The old loop always slept 10 ms before its first check.
     assert!(
@@ -981,6 +985,10 @@ fn reveal_confirms_a_window_missing_from_the_onscreen_list_from_the_full_list() 
         HashMap::from([(incoming.clone(), normal)]),
     );
 
-    assert!(runtime.wait_for_reveal(std::slice::from_ref(&incoming), &AtomicBool::new(false)));
+    assert!(runtime.wait_for_reveal(
+        std::slice::from_ref(&incoming),
+        &outputs(),
+        &AtomicBool::new(false)
+    ));
     assert!(!runtime.parked.contains_key(&incoming));
 }

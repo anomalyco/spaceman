@@ -94,8 +94,9 @@ CLI: `spaceman ctl switch 2`, `spaceman ctl move 7`, `spaceman ctl back-and-fort
 Config lives at `~/Library/Application Support/Spaceman/config.toml`, read at startup
 (`SPACEMAN_CONFIG` overrides the path). Workspaces 1–5 prefer the main display, 6–10 the
 secondary; assignments accept `main`, `secondary`, a display UUID, or a display name. Schema
-version is `1`; rules are ordered and first-match. A rule accepts exact `bundle_id` and/or `title`
-matching, with an `action` of `float`, `tile`, `route`, or `ignore`; `route` also requires `workspace`. To inspect or change `[settings]` keys (including TOML-only options such as `float_new_windows = true`, which opens unrecognized new windows floating while preserving explicit rules and saved placements), use `spaceman config show|get|set|reset`.
+version is `1`; rules are ordered and first-match. A rule accepts ASCII case-insensitive `bundle_id`,
+exact `title`, and/or case-insensitive `title_contains` matching, with an `action` of `float`,
+`pin`, `tile`, `route`, or `ignore`; `route` also requires `workspace`. To inspect or change `[settings]` keys (including TOML-only options such as `float_new_windows = true`, which opens unrecognized new windows floating while preserving explicit rules and saved placements), use `spaceman config show|get|set|reset`.
 
 ```sh
 spaceman config-check "$HOME/Library/Application Support/Spaceman/config.toml"

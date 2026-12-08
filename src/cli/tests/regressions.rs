@@ -8,7 +8,7 @@ use std::{
 use serde_json::Value;
 use spaceman::{
     WorkspaceId,
-    config::{Config, HudStyle, WindowDisposition},
+    config::{Config, DispositionPatch, HudStyle, WindowDisposition},
     shortcuts::{Command, Key, Modifiers},
 };
 
@@ -114,8 +114,8 @@ fn concurrent_mixed_cli_config_mutations_preserve_every_edit() {
             .unwrap_or_else(|err| panic!("attempt {attempt}: invalid config ({err}):\n{saved}"));
         assert!(!parsed.hud(), "attempt {attempt}:\n{saved}");
         assert_eq!(
-            parsed.disposition("com.example.App", &sample_window(None)),
-            WindowDisposition::Route(WorkspaceId::TWO),
+            parsed.patch("com.example.App", &sample_window(None)),
+            DispositionPatch::from(WindowDisposition::Route(WorkspaceId::TWO)),
             "attempt {attempt}:\n{saved}"
         );
         let mut workspaces = spaceman::Workspaces::default();
@@ -194,8 +194,8 @@ fn config_edits_preserve_symlink_and_update_target() {
     let target_parsed = Config::parse(&fs::read_to_string(&target).unwrap()).unwrap();
     assert!(!target_parsed.hud());
     assert_eq!(
-        target_parsed.disposition("com.example.App", &sample_window(None)),
-        WindowDisposition::Floating
+        target_parsed.patch("com.example.App", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
     let entries: Vec<_> = fs::read_dir(&temp.dir)
         .unwrap()
@@ -500,12 +500,12 @@ fn rules_add_writes_pin_and_title_contains_rules_and_lists_them_back() {
 
     let config = Config::parse(&temp.read()).unwrap();
     assert_eq!(
-        config.disposition("com.apple.Stickies", &sample_window(None)),
-        WindowDisposition::Pinned
+        config.patch("com.apple.Stickies", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Pinned)
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &sample_window(Some("work — PR"))),
-        WindowDisposition::Route(WorkspaceId::TWO)
+        config.patch("com.apple.Safari", &sample_window(Some("work — PR"))),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::TWO))
     );
     let listed = temp.run(&["rules", "list", "--json"]);
     let json: Value = serde_json::from_str(listed.stdout.as_deref().unwrap()).unwrap();
@@ -828,4 +828,34 @@ fn config_commands_preserve_shortcuts_option_click_keep_visible() {
     let parsed = Config::parse(&saved).unwrap();
     assert!(!parsed.hud());
     assert!(!parsed.shortcuts().option_click_keep_visible);
+}
+
+#[test]
+fn edit_locked_errors_and_preserves_file_when_comment_preserving_merge_fails() {
+    let temp = TempConfig::new("merge-error");
+    let before = concat!(
+        "# Keep this comment.\n",
+        "version = 1\n\n",
+        "[[rules]]\n",
+        "bundle_id = \"com.example.App\"\n",
+        "action = \"float\"\n",
+    );
+    temp.write(before);
+
+    let err = super::super::document::ConfigDoc::edit_locked_removing(&temp.path, |doc| {
+        doc.rules.clear();
+        // Out-of-bounds removal position forces comment-preserving merge to fail.
+        Ok(((), Some(vec![99])))
+    })
+    .unwrap_err();
+
+    assert!(
+        err.contains("comments and formatting could not be preserved"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        temp.read(),
+        before,
+        "failed merge must leave existing config.toml and its comments untouched"
+    );
 }

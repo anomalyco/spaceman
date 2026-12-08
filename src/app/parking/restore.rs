@@ -168,7 +168,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     continue;
                 }
                 let target_display = self
-                    .recovery_target(&window)
+                    .incoming_recovery_target(&window, outputs)
                     .and_then(|target| crate::geometry::display_for_frame(target, &displays, 1))
                     .unwrap_or_else(|| outputs.main().frame);
                 // Throttle retries of restores awaiting window-server confirmation
@@ -176,7 +176,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 if retry_throttled {
                     continue;
                 }
-                let outcome = self.restore_window(&window);
+                let outcome = self.restore_incoming_window(&window, outputs);
                 if !self.backend.confirms_set_aside(&window)
                     && (matches!(outcome, macos::ApplyOutcome::Applied)
                         || (matches!(outcome, macos::ApplyOutcome::Unavailable)
@@ -469,6 +469,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         (still_parked, eligible)
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn mark_parked(
         &mut self,
         window: crate::PhysicalWindowId,
@@ -478,6 +479,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return true;
         }
         self.record_recovery(&window, frame)
+    }
+
+    /// Durably reinstate a snapshotted recovery record with its original
+    /// display and a fresh parked phase when `window` is no longer parked;
+    /// memory rolls back when persistence fails.
+    pub(in crate::app) fn reinstate_parked(
+        &mut self,
+        window: crate::PhysicalWindowId,
+        record: &ParkRecord,
+    ) -> bool {
+        if self.parked.contains_key(&window) {
+            return true;
+        }
+        self.parked.put(window.clone(), record.clone().resting());
+        if let Err(error) = self.persist_parked() {
+            let _ = self.parked.remove(&window);
+            log_event!("failed to persist parked window: {error}");
+            return false;
+        }
+        true
     }
 
     /// Durably record `frame` as the window's recovery frame, replacing any
@@ -507,8 +528,33 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         window: &crate::PhysicalWindowId,
     ) -> macos::ApplyOutcome {
+        let Some(target) = self.recovery_target(window) else {
+            return macos::ApplyOutcome::Applied;
+        };
+        self.restore_window_to(window, target)
+    }
+
+    /// Restores a parked window entering a live workspace using
+    /// [`Self::incoming_recovery_target`] so floats follow their workspace onto
+    /// a replacement or narrow display without mutating `self.parked` first.
+    pub(in crate::app) fn restore_incoming_window(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        outputs: &macos::DisplayOutputs,
+    ) -> macos::ApplyOutcome {
+        let Some(target) = self.incoming_recovery_target(window, outputs) else {
+            return macos::ApplyOutcome::Applied;
+        };
+        self.restore_window_to(window, target)
+    }
+
+    fn restore_window_to(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        target: crate::Rect,
+    ) -> macos::ApplyOutcome {
         let record = self.parked.record(window).cloned();
-        let outcome = self.restore_window_uncommitted(window);
+        let outcome = self.restore_window_to_uncommitted(window, target);
         if !self.parked.contains_key(window) {
             self.persist_removals_or_rollback(record.map(|record| (window.clone(), record)));
         }
@@ -522,6 +568,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let Some(target) = self.recovery_target(window) else {
             return macos::ApplyOutcome::Applied;
         };
+        self.restore_window_to_uncommitted(window, target)
+    }
+
+    fn restore_window_to_uncommitted(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        target: crate::Rect,
+    ) -> macos::ApplyOutcome {
         let outcome = self.write_recovery_frame(window, target);
         if let macos::ApplyOutcome::Applied = outcome {
             // Accessibility read-back is optimistic for apps that apply
@@ -567,11 +621,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         windows: &[crate::PhysicalWindowId],
         frames: Option<&HashMap<u32, crate::Rect>>,
+        outputs: &macos::DisplayOutputs,
         log_pending: bool,
     ) -> Vec<(crate::PhysicalWindowId, ParkRecord)> {
         let mut confirmed = Vec::new();
         for window in windows {
-            let Some(target) = self.recovery_target(window) else {
+            let Some(target) = self.incoming_recovery_target(window, outputs) else {
                 continue;
             };
             let actual = match frames {

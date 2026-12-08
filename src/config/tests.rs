@@ -40,12 +40,17 @@ workspace = 7
     .unwrap();
 
     assert_eq!(
-        config.disposition("com.example.App", &window(Some("Settings"))),
-        WindowDisposition::Floating
+        config.patch("com.example.App", &window(Some("Settings"))),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
     assert_eq!(
-        config.disposition("com.example.App", &window(Some("Document"))),
-        WindowDisposition::Route(WorkspaceId::new(7).unwrap())
+        config.patch("com.example.app", &window(Some("Settings"))),
+        DispositionPatch::from(WindowDisposition::Floating)
+    );
+    assert!(config.has_title_rules("com.example.app"));
+    assert_eq!(
+        config.patch("com.example.App", &window(Some("Document"))),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::new(7).unwrap()))
     );
 }
 
@@ -56,12 +61,12 @@ fn tile_rule_parses_and_rejects_a_workspace() {
     )
     .unwrap();
     assert_eq!(
-        config.disposition("com.apple.systempreferences", &window(None)),
-        WindowDisposition::Tiled
+        config.patch("com.apple.systempreferences", &window(None)),
+        DispositionPatch::from(WindowDisposition::Tiled)
     );
     assert_eq!(
-        config.disposition("com.example.Other", &window(None)),
-        WindowDisposition::Managed
+        config.patch("com.example.Other", &window(None)),
+        DispositionPatch::NONE
     );
     assert_eq!(
         Config::parse(
@@ -77,23 +82,23 @@ fn tile_rule_parses_and_rejects_a_workspace() {
 fn built_in_float_defaults_apply_only_after_user_rules() {
     let defaults = Config::parse("version = 1").unwrap();
     assert_eq!(
-        defaults.disposition("com.apple.Stickies", &window(None)),
-        WindowDisposition::Floating
+        defaults.patch("com.apple.Stickies", &window(None)),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
     assert_eq!(
-        defaults.disposition("com.apple.Safari", &window(None)),
-        WindowDisposition::Managed
+        defaults.patch("com.apple.Safari", &window(None)),
+        DispositionPatch::NONE
     );
     let tiled =
         Config::parse("version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'tile'")
             .unwrap();
     assert_eq!(
-        tiled.disposition("com.apple.Stickies", &window(None)),
-        WindowDisposition::Tiled
+        tiled.patch("com.apple.Stickies", &window(None)),
+        DispositionPatch::from(WindowDisposition::Tiled)
     );
     assert_eq!(
-        tiled.disposition("com.apple.calculator", &window(None)),
-        WindowDisposition::Floating
+        tiled.patch("com.apple.calculator", &window(None)),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
 }
 
@@ -103,8 +108,8 @@ fn pin_rule_parses_and_rejects_a_workspace() {
         Config::parse("version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'pin'")
             .unwrap();
     assert_eq!(
-        config.disposition("com.apple.Stickies", &window(None)),
-        WindowDisposition::Pinned
+        config.patch("com.apple.Stickies", &window(None)),
+        DispositionPatch::from(WindowDisposition::Pinned)
     );
     assert_eq!(
         Config::parse(
@@ -160,23 +165,21 @@ workspace = 3
     let two = WorkspaceId::TWO;
     let three = WorkspaceId::new(3).unwrap();
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(Some("Work — Pull Request #42"))),
-        WindowDisposition::Route(two)
+        config.patch("com.apple.Safari", &window(Some("Work — Pull Request #42"))),
+        DispositionPatch::from(WindowDisposition::Route(two))
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(Some("Fix layout - claude"))),
-        WindowDisposition::Route(three)
+        config.patch("com.apple.Safari", &window(Some("Fix layout - claude"))),
+        DispositionPatch::from(WindowDisposition::Route(three))
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(Some("Personal"))),
-        WindowDisposition::Managed
+        config.patch("com.apple.Safari", &window(Some("Personal"))),
+        DispositionPatch::NONE
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(None)),
-        WindowDisposition::Managed
+        config.patch("com.apple.Safari", &window(None)),
+        DispositionPatch::NONE
     );
-    // A title filter covers only some windows: it is not an app-wide route.
-    assert!(!config.has_bundle_route("com.apple.Safari"));
     assert!(config.routes_every_window("com.apple.Safari", &window(Some("work — notes"))));
     assert_eq!(
         Config::parse("version = 1\n[[rules]]\ntitle_contains = ''\naction = 'float'")
@@ -269,8 +272,8 @@ monitor = "main"
     )
     .unwrap();
     assert_eq!(
-        config.disposition("ai.opencode.desktop", &window(None)),
-        WindowDisposition::Route(WorkspaceId::named('D').unwrap())
+        config.patch("ai.opencode.desktop", &window(None)),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::named('D').unwrap()))
     );
     assert_eq!(
         config.named_workspaces().collect::<Vec<_>>(),

@@ -440,40 +440,43 @@ fn run_remove(args: &[&str], path_override: Option<&Path>) -> Result<String, Str
     let (target, json) = parse_remove_args(args)?;
     let path = resolve_config_path(path_override)?;
 
-    let (removed, remaining) = ConfigDoc::edit_locked_removing(&path, |doc| {
-        let mut removed = Vec::new();
-        let mut positions = Vec::new();
-        match target {
-            RemoveTarget::Index(position) => {
-                if position == 0 || position > doc.rules.len() {
-                    return Err(format!(
-                        "rule index {position} is out of range ({} rules configured)",
-                        doc.rules.len()
-                    ));
+    let (removed, remaining) =
+        ConfigDoc::edit_locked_removing(&path, |doc| {
+            let mut removed = Vec::new();
+            let mut positions = Vec::new();
+            match target {
+                RemoveTarget::Index(position) => {
+                    if position == 0 || position > doc.rules.len() {
+                        return Err(format!(
+                            "rule index {position} is out of range ({} rules configured)",
+                            doc.rules.len()
+                        ));
+                    }
+                    let rule = doc.rules.remove(position - 1);
+                    removed.push(RuleView::from_doc(position, &rule));
+                    positions.push(position - 1);
                 }
-                let rule = doc.rules.remove(position - 1);
-                removed.push(RuleView::from_doc(position, &rule));
-                positions.push(position - 1);
-            }
-            RemoveTarget::App(bundle_id) => {
-                let mut kept = Vec::with_capacity(doc.rules.len());
-                for (index, rule) in doc.rules.drain(..).enumerate() {
-                    if rule.bundle_id.as_deref() == Some(bundle_id.as_str()) {
-                        removed.push(RuleView::from_doc(index + 1, &rule));
-                        positions.push(index);
-                    } else {
-                        kept.push(rule);
+                RemoveTarget::App(bundle_id) => {
+                    let mut kept = Vec::with_capacity(doc.rules.len());
+                    for (index, rule) in doc.rules.drain(..).enumerate() {
+                        if rule.bundle_id.as_deref().is_some_and(|value| {
+                            spaceman::config::same_bundle_id(value, &bundle_id)
+                        }) {
+                            removed.push(RuleView::from_doc(index + 1, &rule));
+                            positions.push(index);
+                        } else {
+                            kept.push(rule);
+                        }
+                    }
+                    doc.rules = kept;
+                    if removed.is_empty() {
+                        return Err(format!("no rules found for bundle_id {bundle_id:?}"));
                     }
                 }
-                doc.rules = kept;
-                if removed.is_empty() {
-                    return Err(format!("no rules found for bundle_id {bundle_id:?}"));
-                }
             }
-        }
-        let remaining = doc.rules.len();
-        Ok(((removed, remaining), Some(positions)))
-    })?;
+            let remaining = doc.rules.len();
+            Ok(((removed, remaining), Some(positions)))
+        })?;
     if json {
         to_json_pretty(&RuleRemovedOutput {
             path: path.display().to_string(),

@@ -66,7 +66,7 @@ left = 0
 right = 0
 
 [[rules]]
-bundle_id = "com.example.Application" # optional exact match
+bundle_id = "com.example.Application" # optional ASCII case-insensitive match
 title = "Preferences"                 # optional exact match
 action = "float"                      # required: "float", "pin", "tile", "route", or "ignore"
 

@@ -296,7 +296,13 @@ impl Doc {
     pub fn app_place(&self, bundle_id: &str) -> Option<Place> {
         self.rules()
             .into_iter()
-            .find(|rule| rule.app_wide() && rule.bundle_id.as_deref() == Some(bundle_id))
+            .find(|rule| {
+                rule.app_wide()
+                    && rule
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+            })
             .map(|rule| rule.place)
     }
 
@@ -305,7 +311,13 @@ impl Doc {
         let existing = self
             .rules()
             .into_iter()
-            .find(|rule| rule.app_wide() && rule.bundle_id.as_deref() == Some(bundle_id))
+            .find(|rule| {
+                rule.app_wide()
+                    && rule
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+            })
             .map(|rule| rule.index);
         match (existing, place) {
             (Some(index), Some(place)) => self.place(index, place),

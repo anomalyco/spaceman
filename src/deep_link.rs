@@ -51,19 +51,20 @@ impl DeepLinkPane {
         }
     }
 
+    const ALL: [Self; 7] = [
+        Self::General,
+        Self::Rules,
+        Self::Workspaces,
+        Self::Shortcuts,
+        Self::Labs,
+        Self::Layout,
+        Self::Activity,
+    ];
+
     /// Parses a normalized lowercase pane slug.
     #[must_use]
     pub fn parse(slug: &str) -> Option<Self> {
-        match slug {
-            "general" => Some(Self::General),
-            "rules" => Some(Self::Rules),
-            "workspaces" => Some(Self::Workspaces),
-            "shortcuts" => Some(Self::Shortcuts),
-            "labs" => Some(Self::Labs),
-            "layout" => Some(Self::Layout),
-            "activity" => Some(Self::Activity),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|pane| pane.as_str() == slug)
     }
 }
 
@@ -173,15 +174,7 @@ impl DeepLink {
                 pane: Some(DeepLinkPane::Labs),
                 focus,
                 ..
-            } => {
-                let resolved = focus.as_deref().map(normalize_lab_slug);
-                OpenTarget {
-                    pane: Some(DeepLinkPane::Labs),
-                    highlight_lab: resolved.clone(),
-                    highlight_feature: resolved,
-                    diagnostic: None,
-                }
-            }
+            } => labs_target(focus.as_deref()),
             Self::Settings {
                 pane: Some(pane),
                 focus,
@@ -214,15 +207,7 @@ impl DeepLink {
                 highlight_feature: focus.clone(),
                 diagnostic: None,
             },
-            Self::Labs { slug } => {
-                let resolved = slug.as_deref().map(normalize_lab_slug);
-                OpenTarget {
-                    pane: Some(DeepLinkPane::Labs),
-                    highlight_lab: resolved.clone(),
-                    highlight_feature: resolved,
-                    diagnostic: None,
-                }
-            }
+            Self::Labs { slug } => labs_target(slug.as_deref()),
             Self::Feature { slug } => resolve_feature(slug),
             Self::UnknownHost { host } => OpenTarget {
                 pane: None,
@@ -236,6 +221,55 @@ impl DeepLink {
     }
 }
 
+const FEATURE_ROUTES: &[(&str, DeepLinkPane, Option<&str>)] = &[
+    ("workspaces", DeepLinkPane::Workspaces, None),
+    ("monitors", DeepLinkPane::Workspaces, Some("monitors")),
+    ("displays", DeepLinkPane::Workspaces, Some("displays")),
+    ("rules", DeepLinkPane::Rules, None),
+    ("app-rules", DeepLinkPane::Rules, Some("rules")),
+    ("shortcuts", DeepLinkPane::Shortcuts, None),
+    ("hotkeys", DeepLinkPane::Shortcuts, Some("hotkeys")),
+    ("keybindings", DeepLinkPane::Shortcuts, Some("keybindings")),
+    ("activity", DeepLinkPane::Activity, None),
+    ("journal", DeepLinkPane::Activity, Some("journal")),
+    ("doctor", DeepLinkPane::Activity, Some("doctor")),
+    ("gaps", DeepLinkPane::Layout, Some("gaps")),
+    ("max-width", DeepLinkPane::Layout, Some("max-width")),
+    (
+        "single-window-height",
+        DeepLinkPane::Layout,
+        Some("single-window-height"),
+    ),
+    ("layout", DeepLinkPane::Layout, Some("layout")),
+    ("hud", DeepLinkPane::General, Some("hud")),
+    ("workspace-hud", DeepLinkPane::General, Some("hud")),
+    (
+        "menu-bar-icon",
+        DeepLinkPane::General,
+        Some("menu-bar-icon"),
+    ),
+    (
+        "mouse-follows-focus",
+        DeepLinkPane::General,
+        Some("mouse-follows-focus"),
+    ),
+    ("tiling", DeepLinkPane::General, Some("tiling")),
+    ("automatic-tiling", DeepLinkPane::General, Some("tiling")),
+    (
+        "pause-on-builtin-display",
+        DeepLinkPane::General,
+        Some("pause-on-builtin-display"),
+    ),
+    ("updates", DeepLinkPane::General, Some("updates")),
+    ("update-channel", DeepLinkPane::General, Some("updates")),
+    ("login", DeepLinkPane::General, Some("login")),
+    ("launch-at-login", DeepLinkPane::General, Some("login")),
+    ("setup", DeepLinkPane::General, Some("setup-tour")),
+    ("setup-tour", DeepLinkPane::General, Some("setup-tour")),
+    ("onboarding", DeepLinkPane::General, Some("setup-tour")),
+    ("config", DeepLinkPane::General, Some("config")),
+];
+
 fn normalize_lab_slug(slug: &str) -> String {
     match slug {
         "scrolling-strip" => "swipe-scrub".to_owned(),
@@ -243,121 +277,35 @@ fn normalize_lab_slug(slug: &str) -> String {
     }
 }
 
+fn labs_target(slug: Option<&str>) -> OpenTarget {
+    let resolved = slug.map(normalize_lab_slug);
+    OpenTarget {
+        pane: Some(DeepLinkPane::Labs),
+        highlight_lab: resolved.clone(),
+        highlight_feature: resolved,
+        diagnostic: None,
+    }
+}
+
 fn resolve_feature(slug: &str) -> OpenTarget {
-    match slug {
-        "scrolling-strip" | "swipe-scrub" | "playground" => {
-            let resolved = normalize_lab_slug(slug);
-            OpenTarget {
-                pane: Some(DeepLinkPane::Labs),
-                highlight_lab: Some(resolved.clone()),
-                highlight_feature: Some(resolved),
-                diagnostic: None,
-            }
-        }
-        "workspaces" => OpenTarget {
-            pane: Some(DeepLinkPane::Workspaces),
+    if matches!(slug, "scrolling-strip" | "swipe-scrub" | "playground") {
+        return labs_target(Some(slug));
+    }
+    if let Some(&(_, pane, highlight)) = FEATURE_ROUTES.iter().find(|&&(key, _, _)| key == slug) {
+        return OpenTarget {
+            pane: Some(pane),
             highlight_lab: None,
-            highlight_feature: None,
+            highlight_feature: highlight.map(str::to_owned),
             diagnostic: None,
-        },
-        "monitors" | "displays" => OpenTarget {
-            pane: Some(DeepLinkPane::Workspaces),
-            highlight_lab: None,
-            highlight_feature: Some(slug.to_owned()),
-            diagnostic: None,
-        },
-        "rules" => OpenTarget {
-            pane: Some(DeepLinkPane::Rules),
-            highlight_lab: None,
-            highlight_feature: None,
-            diagnostic: None,
-        },
-        "app-rules" => OpenTarget {
-            pane: Some(DeepLinkPane::Rules),
-            highlight_lab: None,
-            highlight_feature: Some("rules".to_owned()),
-            diagnostic: None,
-        },
-        "shortcuts" | "hotkeys" | "keybindings" => OpenTarget {
-            pane: Some(DeepLinkPane::Shortcuts),
-            highlight_lab: None,
-            highlight_feature: (slug != "shortcuts").then(|| slug.to_owned()),
-            diagnostic: None,
-        },
-        "activity" | "journal" | "doctor" => OpenTarget {
-            pane: Some(DeepLinkPane::Activity),
-            highlight_lab: None,
-            highlight_feature: (slug != "activity").then(|| slug.to_owned()),
-            diagnostic: None,
-        },
-        "gaps" | "max-width" | "single-window-height" | "layout" => OpenTarget {
-            pane: Some(DeepLinkPane::Layout),
-            highlight_lab: None,
-            highlight_feature: Some(slug.to_owned()),
-            diagnostic: None,
-        },
-        "hud" | "workspace-hud" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("hud".to_owned()),
-            diagnostic: None,
-        },
-        "menu-bar-icon" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("menu-bar-icon".to_owned()),
-            diagnostic: None,
-        },
-        "mouse-follows-focus" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("mouse-follows-focus".to_owned()),
-            diagnostic: None,
-        },
-        "tiling" | "automatic-tiling" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("tiling".to_owned()),
-            diagnostic: None,
-        },
-        "pause-on-builtin-display" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("pause-on-builtin-display".to_owned()),
-            diagnostic: None,
-        },
-        "updates" | "update-channel" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("updates".to_owned()),
-            diagnostic: None,
-        },
-        "login" | "launch-at-login" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("login".to_owned()),
-            diagnostic: None,
-        },
-        "setup" | "setup-tour" | "onboarding" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("setup-tour".to_owned()),
-            diagnostic: None,
-        },
-        "config" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("config".to_owned()),
-            diagnostic: None,
-        },
-        _ => OpenTarget {
-            pane: None,
-            highlight_lab: None,
-            highlight_feature: Some(slug.to_owned()),
-            diagnostic: Some(format!(
-                "unknown feature '{slug}'; opening default Settings"
-            )),
-        },
+        };
+    }
+    OpenTarget {
+        pane: None,
+        highlight_lab: None,
+        highlight_feature: Some(slug.to_owned()),
+        diagnostic: Some(format!(
+            "unknown feature '{slug}'; opening default Settings"
+        )),
     }
 }
 

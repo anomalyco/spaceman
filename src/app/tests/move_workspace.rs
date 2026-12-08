@@ -827,3 +827,94 @@ fn minimized_float_is_skipped_by_move_workspace_entry_move_window_active_and_cyc
         "cycle_focus must not step onto a minimized/set-aside float"
     );
 }
+
+#[test]
+fn rollback_move_workspace_preserves_original_display_across_same_coords_replacement() {
+    let all = three_outputs();
+    let displays = all.displays();
+    let main = displays[0].clone();
+    let old_secondary = displays[1].clone();
+    let mut replacement = displays[2].clone();
+    replacement.frame = old_secondary.frame;
+    let connected = macos::DisplayOutputs::new(vec![main.clone(), replacement.clone()]).unwrap();
+
+    let original = crate::Rect {
+        x: old_secondary.frame.x + 120,
+        y: 120,
+        width: 400,
+        height: 300,
+    };
+    let moved = window(70);
+    let floated = window(71);
+    let displaced = window(72);
+    let displaced_frame = crate::Rect {
+        x: replacement.frame.x + 40,
+        y: 40,
+        width: 500,
+        height: 400,
+    };
+    let mut backend = FakeBackend {
+        frames: HashMap::from([
+            (moved.clone(), frame(40)),
+            (floated.clone(), main_parked_frame(original)),
+            (displaced.clone(), displaced_frame),
+        ]),
+        focused: Some(moved.clone()),
+        frontmost: Some(moved.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend.refuses_parking.insert(displaced.clone());
+
+    let mut rt = runtime(backend);
+    rt.note_outputs(&all);
+    bind(&mut rt, WorkspaceId::ONE, &moved);
+    rt.workspaces
+        .own_floating(floated.clone(), WorkspaceId::TWO);
+    bind(&mut rt, WorkspaceId::SIX, &displaced);
+    rt.parked
+        .insert(floated.clone(), original, Some(old_secondary.id.clone()));
+    rt.persist_parked().unwrap();
+
+    // Unplug old_secondary and plug in replacement at identical coordinates.
+    rt.note_outputs(&connected);
+    rt.backend.calls.clear();
+
+    let cancelled = AtomicBool::new(false);
+    let Err(error) =
+        rt.move_workspace_to_display(DisplayTarget::Next, connected.clone(), &cancelled)
+    else {
+        panic!("move_workspace_to_display should roll back when displaced parking fails");
+    };
+    assert!(error.contains("could not be parked"), "{error}");
+
+    let record = rt.parked.record(&floated).unwrap();
+    assert_eq!(record.original, original);
+    assert_eq!(
+        record.original_display.as_deref(),
+        Some(old_secondary.id.as_str())
+    );
+    assert!(!rt.parked.is_restoring(&floated));
+    assert_eq!(rt.parked.reparks(&floated), 0);
+    assert_eq!(rt.backend.persisted.get(&floated), Some(&original));
+
+    // Pause/quit (#406) and retry both target main, not the replacement display.
+    assert!(
+        main.frame
+            .contains_center(rt.recovery_target(&floated).unwrap())
+    );
+    assert!(
+        main.frame
+            .contains_center(rt.incoming_recovery_target(&floated, &connected).unwrap())
+    );
+
+    rt.backend.refuses_parking.remove(&displaced);
+    rt.move_workspace_to_display(DisplayTarget::Next, connected, &cancelled)
+        .unwrap();
+    assert!(!rt.parked.contains_key(&floated));
+    let restored = rt.backend.frames[&floated];
+    assert!(
+        main.frame.contains_center(restored),
+        "expected retried move-workspace to restore float onto main {:?}, got {restored:?}",
+        main.frame
+    );
+}
