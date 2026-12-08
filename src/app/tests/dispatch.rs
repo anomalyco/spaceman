@@ -31,6 +31,7 @@ fn actions() -> Vec<(WorkerAction, DirectAction)> {
         (WorkerAction::CycleFocusPrevious, |r, o, c| {
             r.cycle_focus_previous(o, c)
         }),
+        (WorkerAction::FocusRecent, |r, o, c| r.focus_recent(o, c)),
         (WorkerAction::Focus(Direction::Right), |r, o, c| {
             r.focus_relative(Direction::Right, o, c)
         }),
@@ -224,6 +225,7 @@ fn control_acknowledgements_name_each_queued_action() {
             "move app to workspace 6 queued",
             "focus cycle queued",
             "reverse focus cycle queued",
+            "focus recent queued",
             "focus queued",
             "directional move queued",
             "layout toggle queued",

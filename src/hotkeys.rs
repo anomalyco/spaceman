@@ -331,6 +331,7 @@ fn worker_action(command: &Command) -> WorkerAction {
         Command::Focus(direction) => WorkerAction::Focus(*direction),
         Command::FocusNext => WorkerAction::CycleFocus,
         Command::FocusPrev => WorkerAction::CycleFocusPrevious,
+        Command::FocusRecent => WorkerAction::FocusRecent,
         Command::MoveDirection(direction) => WorkerAction::Reorder(*direction),
         Command::Layout => WorkerAction::ToggleLayout,
         Command::Fullscreen => WorkerAction::ToggleFullscreenLayout,
@@ -716,6 +717,14 @@ mod tests {
     #[test]
     fn pin_shortcut_runs_the_same_action_as_ctl_pin() {
         assert_eq!(worker_action(&Command::Pin), WorkerAction::TogglePin);
+    }
+
+    #[test]
+    fn last_used_window_shortcut_runs_the_same_action_as_ctl_focus_recent() {
+        assert_eq!(
+            worker_action(&Command::FocusRecent),
+            WorkerAction::FocusRecent
+        );
     }
 
     #[test]

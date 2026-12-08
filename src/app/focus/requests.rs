@@ -241,7 +241,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         window: &crate::PhysicalWindowId,
         fallback: WorkspaceId,
         outputs: &macos::DisplayOutputs,
-    ) {
+    ) -> WorkspaceId {
         let workspace = if self.stays_on_screen(window) {
             let visible = self.visible_workspaces(outputs);
             self.visible_workspace_under(window, &visible).map_or_else(
@@ -252,6 +252,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             fallback
         };
         self.focus.note_shown_focus(window.clone(), workspace);
+        workspace
     }
 
     /// Maps `workspace` to the workspace currently visible on its display, or
