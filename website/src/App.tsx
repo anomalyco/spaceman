@@ -107,7 +107,7 @@ function Product() {
             Pausing, quitting or updating Spaceman brings every hidden window back where it was. It remembers where each one goes before it moves it.
           </Feature>
           <Feature title="Accessibility, and nothing else" demo={<AccessStill />}>
-            System Integrity Protection stays on. Window titles stay in memory: Spaceman never saves, logs or sends them, and nothing reports home.
+            System Integrity Protection stays on. Window titles are kept only on your Mac (in owner-only window-memory.json for multi-window relaunch matching), never logged or shown in diagnostics, and nothing reports home.
           </Feature>
         </div>
       </section>

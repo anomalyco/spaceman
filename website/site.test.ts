@@ -7,6 +7,7 @@ import { Glob } from "bun";
 import worker from "./src/worker.ts";
 import { CHANGELOG_DESCRIPTION, CHANGELOG_TITLE, CHANGELOG_URL, parseChangelogFile, renderChangelog, sortChangelogs } from "./src/changelog.ts";
 import { CHECKED, COMPARISONS, comparisonUrl, renderComparison } from "./src/compare.ts";
+import { resolveBounceRoute } from "./src/deepLinks.ts";
 import { RELEASE_VERSION } from "./src/release.ts";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -114,6 +115,53 @@ test("the sitemap, llms.txt and llms-full.txt list every comparison page", () =>
     expect(sitemap).toContain(`<loc>${url}</loc>`);
     expect(index).toContain(`(${url})`);
     expect(full).toContain(`(${url})`);
+  }
+});
+
+test("llms.txt, llms-full.txt, and SKILL.md stay on RELEASE_VERSION", () => {
+  for (const file of ["./public/llms.txt", "./public/llms-full.txt", "../skills/spaceman-setup/SKILL.md"]) {
+    expect([file, read(file).includes(RELEASE_VERSION)]).toEqual([file, true]);
+  }
+});
+
+test("bounce routes validate targets, reject malformed percent-encoding, and reject POST", async () => {
+  expect(resolveBounceRoute("/settings/general", new URLSearchParams())?.kind).toBe("ok");
+  expect(resolveBounceRoute("/open", new URLSearchParams("to=settings/layout"))?.kind).toBe("ok");
+  expect(resolveBounceRoute("/settings/%E0%A4%A", new URLSearchParams())?.kind).toBe("invalid");
+  expect(resolveBounceRoute("/open", new URLSearchParams("to=../../etc/passwd"))?.kind).toBe("invalid");
+
+  const ok = await worker.fetch(new Request("https://anoma.ly/spaceman/settings/general"), page(""));
+  expect(ok.status).toBe(200);
+  expect(ok.headers.get("Cache-Control")).toBe("public, max-age=0, must-revalidate");
+  const bad = await worker.fetch(new Request("https://anoma.ly/spaceman/open?to=nope/bad"), page(""));
+  expect(bad.status).toBe(400);
+  expect(bad.headers.get("Cache-Control")).toBe("no-store");
+  const post = await worker.fetch(new Request("https://anoma.ly/spaceman/settings/general", { method: "POST" }), page(""));
+  expect(post.status).toBe(405);
+  expect(post.headers.get("Allow")).toBe("GET, HEAD");
+});
+
+test("download route rejects non-GET methods and unknown targets, and serves 302 / sha256", async () => {
+  const post = await worker.fetch(new Request("https://anoma.ly/spaceman/download/macos-arm64", { method: "POST" }), page(""));
+  expect(post.status).toBe(405);
+  const missing = await worker.fetch(new Request("https://anoma.ly/spaceman/download/windows-x64"), page(""));
+  expect(missing.status).toBe(404);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ release: { targets: { "macos-arm64": { sha256: "abc123" } } } }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )) as unknown as typeof fetch;
+  try {
+    const zip = await worker.fetch(new Request("https://anoma.ly/spaceman/download/macos-arm64"), page(""));
+    expect(zip.status).toBe(302);
+    expect(zip.headers.get("Location")).toBe("https://anoma.ly/release/spaceman/desktop/stable/macos-arm64");
+    const sha = await worker.fetch(new Request("https://anoma.ly/spaceman/download/macos-arm64.sha256"), page(""));
+    expect(sha.status).toBe(200);
+    expect(await sha.text()).toBe("abc123  Spaceman.zip\n");
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
 

@@ -1,8 +1,9 @@
 //! #826 / #878: returning to a macOS desktop by trackpad or keyboard keeps the
 //! workspace's existing tile order, nested Dwindle splits, split weights, and
 //! Fullscreen Layout mode whenever every saved window returns (placing any
-//! newly arrived windows afterward), and falls back to normal tiling when a
-//! saved window closed, moved to another Space, or stopped tiling.
+//! newly arrived windows afterward), restores the rest when a minority of saved
+//! windows moved to another Space (#932), and otherwise falls back to normal
+//! tiling when a saved window closed, moved to another Space, or stopped tiling.
 //! Reported by @coygeek.
 
 use super::super::*;
@@ -474,8 +475,9 @@ fn window_closed_while_away_discards_snapshot_and_falls_back_to_normal_tiling() 
 }
 
 #[test]
-fn moved_or_replaced_saved_window_discards_snapshot_and_tiles_normally() {
-    // Case 1: B1 moved to another Space while away, so only A1 and A2 return.
+fn moved_or_replaced_saved_window_keeps_rest_or_tiles_normally() {
+    // Case 1: B1 moved to another Space while away, so only A1 and A2 return;
+    // they keep their saved order without B1 (#932).
     let mut rig = setup_826();
     swipe_to_c1(&mut rig, true);
     let (a1_f, a2_f) = (
