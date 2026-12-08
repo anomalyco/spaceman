@@ -67,6 +67,7 @@ pub(in crate::app) struct PendingSpaceDeparture {
     workspace: WorkspaceId,
     display_id: String,
     snapshot: DepartedSpaceSnapshot,
+    from_provisional: bool,
 }
 
 pub(super) struct SpaceReturnContext<'a> {
@@ -98,18 +99,113 @@ struct DepartedSpaceSnapshot {
     /// When a cycle first saw these saved windows back on screen with no
     /// slide just settled, keeping the layout for the coming report (#862).
     awaiting_report_since: Option<Instant>,
+    /// When a return cycle already inside `SLIDE_ARRIVAL_WINDOW` first deferred
+    /// restoring because an app was `Unavailable` or departing tiles were still
+    /// on screen, bounded by `PRE_REPORT_HOLD` so a slow app recovering past 2 s
+    /// still restores without staying latched indefinitely.
+    return_seen_at: Option<Instant>,
     /// Newly arrived windows already bound beside `windows` by an early
     /// pre-settle pass on this return (#842, #862, #878).
     pre_settled_extras: HashSet<crate::PhysicalWindowId>,
+    /// Protects an off-screen snapshot whose transient return timers were
+    /// cleared while any window it claims remains bound in the engine, without
+    /// keeping `has_active_space_return`, `forget_active_return`, or
+    /// `PRE_REPORT_HOLD` expiry active.
+    preserve_against_departure: bool,
 }
 
 impl DepartedSpaceSnapshot {
+    fn return_seen_active(&self, now: Instant) -> bool {
+        self.return_seen_at
+            .is_some_and(|seen| now.saturating_duration_since(seen) <= PRE_REPORT_HOLD)
+    }
+
+    fn return_seen_expired(&self, now: Instant) -> bool {
+        self.return_seen_at
+            .is_some_and(|seen| now.saturating_duration_since(seen) > PRE_REPORT_HOLD)
+    }
+
+    fn awaiting_report_active(&self, now: Instant) -> bool {
+        self.awaiting_report_since
+            .is_some_and(|since| now.saturating_duration_since(since) < PRE_REPORT_HOLD)
+    }
+
+    fn awaiting_report_expired(&self, now: Instant) -> bool {
+        self.awaiting_report_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= PRE_REPORT_HOLD)
+    }
+
+    fn is_deferred_return_active(&self, now: Instant) -> bool {
+        self.return_seen_active(now) || self.awaiting_report_active(now)
+    }
+
+    fn has_transient_return_state(&self) -> bool {
+        self.return_seen_at.is_some()
+            || self.awaiting_report_since.is_some()
+            || (!self.preserve_against_departure && !self.pre_settled_extras.is_empty())
+    }
+
+    fn sync_preserve_against_departure(
+        &mut self,
+        currently_bound: &HashSet<crate::PhysicalWindowId>,
+    ) {
+        if currently_bound
+            .iter()
+            .any(|window| self.claims_bound(window))
+        {
+            self.pre_settled_extras
+                .retain(|window| currently_bound.contains(window));
+            self.preserve_against_departure = true;
+        } else {
+            self.pre_settled_extras.clear();
+            self.preserve_against_departure = false;
+        }
+    }
+
+    fn clear_transient_return_state(
+        &mut self,
+        now: Instant,
+        currently_bound: &HashSet<crate::PhysicalWindowId>,
+    ) {
+        let had_return = self.is_deferred_return_active(now) || self.preserve_against_departure;
+        self.return_seen_at = None;
+        self.awaiting_report_since = None;
+        if had_return {
+            self.sync_preserve_against_departure(currently_bound);
+        } else {
+            self.pre_settled_extras.clear();
+            self.preserve_against_departure = false;
+        }
+    }
+
+    fn clear_expired_return_state(
+        &mut self,
+        now: Instant,
+        currently_bound: &HashSet<crate::PhysicalWindowId>,
+    ) {
+        if self.return_seen_expired(now) {
+            self.return_seen_at = None;
+        }
+        if self.awaiting_report_expired(now) {
+            self.awaiting_report_since = None;
+        }
+        if self.preserve_against_departure {
+            self.sync_preserve_against_departure(currently_bound);
+        } else if self.return_seen_at.is_none() && self.awaiting_report_since.is_none() {
+            self.pre_settled_extras.clear();
+        }
+    }
+
     fn claims_bound(&self, window: &crate::PhysicalWindowId) -> bool {
         self.windows.contains(window) || self.pre_settled_extras.contains(window)
     }
 
-    fn sync_pre_settled_extras(&mut self, currently_bound: &HashSet<crate::PhysicalWindowId>) {
-        if !self.windows.is_disjoint(currently_bound) {
+    fn sync_pre_settled_extras(
+        &mut self,
+        currently_bound: &HashSet<crate::PhysicalWindowId>,
+        return_active: bool,
+    ) {
+        if !self.windows.is_disjoint(currently_bound) || return_active {
             self.pre_settled_extras
                 .retain(|window| currently_bound.contains(window));
         } else {
@@ -152,6 +248,20 @@ impl DepartedSpaces {
         self.by_target.retain(|(ws, _), _| *ws != workspace);
         self.provisional.retain(|(ws, _), _| *ws != workspace);
         self.fullscreen_tiles.forget_workspace(workspace);
+    }
+
+    /// Drop active on-screen deferred Space-return snapshots on `workspace`,
+    /// so explicit user layout edits are never overwritten when a slow app
+    /// finishes recovering or a Space-change report lands. Off-screen snapshots
+    /// clear their transient return state first, so edits on another desktop
+    /// leave them intact.
+    pub(in crate::app) fn forget_active_return(&mut self, workspace: WorkspaceId) {
+        self.by_target.retain(|(ws, _), snapshots| {
+            if *ws == workspace {
+                snapshots.retain(|snapshot| !snapshot.has_transient_return_state());
+            }
+            !snapshots.is_empty()
+        });
     }
 
     pub(in crate::app) fn forget_window(&mut self, window: &crate::PhysicalWindowId) {
@@ -253,6 +363,79 @@ fn complete_windows(observation: &crate::NativeObservation) -> HashSet<crate::Ph
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
+    /// Whether `workspace` on `display_id` (or its currently resolved display
+    /// when `None`) has an active deferred Space return within `PRE_REPORT_HOLD`.
+    pub(in crate::app) fn has_active_space_return(
+        &self,
+        workspace: WorkspaceId,
+        display_id: Option<&str>,
+    ) -> bool {
+        let Some(display_id) = display_id.or_else(|| {
+            self.displays.known_outputs().map(|outputs| {
+                outputs
+                    .resolve(self.workspaces.assignment(workspace))
+                    .id
+                    .as_str()
+            })
+        }) else {
+            return false;
+        };
+        let now = self.backend.now();
+        self.space_transition
+            .departed_layouts
+            .by_target
+            .iter()
+            .any(|((ws, disp), snapshots)| {
+                *ws == workspace
+                    && disp == display_id
+                    && snapshots
+                        .iter()
+                        .any(|snapshot| snapshot.return_seen_active(now))
+            })
+    }
+
+    fn clear_non_matching_return_state(
+        &mut self,
+        key: &(WorkspaceId, String),
+        screen: crate::Rect,
+        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
+        currently_bound: &HashSet<crate::PhysicalWindowId>,
+        now: Instant,
+    ) {
+        let Some(snapshots) = self
+            .space_transition
+            .departed_layouts
+            .by_target
+            .get_mut(key)
+        else {
+            return;
+        };
+        for snapshot in snapshots.iter_mut() {
+            let any_on_screen = onscreen_frames.is_none_or(|onscreen| {
+                snapshot.windows.iter().any(|window| {
+                    onscreen
+                        .get(&window.window_id)
+                        .is_some_and(|rect| screen.contains_center(*rect))
+                })
+            });
+            if !any_on_screen {
+                if let Some(onscreen) = onscreen_frames {
+                    snapshot.pre_settled_extras.retain(|window| {
+                        !onscreen
+                            .get(&window.window_id)
+                            .is_some_and(|rect| screen.contains_center(*rect))
+                    });
+                }
+                snapshot.clear_transient_return_state(now, currently_bound);
+            } else {
+                snapshot.clear_expired_return_state(now, currently_bound);
+            }
+        }
+        if snapshots.is_empty() {
+            self.space_transition.departed_layouts.by_target.remove(key);
+        }
+    }
+
     fn prune_departed_spaces(&mut self, server_frames: Option<&HashMap<u32, crate::Rect>>) {
         let backend = &mut self.backend;
         let workspaces = &self.workspaces;
@@ -307,39 +490,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Ok(None);
         }
         self.prune_departed_spaces(server_frames);
-        let key = (resolved.workspace, resolved.display_id.clone());
+        let workspace = resolved.workspace;
+        let key = (workspace, resolved.display_id.clone());
         let observed_here = complete_windows(scoped_observation);
         self.space_transition
             .departed_layouts
             .remove_intersecting(Some(&key), &observed_here);
-        let has_unavailable = scoped_observation
-            .applications
-            .iter()
-            .any(|app| matches!(app, crate::AppObservation::Unavailable { .. }));
-        if observed_here.is_empty() {
-            return Ok(None);
-        }
-        let Some(snapshots) = self
-            .space_transition
-            .departed_layouts
-            .by_target
-            .get_mut(&key)
-        else {
-            return Ok(None);
-        };
-        let mut matching: Vec<_> = snapshots
-            .extract_if(.., |snapshot| !snapshot.windows.is_disjoint(&observed_here))
-            .collect();
-        if snapshots.is_empty() {
-            self.space_transition
-                .departed_layouts
-                .by_target
-                .remove(&key);
-        }
-        if matching.is_empty() {
-            return Ok(None);
-        }
-        let workspace = resolved.workspace;
+        let now = self.backend.now();
         let currently_bound: HashSet<_> = self
             .workspaces
             .engine(workspace)
@@ -349,8 +506,67 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .iter()
             .map(|slot| slot.identity_window().clone())
             .collect();
+        let unavailable_apps: HashSet<_> = scoped_observation
+            .applications
+            .iter()
+            .filter_map(|app| match app {
+                crate::AppObservation::Unavailable { app, .. } => Some(app),
+                _ => None,
+            })
+            .collect();
+        let has_unavailable = !unavailable_apps.is_empty();
+        let Some(snapshots) = self
+            .space_transition
+            .departed_layouts
+            .by_target
+            .get_mut(&key)
+        else {
+            return Ok(None);
+        };
+        let mut matching: Vec<_> = snapshots
+            .extract_if(.., |snapshot| {
+                !snapshot.windows.is_disjoint(&observed_here)
+                    || (has_unavailable
+                        && onscreen_frames.is_some_and(|onscreen| {
+                            snapshot.windows.iter().any(|window| {
+                                unavailable_apps.contains(&window.app)
+                                    && onscreen
+                                        .get(&window.window_id)
+                                        .is_some_and(|rect| resolved.screen.contains_center(*rect))
+                            })
+                        }))
+            })
+            .collect();
+        let slide_settled = self.space_slide_just_settled();
+        matching.retain(|snapshot| {
+            if snapshot.return_seen_expired(now)
+                || (!slide_settled
+                    && snapshot.return_seen_at.is_none()
+                    && snapshot.awaiting_report_expired(now))
+            {
+                log_event!(
+                    "space slide: workspace {workspace} on {} discarded expired departed Space layout",
+                    resolved.display_id
+                );
+                return false;
+            }
+            true
+        });
+        if matching.is_empty() {
+            self.clear_non_matching_return_state(
+                &key,
+                resolved.screen,
+                onscreen_frames,
+                &currently_bound,
+                now,
+            );
+            return Ok(None);
+        }
         for snapshot in &mut matching {
-            snapshot.sync_pre_settled_extras(&currently_bound);
+            let was_preserving = std::mem::take(&mut snapshot.preserve_against_departure);
+            let return_active =
+                slide_settled || snapshot.is_deferred_return_active(now) || was_preserving;
+            snapshot.sync_pre_settled_extras(&currently_bound, return_active);
         }
         // A desktop swipe shows the returning windows before the tiles of the
         // desktop being left go off screen, and a cycle can run then before
@@ -380,11 +596,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 self.save_provisional_departure(resolved, &matching, settings);
             }
+            self.clear_non_matching_return_state(
+                &key,
+                resolved.screen,
+                onscreen_frames,
+                &currently_bound,
+                now,
+            );
             let claimed_saved: HashSet<_> = matching
                 .iter()
                 .flat_map(|snapshot| snapshot.windows.iter().cloned())
                 .collect();
             for snapshot in &mut matching {
+                if slide_settled {
+                    snapshot.return_seen_at.get_or_insert(now);
+                    snapshot.awaiting_report_since = None;
+                } else if snapshot.return_seen_at.is_none() {
+                    snapshot.awaiting_report_since.get_or_insert(now);
+                }
                 note_pre_settled_extras(
                     &mut snapshot.pre_settled_extras,
                     &observed_here,
@@ -400,8 +629,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .extend(matching);
             return Ok(None);
         }
-        let slide_settled = self.space_slide_just_settled();
         let Ok([mut snapshot]) = <[DepartedSpaceSnapshot; 1]>::try_from(matching) else {
+            self.clear_non_matching_return_state(
+                &key,
+                resolved.screen,
+                onscreen_frames,
+                &currently_bound,
+                now,
+            );
             log_event!(
                 "space slide: workspace {workspace} on {} discarded departed Space layouts (merged windows)",
                 resolved.display_id
@@ -416,11 +651,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             .is_some_and(|onscreen| !onscreen.contains_key(&existing.window_id))))
         });
         let all_saved_returned = snapshot.windows.is_subset(&observed_here);
-        if !slide_settled && all_saved_returned && no_slot_conflict {
+        let return_settled = slide_settled || snapshot.return_seen_active(now);
+        if !return_settled && all_saved_returned && no_slot_conflict {
             // Every saved window came back before macOS reported the Space
             // change (a Control+arrow return): keep the layout for the pass
             // after the report rather than tiling them afresh (#862, #878).
-            let now = self.backend.now();
             let since = *snapshot.awaiting_report_since.get_or_insert(now);
             if now < since + PRE_REPORT_HOLD {
                 if !departing {
@@ -430,6 +665,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         settings,
                     );
                 }
+                self.clear_non_matching_return_state(
+                    &key,
+                    resolved.screen,
+                    onscreen_frames,
+                    &currently_bound,
+                    now,
+                );
                 note_pre_settled_extras(
                     &mut snapshot.pre_settled_extras,
                     &observed_here,
@@ -449,7 +691,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Ok(None);
             }
         }
-        if !slide_settled || !all_saved_returned || !no_slot_conflict {
+        self.clear_non_matching_return_state(
+            &key,
+            resolved.screen,
+            onscreen_frames,
+            &currently_bound,
+            now,
+        );
+        if !return_settled || !all_saved_returned || !no_slot_conflict {
             log_event!(
                 "space slide: workspace {workspace} on {} discarded departed Space layout (windows changed)",
                 resolved.display_id

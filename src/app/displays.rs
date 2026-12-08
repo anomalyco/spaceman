@@ -346,6 +346,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return false;
         }
         self.parked.park_applied(window, self.backend.now());
+        self.omitted_windows.remove(window);
         true
     }
 

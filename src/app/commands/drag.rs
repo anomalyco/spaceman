@@ -709,6 +709,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.workspaces
                 .engine_mut(source)
                 .commit_layout_tree(candidate);
+            self.space_transition
+                .departed_layouts
+                .forget_active_return(source);
         }
         self.note_tab_selected_mid_drag(source, window);
         let layout = self.layout_workspace(source, source_output, cancelled);

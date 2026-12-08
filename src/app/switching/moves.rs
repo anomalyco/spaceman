@@ -386,6 +386,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if drop.is_some() && target_is_active {
                 self.exact_spacing_workspaces.insert(target);
             }
+            self.space_transition
+                .departed_layouts
+                .forget_active_return(source);
+            self.space_transition
+                .departed_layouts
+                .forget_active_return(target);
         }
         self.clear_fullscreen_restore_if_inactive(source);
         self.clear_relocation_evidence(source, target, &window);

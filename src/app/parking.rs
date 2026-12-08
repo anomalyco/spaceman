@@ -387,6 +387,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 macos::ApplyOutcome::Applied => {
                     self.parked
                         .park_applied_from(&window, self.backend.now(), from);
+                    self.omitted_windows.remove(&window);
                     applied_parks.push(window.clone());
                     self.clear_recently_restored_if_hidden(&window.app, outputs);
                 }
@@ -509,6 +510,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 // display reconfiguration must not escalate and adopt the window.
                 self.parked.repark_applied(window, now);
             }
+            self.omitted_windows.remove(window);
         }
         None
     }

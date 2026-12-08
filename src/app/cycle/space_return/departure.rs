@@ -14,7 +14,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         server_frames: Option<&HashMap<u32, crate::Rect>>,
         onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
     ) -> Option<PendingSpaceDeparture> {
-        if scoped_observation.mouse_down || !self.space_slide_just_settled() {
+        let slide_settled = self.space_slide_just_settled();
+        let active_return =
+            self.has_active_space_return(resolved.workspace, Some(&resolved.display_id));
+        if scoped_observation.mouse_down || (!slide_settled && !active_return) {
             return None;
         }
         let (server_frames, onscreen_frames) = (server_frames?, onscreen_frames?);
@@ -25,14 +28,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .provisional
             .remove(&key);
         let observed_here = complete_windows(scoped_observation);
-        if let Some(departure) = self.capture_settled_departure(
-            resolved,
-            scoped_observation,
-            settings,
-            &observed_here,
-            (server_frames, onscreen_frames),
-            provisional.is_none(),
-        ) {
+        if slide_settled
+            && let Some(departure) = self.capture_settled_departure(
+                resolved,
+                scoped_observation,
+                settings,
+                &observed_here,
+                (server_frames, onscreen_frames),
+                provisional.is_none(),
+            )
+        {
             return Some(departure);
         }
         // A mid-swipe cycle tiled the returning windows beside these tiles
@@ -68,18 +73,31 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 workspace: resolved.workspace,
                 display_id: resolved.display_id.clone(),
                 snapshot,
+                from_provisional: true,
             });
         }
         // Another mid-swipe cycle still sees the departing tiles; the engine
         // is already mixed, so this save cannot be redone. Keep it while those
-        // tiles stay bound and fresh for the pass that sees them leave (#848).
+        // tiles stay bound (or already departed off screen) and fresh for the
+        // pass that sees them leave (#848).
         let bound: HashSet<_> = self
             .workspaces
             .engine(resolved.workspace)
             .bound_windows()
             .into_iter()
             .collect();
-        if snapshot.windows.is_subset(&bound) {
+        if !snapshot.windows.is_disjoint(&bound)
+            && snapshot.windows.iter().all(|window| {
+                bound.contains(window)
+                    || self.departed_off_screen(
+                        window,
+                        scoped_observation,
+                        &observed_here,
+                        server_frames,
+                        onscreen_frames,
+                    )
+            })
+        {
             self.space_transition
                 .departed_layouts
                 .provisional
@@ -117,6 +135,34 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// arriving desktop (moved there in Mission Control before the departing
     /// desktop retiled) are left out of the save as if they had closed, so the
     /// rest keep their order on return (#887).
+    /// Whether `(workspace, display_id)` still holds a live, non-expired
+    /// un-restored deferred Space-return snapshot whose windows intersect
+    /// `slots`, so an aborted return must not overwrite the full saved layout
+    /// with a partial or scrambled one.
+    fn has_active_deferred_return(
+        &self,
+        workspace: WorkspaceId,
+        display_id: &str,
+        slots: &[(crate::SlotId, crate::PhysicalWindowId)],
+    ) -> bool {
+        let now = self.backend.now();
+        self.space_transition
+            .departed_layouts
+            .by_target
+            .iter()
+            .any(|((ws, disp), snapshots)| {
+                *ws == workspace
+                    && disp == display_id
+                    && snapshots.iter().any(|existing| {
+                        (existing.is_deferred_return_active(now)
+                            || existing.preserve_against_departure)
+                            && slots
+                                .iter()
+                                .any(|(_, window)| existing.claims_bound(window))
+                    })
+            })
+    }
+
     fn capture_settled_departure(
         &mut self,
         resolved: &ResolvedWorkspace,
@@ -128,6 +174,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Option<PendingSpaceDeparture> {
         let workspace = resolved.workspace;
         let engine = self.workspaces.engine(workspace).space_snapshot()?;
+        if self.has_active_deferred_return(workspace, &resolved.display_id, &engine.slots) {
+            return None;
+        }
         let mut kept = HashSet::new();
         let mut moved_out = 0usize;
         for (_, window) in &engine.slots {
@@ -163,6 +212,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             workspace,
             display_id: resolved.display_id.clone(),
             snapshot: self.departure_snapshot(workspace, engine, settings),
+            from_provisional: false,
         })
     }
 
@@ -235,7 +285,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             constrained,
             saved_at: self.backend.now(),
             awaiting_report_since: None,
+            return_seen_at: None,
             pre_settled_extras: HashSet::new(),
+            preserve_against_departure: false,
         }
     }
 
@@ -253,6 +305,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let Some(engine) = self.workspaces.engine(workspace).space_snapshot() else {
             return;
         };
+        if self.has_active_deferred_return(workspace, &resolved.display_id, &engine.slots) {
+            return;
+        }
         let departing_only = engine.slots.iter().all(|(_, window)| {
             !self.parked.contains_key(window)
                 && !returning
@@ -366,6 +421,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             workspace,
             display_id,
             snapshot,
+            from_provisional,
         }) = departing
         else {
             return;
@@ -377,6 +433,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .into_iter()
             .collect();
         if !snapshot.windows.is_disjoint(&bound_now) {
+            if from_provisional && self.backend.now() < snapshot.saved_at + PROVISIONAL_FRESH {
+                self.space_transition
+                    .departed_layouts
+                    .provisional
+                    .entry((workspace, display_id))
+                    .or_insert(snapshot);
+            }
+            return;
+        }
+        if self.has_active_deferred_return(workspace, &display_id, &snapshot.engine.slots) {
             return;
         }
         self.space_transition

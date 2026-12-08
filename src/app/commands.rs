@@ -460,6 +460,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Result<CycleStatus, WorkerError> {
+        self.space_transition
+            .departed_layouts
+            .forget_active_return(workspace);
         let layout = self.layout_workspace(
             workspace,
             output_for(&self.workspaces, workspace, outputs),

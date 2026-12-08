@@ -21,6 +21,20 @@ pub(in crate::app) struct PendingLaunch {
     pub(in crate::app) workspace: WorkspaceId,
     pub(in crate::app) launched_at: Instant,
     pub(in crate::app) satisfied: bool,
+    pub(in crate::app) claimant: Option<crate::PhysicalWindowId>,
+}
+
+pub(in crate::app) struct LaunchDisposition {
+    pub(in crate::app) rules: crate::config::DispositionPatch,
+    pub(in crate::app) target: Option<WorkspaceId>,
+    pub(in crate::app) overrides_home: bool,
+    pub(in crate::app) force_route: bool,
+}
+
+impl LaunchDisposition {
+    pub(in crate::app) fn routed_target(&self, target: WorkspaceId) -> Option<WorkspaceId> {
+        (self.overrides_home && self.target.is_some()).then_some(target)
+    }
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
@@ -167,14 +181,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     workspace,
                     launched_at: now,
                     satisfied: false,
+                    claimant: None,
                 },
             );
         }
         Ok(false)
     }
 
-    /// The workspace a recent `launch` switch armed for `bundle_id`'s arriving initial window.
-    pub(in crate::app) fn pending_launch_workspace(&self, bundle_id: &str) -> Option<WorkspaceId> {
+    fn active_pending_launch(&self, bundle_id: &str) -> Option<&PendingLaunch> {
         let pending = self.pending_launches.get(&bundle_id.to_ascii_lowercase())?;
         let now = self.backend.now();
         if pending.satisfied
@@ -186,7 +200,147 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return None;
         }
-        Some(pending.workspace)
+        Some(pending)
+    }
+
+    /// The workspace a recent `launch` switch armed for `bundle_id`'s arriving initial window.
+    pub(in crate::app) fn pending_launch_workspace(&self, bundle_id: &str) -> Option<WorkspaceId> {
+        self.active_pending_launch(bundle_id)
+            .map(|pending| pending.workspace)
+    }
+
+    /// Returns `bundle_id`'s active pending-launch claimant, clearing it if the window closed
+    /// (absent from the app's snapshot and neither owned nor parked).
+    pub(in crate::app) fn sync_pending_launch_claimant(
+        &mut self,
+        bundle_id: &str,
+        windows: &[crate::ObservedWindow],
+    ) -> Option<crate::PhysicalWindowId> {
+        let claimant = self
+            .active_pending_launch(bundle_id)
+            .and_then(|pending| pending.claimant.clone())?;
+        if !windows.iter().any(|window| window.id == claimant)
+            && self.workspaces.workspace_of_any(&claimant).is_none()
+            && !self.parked.contains_key(&claimant)
+        {
+            self.clear_pending_launch_claimant(bundle_id);
+            return None;
+        }
+        Some(claimant)
+    }
+
+    /// Clears a pending launch's recorded claimant without satisfying the launch.
+    pub(in crate::app) fn clear_pending_launch_claimant(&mut self, bundle_id: &str) {
+        if let Some(pending) = self
+            .pending_launches
+            .get_mut(&bundle_id.to_ascii_lowercase())
+        {
+            pending.claimant = None;
+        }
+    }
+
+    /// Clears any pending-launch claimant belonging to a terminated app when no longer owned or parked.
+    pub(in crate::app) fn clear_pending_launch_claimant_for_app(
+        &mut self,
+        app: &crate::AppInstanceId,
+    ) {
+        for pending in self.pending_launches.values_mut() {
+            if pending.claimant.as_ref().is_some_and(|window| {
+                &window.app == app
+                    && self.workspaces.workspace_of_any(window).is_none()
+                    && !self.parked.contains_key(window)
+            }) {
+                pending.claimant = None;
+            }
+        }
+    }
+
+    /// Resolves a window's rule disposition against any active pending launch for `bundle_id`.
+    pub(in crate::app) fn resolve_launch_disposition(
+        &mut self,
+        bundle_id: &str,
+        window: &crate::ObservedWindow,
+        app_owns_window: bool,
+        app_owns_tiled: bool,
+        app_launch_satisfied: bool,
+        launch_claimant: &mut Option<crate::PhysicalWindowId>,
+    ) -> LaunchDisposition {
+        let is_claimant = launch_claimant.as_ref() == Some(&window.id);
+        let target = (!app_launch_satisfied
+            && launch_claimant.as_ref().is_none_or(|c| c == &window.id))
+        .then(|| self.pending_launch_workspace(bundle_id))
+        .flatten();
+        let launch_patch = target.map_or(crate::config::DispositionPatch::NONE, |home| {
+            crate::config::DispositionPatch {
+                management: None,
+                home: Some(home),
+            }
+        });
+        let config_patch = self.config.patch(bundle_id, window);
+        let overrides_home =
+            (is_claimant || !app_owns_window || (!config_patch.floats() && !app_owns_tiled))
+                && !config_patch.is_ignored()
+                && !self.config.matches_title_route(bundle_id, window);
+        if is_claimant && !overrides_home {
+            self.clear_pending_launch_claimant(bundle_id);
+            *launch_claimant = None;
+        }
+        let rules = if overrides_home {
+            launch_patch.over(config_patch)
+        } else {
+            config_patch.over(launch_patch)
+        };
+        LaunchDisposition {
+            rules,
+            target,
+            overrides_home,
+            force_route: is_claimant && overrides_home,
+        }
+    }
+
+    /// Records the window claiming `app`'s pending launch so a rolled-back park retries the same
+    /// window on the next cycle instead of losing the route to a visible sibling.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tracks claimant handoff between freeze_window_affinities and route_before_reconcile"
+    )]
+    pub(in crate::app) fn note_pending_launch_window(
+        &mut self,
+        app: &crate::ObservedApplication,
+        window: &crate::PhysicalWindowId,
+        launch_target: Option<WorkspaceId>,
+        routed_target: Option<WorkspaceId>,
+        expected_target: Option<WorkspaceId>,
+        claimed_affinity: bool,
+        launch_claimant: &mut Option<crate::PhysicalWindowId>,
+        launch_candidates: &mut Vec<(String, crate::PhysicalWindowId, WorkspaceId)>,
+    ) -> bool {
+        if launch_target.is_none() {
+            return false;
+        }
+        if let Some(target) = routed_target
+            && claimed_affinity
+        {
+            if let Some(pending) = self
+                .pending_launches
+                .get_mut(&app.bundle_id.to_ascii_lowercase())
+                && !pending.satisfied
+            {
+                pending.claimant = Some(window.clone());
+            }
+            *launch_claimant = Some(window.clone());
+            launch_candidates.push((app.bundle_id.clone(), window.clone(), target));
+            return true;
+        }
+        if launch_claimant.is_none()
+            && (claimed_affinity || self.workspaces.app_holds_route(&app.id))
+        {
+            if let Some(expected) = self.workspaces.workspace_of_any(window).or(expected_target) {
+                launch_candidates.push((app.bundle_id.clone(), window.clone(), expected));
+            }
+            return true;
+        }
+        false
     }
 
     /// Marks `bundle_id`'s pending launch satisfied once a non-splash window claims it.
@@ -196,11 +350,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .get_mut(&bundle_id.to_ascii_lowercase())
         {
             pending.satisfied = true;
+            pending.claimant = None;
         }
     }
 
-    /// Marks pending launches satisfied once their app holds a route, and drops expired entries.
-    pub(in crate::app) fn settle_pending_launches(&mut self) {
+    /// Marks pending launches satisfied once their claimant lands on the launch target (or, when
+    /// unclaimed, their app holds a route), and drops expired entries.
+    pub(in crate::app) fn settle_pending_launches(
+        &mut self,
+        launch_candidates: &[(String, crate::PhysicalWindowId, WorkspaceId)],
+    ) {
         if self.pending_launches.is_empty() {
             return;
         }
@@ -208,12 +367,37 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let keep_for = LAUNCH_ROUTE_TIMEOUT.max(LAUNCH_DEBOUNCE);
         let keys: Vec<String> = self.pending_launches.keys().cloned().collect();
         for key in keys {
-            let holds_route = self.bundle_holds_route(&key);
+            let (already_satisfied, claimant, target) = {
+                let Some(pending) = self.pending_launches.get(&key) else {
+                    continue;
+                };
+                (
+                    pending.satisfied,
+                    pending.claimant.clone(),
+                    pending.workspace,
+                )
+            };
+            let settled = if already_satisfied {
+                true
+            } else if let Some(claimant) = claimant {
+                let expected = launch_candidates
+                    .iter()
+                    .find(|(bundle, win, _)| bundle.eq_ignore_ascii_case(&key) && win == &claimant)
+                    .map_or(target, |(_, _, resolved)| *resolved);
+                self.workspaces.workspace_of_any(&claimant) == Some(expected)
+            } else {
+                let claimant_failed = launch_candidates.iter().any(|(bundle, win, expected)| {
+                    bundle.eq_ignore_ascii_case(&key)
+                        && self.workspaces.workspace_of_any(win) != Some(*expected)
+                });
+                !claimant_failed && self.bundle_holds_route(&key)
+            };
             let Some(pending) = self.pending_launches.get_mut(&key) else {
                 continue;
             };
-            if holds_route {
+            if settled {
                 pending.satisfied = true;
+                pending.claimant = None;
             }
             let expired = if pending.satisfied {
                 now.saturating_duration_since(pending.launched_at) >= LAUNCH_DEBOUNCE
