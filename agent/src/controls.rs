@@ -295,9 +295,14 @@ pub fn toggle_row(
     on: bool,
     flip: impl Fn(&mut Ui) + 'static,
 ) -> El {
-    let switch = Switch::new(on).build(p.k).key("switch").focusable(false);
+    let switch = Switch::new(on)
+        .build(p.k)
+        .key("switch")
+        .focusable(false)
+        .a11y_hidden();
     setting_row(p, key, title, description, switch)
         .role("toggle")
+        .checked(on)
         .focusable(true)
         .on_press(flip)
 }

@@ -3,7 +3,7 @@
 //! shortcut at once, and each change is saved to `config.toml` and registered live.
 
 mod catalog;
-mod recorder;
+pub(crate) mod recorder;
 mod swipe;
 #[cfg(test)]
 mod tests;
@@ -384,13 +384,11 @@ fn range_running_note(
 /// Saves the base modifier every built-in shortcut holds.
 pub(crate) fn set_modifier(ui: &mut Ui, modifier: Modifiers) {
     recorder::cancel(ui);
-    ui.shortcut_capture = Capture::Idle;
     recorder::edit_shortcuts(ui, |doc| doc.set_shortcut_modifier(modifier));
 }
 
 fn reset(ui: &mut Ui) {
     recorder::cancel(ui);
-    ui.shortcut_capture = Capture::Idle;
     recorder::edit_shortcuts(ui, crate::rules::Doc::reset_shortcuts);
 }
 
@@ -541,7 +539,13 @@ fn shortcut_button(
         .focusable(true)
         .focus_ring(2.0, 0.0, c.border_focus)
         .on_press(move |ui: &mut Ui| recorder::begin(ui, id))
-        .on_physical_input(|ui: &mut Ui, event, _| recorder::on_input(ui, event))
+        .on_physical_input(|ui: &mut Ui, event, tx| {
+            let handled = recorder::on_input(ui, event);
+            if matches!(ui.shortcut_capture, Capture::Saved { .. }) {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            handled
+        })
         .child(col().key("content").child(content));
     if listening {
         // A soft glow says the keyboard belongs to this shortcut now.
@@ -735,5 +739,47 @@ mod running_note_tests {
                 row.key
             );
         }
+    }
+
+    #[test]
+    fn saved_capture_expires_on_live_windows_and_stays_in_fixtures() {
+        let mut live = crate::playground::blank_fixture();
+        live.fixture = false;
+        live.shortcut_capture = Capture::Saved {
+            action: "focus-left",
+        };
+        let mut tx = rune::Tx::default();
+        assert!(!recorder::poll(&mut live, 10.0, &mut tx));
+        assert_eq!(live.shortcut_saved_at, Some(10.0));
+        assert_eq!(
+            live.shortcut_capture,
+            Capture::Saved {
+                action: "focus-left"
+            }
+        );
+        assert!(!recorder::poll(
+            &mut live,
+            10.0 + recorder::SAVED_HOLD_SECS - 0.1,
+            &mut tx
+        ));
+        assert!(recorder::poll(
+            &mut live,
+            10.0 + recorder::SAVED_HOLD_SECS,
+            &mut tx
+        ));
+        assert_eq!(live.shortcut_capture, Capture::Idle);
+        assert_eq!(live.shortcut_saved_at, None);
+
+        let mut fixture = crate::playground::blank_fixture();
+        fixture.shortcut_capture = Capture::Saved {
+            action: "focus-left",
+        };
+        assert!(!recorder::poll(&mut fixture, 100.0, &mut tx));
+        assert_eq!(
+            fixture.shortcut_capture,
+            Capture::Saved {
+                action: "focus-left"
+            }
+        );
     }
 }

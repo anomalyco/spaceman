@@ -98,10 +98,10 @@ fn item(
         .filter_map(|app| app.icon())
         .take(MAX_ICONS)
         .collect::<Vec<_>>();
-    if workspace.apps.is_empty() {
-        item.setAttributedTitle(Some(&title_empty(&label)));
-    } else if !icons.is_empty() {
-        item.setAttributedTitle(Some(&title_with_icons(&label, &icons)));
+    match row_title_kind(apps.len(), icons.len()) {
+        RowTitleKind::Empty => item.setAttributedTitle(Some(&title_empty(&label))),
+        RowTitleKind::Icons => item.setAttributedTitle(Some(&title_with_icons(&label, &icons))),
+        RowTitleKind::Plain => {}
     }
     let names = apps
         .iter()
@@ -111,6 +111,25 @@ fn item(
         item.setToolTip(Some(&NSString::from_str(&names.join(", "))));
     }
     item
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RowTitleKind {
+    Empty,
+    Icons,
+    Plain,
+}
+
+/// Chooses the row's attributed title from the *live* apps still running on the workspace,
+/// falling back to `Empty` when every PID in `workspace.apps` has already exited.
+const fn row_title_kind(live_apps: usize, icon_count: usize) -> RowTitleKind {
+    if live_apps == 0 {
+        RowTitleKind::Empty
+    } else if icon_count > 0 {
+        RowTitleKind::Icons
+    } else {
+        RowTitleKind::Plain
+    }
 }
 
 /// The key that, with Option, switches to `workspace` (the same as its global shortcut).
@@ -245,5 +264,12 @@ mod tests {
         assert_eq!(row_key_equivalent(ten, false), "");
         assert_eq!(row_key_equivalent(sec_one, false), "");
         assert_eq!(row_key_equivalent(named, false), "d");
+    }
+
+    #[test]
+    fn exited_app_pids_fall_back_to_empty_while_live_iconless_apps_stay_plain() {
+        assert_eq!(row_title_kind(0, 0), RowTitleKind::Empty);
+        assert_eq!(row_title_kind(2, 1), RowTitleKind::Icons);
+        assert_eq!(row_title_kind(1, 0), RowTitleKind::Plain);
     }
 }
