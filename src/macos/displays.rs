@@ -5,7 +5,7 @@ use std::{collections::HashMap, ptr::NonNull};
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::{NSApplication, NSScreen};
 use objc2_core_foundation::{CFRetained, CFUUID};
-use objc2_foundation::{NSNumber, ns_string};
+use objc2_foundation::{NSArray, NSNumber, ns_string};
 
 use crate::{DisplaySelector, Rect, geometry::union_rect};
 
@@ -222,29 +222,6 @@ impl DisplayOutputs {
             .unwrap_or_else(|| self.frames().collect())
     }
 
-    /// Each display's top menu-bar strip, derived from the gap between its full
-    /// physical bounds and its visible frame. Empty when full bounds were not
-    /// provided or when a display hides its menu bar.
-    #[must_use]
-    pub fn menu_bar_strips(&self) -> Vec<Rect> {
-        let Some(bounds) = &self.bounds else {
-            return Vec::new();
-        };
-        self.displays
-            .iter()
-            .zip(bounds.iter())
-            .filter_map(|(display, full)| {
-                let height = display.frame.y - full.y;
-                (height > 0).then_some(Rect {
-                    x: full.x,
-                    y: full.y,
-                    width: full.width,
-                    height,
-                })
-            })
-            .collect()
-    }
-
     #[must_use]
     pub fn union(&self) -> Rect {
         self.frames().fold(self.main().frame, union_rect)
@@ -334,11 +311,8 @@ pub fn outputs() -> Result<DisplayOutputs, SnapshotError> {
         // displays' menu bars inside `NSScreen::visibleFrame` (#357).
         let _ = NSApplication::sharedApplication(marker);
         let screens = NSScreen::screens(marker);
-        let primary_height = (0..screens.count())
-            .map(|index| screens.objectAtIndex(index).frame())
-            .find(|frame| frame.origin.x == 0.0 && frame.origin.y == 0.0)
-            .map(|frame| frame.size.height)
-            .ok_or(SnapshotError::MainScreenUnavailable)?;
+        let primary_height =
+            primary_screen_height(&screens).ok_or(SnapshotError::MainScreenUnavailable)?;
         let mut displays = Vec::with_capacity(screens.count());
         let mut bounds = Vec::with_capacity(screens.count());
         for index in 0..screens.count() {
@@ -356,6 +330,52 @@ pub fn outputs() -> Result<DisplayOutputs, SnapshotError> {
         }
         DisplayOutputs::with_bounds(displays, bounds)
     })
+}
+
+/// Each display's top menu-bar strip, read live from `NSScreen` `frame()` and
+/// `visibleFrame()` without display-UUID lookups or `localizedName()` allocation.
+/// Main thread only; empty elsewhere or when no display reserves a menu bar.
+#[must_use]
+pub(super) fn menu_bar_strips() -> Vec<Rect> {
+    autoreleasepool(|_| {
+        let Some(marker) = MainThreadMarker::new() else {
+            return Vec::new();
+        };
+        let _ = NSApplication::sharedApplication(marker);
+        let screens = NSScreen::screens(marker);
+        let Some(primary_height) = primary_screen_height(&screens) else {
+            return Vec::new();
+        };
+        (0..screens.count())
+            .filter_map(|index| {
+                let screen = screens.objectAtIndex(index);
+                let full = screen_rect(screen.frame(), primary_height);
+                let visible = screen_output(&screen, primary_height);
+                menu_bar_strip(full, visible)
+            })
+            .collect()
+    })
+}
+
+fn primary_screen_height(screens: &NSArray<NSScreen>) -> Option<f64> {
+    (0..screens.count())
+        .map(|index| screens.objectAtIndex(index).frame())
+        .find(|frame| frame.origin.x == 0.0 && frame.origin.y == 0.0)
+        .map(|frame| frame.size.height)
+}
+
+const fn menu_bar_strip(full: Rect, visible: Rect) -> Option<Rect> {
+    let height = visible.y - full.y;
+    if height > 0 {
+        Some(Rect {
+            x: full.x,
+            y: full.y,
+            width: full.width,
+            height,
+        })
+    } else {
+        None
+    }
 }
 
 /// Counts online built-in and external displays via `CGGetOnlineDisplayList` and
@@ -823,43 +843,9 @@ mod tests {
 
     #[test]
     fn menu_bar_strips_match_notched_and_standard_displays_and_skip_hidden_bars() {
-        let outputs = DisplayOutputs::with_bounds(
-            vec![
-                DisplayOutput {
-                    id: "main".into(),
-                    name: "Built-in".into(),
-                    frame: Rect {
-                        x: 0,
-                        y: 37,
-                        width: 1728,
-                        height: 1080,
-                    },
-                    is_main: true,
-                },
-                DisplayOutput {
-                    id: "ext".into(),
-                    name: "Studio".into(),
-                    frame: Rect {
-                        x: 1728,
-                        y: 25,
-                        width: 2560,
-                        height: 1415,
-                    },
-                    is_main: false,
-                },
-                DisplayOutput {
-                    id: "hidden".into(),
-                    name: "AutoHide".into(),
-                    frame: Rect {
-                        x: -1440,
-                        y: 0,
-                        width: 1440,
-                        height: 900,
-                    },
-                    is_main: false,
-                },
-            ],
-            vec![
+        // Notched built-in display.
+        assert_eq!(
+            menu_bar_strip(
                 Rect {
                     x: 0,
                     y: 0,
@@ -867,10 +853,50 @@ mod tests {
                     height: 1117,
                 },
                 Rect {
+                    x: 0,
+                    y: 37,
+                    width: 1728,
+                    height: 1080,
+                },
+            ),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1728,
+                height: 37,
+            })
+        );
+        // Standard external display.
+        assert_eq!(
+            menu_bar_strip(
+                Rect {
                     x: 1728,
                     y: 0,
                     width: 2560,
                     height: 1440,
+                },
+                Rect {
+                    x: 1728,
+                    y: 25,
+                    width: 2560,
+                    height: 1415,
+                },
+            ),
+            Some(Rect {
+                x: 1728,
+                y: 0,
+                width: 2560,
+                height: 25,
+            })
+        );
+        // Display with auto-hidden menu bar.
+        assert_eq!(
+            menu_bar_strip(
+                Rect {
+                    x: -1440,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
                 },
                 Rect {
                     x: -1440,
@@ -878,25 +904,8 @@ mod tests {
                     width: 1440,
                     height: 900,
                 },
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            outputs.menu_bar_strips(),
-            vec![
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1728,
-                    height: 37,
-                },
-                Rect {
-                    x: 1728,
-                    y: 0,
-                    width: 2560,
-                    height: 25,
-                },
-            ]
+            ),
+            None
         );
     }
 }

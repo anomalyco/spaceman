@@ -66,7 +66,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.prune_recently_restored_apps();
         self.prune_parked_app_dialogs(Some(&outputs));
-        self.note_outputs(&outputs);
         self.follow_displays(&outputs);
         self.settle_empty_choice(&outputs);
         self.reconcile_recently_restored_for_outputs(&outputs);

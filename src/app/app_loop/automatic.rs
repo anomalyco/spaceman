@@ -163,23 +163,26 @@ impl MainThreadAgent {
             && !self.worker.is_busy()
             && self.pending_inputs.is_empty()
             && {
+                let now = Instant::now();
                 let window_created = self.events.take_window_created();
                 if window_created {
-                    self.opening_until = Some(Instant::now() + WINDOW_OPENING_SETTLE);
+                    self.opening_until = Some(now + WINDOW_OPENING_SETTLE);
                 }
                 let event_dirty = (window_created || activation_ready) && self.events.take_dirty();
                 if window_created || event_dirty {
-                    self.last_activity = Instant::now();
+                    self.last_activity = now;
                 }
-                refresh_due(
-                    window_created,
-                    event_dirty,
-                    self.last_refresh.elapsed()
-                        >= fallback_refresh_interval(self.last_activity.elapsed())
-                        || self
-                            .observation_recheck
-                            .is_some_and(|at| Instant::now() >= at),
-                    activation_ready,
+                refresh_due_awake(
+                    &mut self.last_refresh,
+                    now,
+                    fallback_refresh_interval(now.saturating_duration_since(self.last_activity)),
+                    RefreshSignals {
+                        window_created,
+                        event_dirty,
+                        recheck_due: self.observation_recheck.is_some_and(|at| now >= at),
+                        activation_ready,
+                    },
+                    macos::displays_asleep,
                 )
             }
             && match tick_outputs.take() {
@@ -280,5 +283,300 @@ impl MainThreadAgent {
                 self.pending_inputs.pop();
             }
         }
+    }
+
+    /// Suggested `NSTimer` leeway for the next tick so macOS can coalesce idle wakeups
+    /// while keeping live gestures, scrubs, overlays, and in-flight work responsive.
+    #[must_use]
+    pub fn timer_tolerance(&self) -> Duration {
+        let now = Instant::now();
+        let restore_or_exit = self.worker.is_busy()
+            || self.worker.is_restoring_or_pending()
+            || self.exit_intent.is_some()
+            || self.pending_restart.is_some()
+            || self.pending_quit.is_some()
+            || self.next_restore_retry.is_some();
+        let automatic_interactive = self.automatic && {
+            let overlay = self.input.overlay_hold();
+            !self.pending_inputs.is_empty()
+                || self.retile_before_input
+                || self.mouse_was_down
+                || self.gesture_tracker.is_active()
+                || self.worker_gesture_in_flight
+                || self.active_scrub.is_some()
+                || self.command_tab.switcher.is_active()
+                || overlay.is_armed()
+                || overlay.is_shown()
+                || self.activation_refresh_at.is_some()
+                || self.observation_recheck.is_some()
+                || self.opening_until.is_some_and(|until| now < until)
+                || self.cancelled_retry_until.is_some_and(|until| now < until)
+        };
+        let recent_activity = now.saturating_duration_since(self.last_activity) < RECENT_ACTIVITY;
+        select_timer_tolerance(
+            self.automatic,
+            restore_or_exit,
+            automatic_interactive,
+            recent_activity,
+            self.focus_follows_mouse,
+        )
+    }
+}
+
+/// Small leeway during active tiling outside live gestures or overlays (20% of
+/// `TICK_INTERVAL`, above Apple's 10% guideline for repeating timers).
+const ACTIVE_TIMER_TOLERANCE: Duration = Duration::from_millis(5);
+/// Maximum leeway CoreFoundation applies to a repeating `NSTimer` (`interval / 2`,
+/// 12.5 ms for a 25 ms tick). Used while idle or paused; global hotkeys still wake
+/// the main run loop immediately via `CFRunLoopSource`.
+const IDLE_TIMER_TOLERANCE: Duration = Duration::from_micros(12_500);
+
+const fn select_timer_tolerance(
+    automatic: bool,
+    restore_or_exit: bool,
+    automatic_interactive: bool,
+    recent_activity: bool,
+    focus_follows_mouse: bool,
+) -> Duration {
+    if restore_or_exit || (automatic && automatic_interactive) {
+        Duration::ZERO
+    } else if automatic && (recent_activity || focus_follows_mouse) {
+        ACTIVE_TIMER_TOLERANCE
+    } else {
+        IDLE_TIMER_TOLERANCE
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RefreshSignals {
+    window_created: bool,
+    event_dirty: bool,
+    recheck_due: bool,
+    activation_ready: bool,
+}
+
+/// Decides whether the automatic loop should dispatch a background retile on this tick,
+/// skipping periodic fallback Accessibility snapshots while every display is asleep
+/// (closed lid, display sleep, or background dark wake). When displays are asleep,
+/// `last_refresh` advances to `now` so `displays_asleep` is probed at most once per
+/// fallback interval; `NSWorkspaceScreensDidWakeNotification` marks `event_dirty` so
+/// waking displays still triggers a retile on the very next tick.
+fn refresh_due_awake(
+    last_refresh: &mut Instant,
+    now: Instant,
+    fallback_interval: Duration,
+    signals: RefreshSignals,
+    displays_asleep: impl FnOnce() -> bool,
+) -> bool {
+    if refresh_due(
+        signals.window_created,
+        signals.event_dirty,
+        signals.recheck_due,
+        signals.activation_ready,
+    ) {
+        return true;
+    }
+    let fallback_elapsed = now.saturating_duration_since(*last_refresh) >= fallback_interval;
+    if !(signals.activation_ready && fallback_elapsed) {
+        return false;
+    }
+    if displays_asleep() {
+        *last_refresh = now;
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    const IDLE_READY: RefreshSignals = RefreshSignals {
+        window_created: false,
+        event_dirty: false,
+        recheck_due: false,
+        activation_ready: true,
+    };
+
+    #[test]
+    fn fallback_retile_throttles_sleep_probes_and_retiles_immediately_on_wake() {
+        let probes = Cell::new(0usize);
+        let asleep = Cell::new(true);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            asleep.get()
+        };
+        let fallback = IDLE_FALLBACK_REFRESH_INTERVAL;
+        let start = Instant::now();
+        let mut last_refresh = start;
+
+        // First elapsed fallback while displays sleep: probes once and advances `last_refresh`.
+        let t1 = start + fallback;
+        assert!(!refresh_due_awake(
+            &mut last_refresh,
+            t1,
+            fallback,
+            IDLE_READY,
+            probe
+        ));
+        assert_eq!(probes.get(), 1);
+        assert_eq!(last_refresh, t1);
+
+        // Subsequent ticks inside the next fallback interval do NOT re-probe `displays_asleep`.
+        assert!(!refresh_due_awake(
+            &mut last_refresh,
+            t1 + TICK_INTERVAL,
+            fallback,
+            IDLE_READY,
+            probe
+        ));
+        assert!(!refresh_due_awake(
+            &mut last_refresh,
+            t1 + fallback - Duration::from_millis(1),
+            fallback,
+            IDLE_READY,
+            probe
+        ));
+        assert_eq!(probes.get(), 1);
+
+        // Once the fallback interval elapses again, probe once more while still asleep.
+        let t2 = t1 + fallback;
+        assert!(!refresh_due_awake(
+            &mut last_refresh,
+            t2,
+            fallback,
+            IDLE_READY,
+            probe
+        ));
+        assert_eq!(probes.get(), 2);
+        assert_eq!(last_refresh, t2);
+
+        // Wake invalidation (`NSWorkspaceScreensDidWakeNotification` -> `event_dirty`)
+        // retiles immediately without waiting for the next fallback or probing sleep.
+        let wake_tick = t2 + TICK_INTERVAL;
+        assert!(refresh_due_awake(
+            &mut last_refresh,
+            wake_tick,
+            fallback,
+            RefreshSignals {
+                event_dirty: true,
+                ..IDLE_READY
+            },
+            probe
+        ));
+        assert_eq!(probes.get(), 2);
+
+        // Even without a wake notification, the next fallback tick detects wake and retiles
+        // without advancing `last_refresh` until the caller sends the retile.
+        asleep.set(false);
+        let t3 = t2 + fallback;
+        assert!(refresh_due_awake(
+            &mut last_refresh,
+            t3,
+            fallback,
+            IDLE_READY,
+            probe
+        ));
+        assert_eq!(probes.get(), 3);
+        assert_eq!(last_refresh, t2);
+    }
+
+    #[test]
+    fn refresh_due_awake_avoids_sleep_probe_when_fallback_not_decisive() {
+        let never_called = || -> bool { panic!("displays_asleep should not be probed") };
+        let fallback = IDLE_FALLBACK_REFRESH_INTERVAL;
+        let start = Instant::now();
+        let mut last_refresh = start;
+        let due = start + fallback;
+
+        assert!(!refresh_due_awake(
+            &mut last_refresh,
+            start + TICK_INTERVAL,
+            fallback,
+            IDLE_READY,
+            never_called
+        ));
+        assert!(!refresh_due_awake(
+            &mut last_refresh,
+            due,
+            fallback,
+            RefreshSignals {
+                activation_ready: false,
+                ..IDLE_READY
+            },
+            never_called
+        ));
+        assert!(refresh_due_awake(
+            &mut last_refresh,
+            start,
+            fallback,
+            RefreshSignals {
+                window_created: true,
+                activation_ready: false,
+                ..IDLE_READY
+            },
+            never_called
+        ));
+        assert!(refresh_due_awake(
+            &mut last_refresh,
+            due,
+            fallback,
+            RefreshSignals {
+                event_dirty: true,
+                ..IDLE_READY
+            },
+            never_called
+        ));
+        assert!(refresh_due_awake(
+            &mut last_refresh,
+            due,
+            fallback,
+            RefreshSignals {
+                recheck_due: true,
+                ..IDLE_READY
+            },
+            never_called
+        ));
+    }
+
+    #[test]
+    fn timer_tolerance_relaxes_when_idle_or_paused_and_tightens_when_interactive() {
+        assert_eq!(
+            select_timer_tolerance(true, true, false, false, false),
+            Duration::ZERO
+        );
+        assert_eq!(
+            select_timer_tolerance(true, false, true, false, false),
+            Duration::ZERO
+        );
+        // Restoration and exit work keep 0 ms tolerance even while paused.
+        assert_eq!(
+            select_timer_tolerance(false, true, false, false, false),
+            Duration::ZERO
+        );
+        // Paused never pins tolerance to 0 ms for stale automatic-only flags.
+        assert_eq!(
+            select_timer_tolerance(false, false, true, true, true),
+            IDLE_TIMER_TOLERANCE
+        );
+        assert_eq!(
+            select_timer_tolerance(true, false, false, true, false),
+            ACTIVE_TIMER_TOLERANCE
+        );
+        assert_eq!(
+            select_timer_tolerance(true, false, false, false, true),
+            ACTIVE_TIMER_TOLERANCE
+        );
+        assert_eq!(
+            select_timer_tolerance(true, false, false, false, false),
+            IDLE_TIMER_TOLERANCE
+        );
+        assert_eq!(
+            select_timer_tolerance(false, false, false, false, false),
+            IDLE_TIMER_TOLERANCE
+        );
+        assert!(IDLE_TIMER_TOLERANCE <= TICK_INTERVAL / 2);
     }
 }

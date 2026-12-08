@@ -30,7 +30,7 @@ pub(in crate::app) struct CommandTab {
     /// Taking `⌘Tab` failed; tried again only once the conditions change.
     failed: bool,
     armed: Option<Armed>,
-    switcher: Switcher,
+    pub(super) switcher: Switcher,
 }
 
 /// How long the watchdog may take to start before the Lab gives up for this run.
