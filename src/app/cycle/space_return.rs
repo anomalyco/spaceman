@@ -118,12 +118,12 @@ struct DepartedSpaceSnapshot {
 impl DepartedSpaceSnapshot {
     fn return_seen_active(&self, now: Instant) -> bool {
         self.return_seen_at
-            .is_some_and(|seen| now.saturating_duration_since(seen) <= PRE_REPORT_HOLD)
+            .is_some_and(|seen| now.saturating_duration_since(seen) < PRE_REPORT_HOLD)
     }
 
     fn return_seen_expired(&self, now: Instant) -> bool {
         self.return_seen_at
-            .is_some_and(|seen| now.saturating_duration_since(seen) > PRE_REPORT_HOLD)
+            .is_some_and(|seen| now.saturating_duration_since(seen) >= PRE_REPORT_HOLD)
     }
 
     fn awaiting_report_active(&self, now: Instant) -> bool {
@@ -391,7 +391,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     && disp == display_id
                     && snapshots
                         .iter()
-                        .any(|snapshot| snapshot.return_seen_active(now))
+                        .any(|snapshot| snapshot.is_deferred_return_active(now))
             })
     }
 
@@ -679,8 +679,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // Every saved window came back before macOS reported the Space
             // change (a Control+arrow return): keep the layout for the pass
             // after the report rather than tiling them afresh (#862, #878).
-            let since = *snapshot.awaiting_report_since.get_or_insert(now);
-            if now < since + PRE_REPORT_HOLD {
+            snapshot.awaiting_report_since.get_or_insert(now);
+            if snapshot.awaiting_report_active(now) {
                 if !departing {
                     self.save_provisional_departure(
                         resolved,

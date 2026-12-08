@@ -400,6 +400,7 @@ impl Workspaces {
         &mut self.engines[workspace.index()]
     }
 
+    #[cfg(test)]
     pub fn move_window(
         &mut self,
         window: &PhysicalWindowId,
@@ -585,6 +586,7 @@ impl Workspaces {
         })
     }
 
+    #[cfg(test)]
     pub fn forget_window(&mut self, workspace: WorkspaceId, window: &PhysicalWindowId) {
         self.forget_window_with(
             workspace,

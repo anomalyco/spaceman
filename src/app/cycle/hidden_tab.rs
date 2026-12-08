@@ -31,6 +31,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         bundle_id: &str,
         incoming: &crate::ObservedWindow,
+        focused: Option<&crate::PhysicalWindowId>,
         windows: &[crate::ObservedWindow],
         evidence: &HiddenTabEvidence<'_>,
         onscreen: &mut Option<Option<HashMap<u32, crate::Rect>>>,
@@ -103,7 +104,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return None;
         }
-        if !self.hand_slot_to(&outgoing, &incoming.id) {
+        if !self.has_positive_tab_evidence(&incoming.id, focused)
+            || !self.hand_slot_to(&outgoing, &incoming.id)
+        {
             return None;
         }
         log_event!(

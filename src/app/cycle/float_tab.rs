@@ -26,6 +26,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         bundle_id: &str,
         outgoing: &crate::PhysicalWindowId,
+        focused: Option<&crate::PhysicalWindowId>,
         windows: &[crate::ObservedWindow],
         server_frames: &HashMap<u32, crate::Rect>,
     ) -> bool {
@@ -47,7 +48,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return false;
         };
         let incoming = incoming.id.clone();
-        if !self.workspaces.hand_float_to(outgoing, &incoming) {
+        if !self.has_positive_tab_evidence(&incoming, focused)
+            || !self.workspaces.hand_float_to(outgoing, &incoming)
+        {
             return false;
         }
         if pending_summon.is_some() {
