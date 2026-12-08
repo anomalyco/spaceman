@@ -83,6 +83,7 @@ pub(super) struct SwitcherOverlay {
     dock_hovered: bool,
     drag: Option<drag::DragState>,
     icons: Icons,
+    pill_icons: Icons,
     names: HashMap<String, String>,
     reduce_motion: bool,
     display: Option<u32>,
@@ -105,6 +106,7 @@ impl SwitcherOverlay {
             dock_hovered: false,
             drag: None,
             icons: Icons::new(),
+            pill_icons: Icons::new(),
             names: HashMap::new(),
             reduce_motion: false,
             display: None,
@@ -285,6 +287,7 @@ impl SwitcherDriver {
 
         let reduce_motion = overlay::reduce_motion();
         let (icons, names) = inner.apps.icons_and_names(bundles(&state.snapshot));
+        let pill_icons = inner.apps.large_icons(pill_bundles(&state));
         let sizes = display_sizes();
         let placement = target_display(&state.snapshot, &sizes);
         let retarget = inner.display != placement.id;
@@ -308,6 +311,7 @@ impl SwitcherDriver {
             overlay.display = placement.native_id;
             overlay.state = state;
             overlay.icons.extend(icons);
+            overlay.pill_icons.extend(pill_icons);
             overlay.names.extend(names);
             overlay.reduce_motion = reduce_motion;
             // Keyboard/session state updates take precedence over stale pointer hover.
@@ -367,6 +371,11 @@ fn target_display(
         target: DisplayTarget::Primary,
         top_margin: 140.0,
     }
+}
+
+/// The apps in the top row, whose icons draw big enough to need [`apps::Catalog::large_icons`].
+pub(super) fn pill_bundles(state: &UiSwitcherState) -> impl Iterator<Item = &String> {
+    state.apps.iter().filter_map(|app| app.bundle.as_ref())
 }
 
 /// Every bundle ID referenced anywhere in `snapshot` (tiles, floats, history and the rest).
@@ -430,6 +439,7 @@ fn overlay_view(overlay: &SwitcherOverlay, cx: &mut Cx<SwitcherOverlay>) -> El {
         fresh: overlay.fresh,
         still,
         icons: &overlay.icons,
+        pill_icons: &overlay.pill_icons,
         names: &overlay.names,
         hair,
         pal: look::Palette::new(cx.system_dark()),

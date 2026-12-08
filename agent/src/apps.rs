@@ -9,8 +9,12 @@ use std::{
 
 use rune::Pixels;
 
-/// Icons draw at this many pixels square, enough for the largest at 2x.
+/// Icons draw at this many pixels square, enough for every small icon (up to 32 pt) at 2x.
 const ICON_PX: u32 = 64;
+
+/// The Desk Switcher's top row draws icons at up to 128 pt, so its icons are rasterized
+/// separately at this many pixels square (128 pt at 2x) instead of stretching [`ICON_PX`].
+const LARGE_ICON_PX: u32 = 256;
 
 #[derive(Clone)]
 pub struct App {
@@ -28,6 +32,8 @@ pub struct SharedCatalog(Arc<Mutex<HashMap<String, App>>>);
 #[derive(Default)]
 pub struct Catalog {
     apps: HashMap<String, App>,
+    /// [`LARGE_ICON_PX`] icons, looked up only for the surfaces that draw them that big.
+    large: HashMap<String, Option<Pixels>>,
     shared: SharedCatalog,
 }
 
@@ -36,6 +42,7 @@ impl Catalog {
     pub fn with_shared(shared: SharedCatalog) -> Self {
         Self {
             apps: HashMap::new(),
+            large: HashMap::new(),
             shared,
         }
     }
@@ -83,6 +90,25 @@ impl Catalog {
             }
         }
         (icons, names)
+    }
+
+    /// 256 px icons for the installed apps among `bundle_ids`, each rasterized once, for views
+    /// that draw icons bigger than the 64 px ones cover at 2x.
+    pub fn large_icons<'a>(
+        &mut self,
+        bundle_ids: impl IntoIterator<Item = &'a String>,
+    ) -> HashMap<String, Pixels> {
+        let mut icons = HashMap::new();
+        for bundle_id in bundle_ids {
+            let icon = self
+                .large
+                .entry(bundle_id.clone())
+                .or_insert_with(|| lookup_icon(bundle_id, LARGE_ICON_PX));
+            if let Some(pixels) = icon {
+                icons.insert(bundle_id.clone(), pixels.clone());
+            }
+        }
+        icons
     }
 
     pub fn insert(&mut self, bundle_id: &str, app: App) {
@@ -270,6 +296,28 @@ fn lookup(bundle_id: &str) -> App {
         });
         App { name, icon }
     })
+}
+
+/// The installed app's icon drawn `px` pixels square, `None` when it isn't installed here.
+#[cfg(target_os = "macos")]
+fn lookup_icon(bundle_id: &str, px: u32) -> Option<Pixels> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::NSString;
+    objc2::rc::autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let path = workspace
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?
+            .path()?;
+        let (w, h, rgba) = raster::fitted(&workspace.iconForFile(&path), px)?;
+        let pixels = Pixels::new();
+        pixels.set(w, h, rgba);
+        Some(pixels)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lookup_icon(_: &str, _: u32) -> Option<Pixels> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
