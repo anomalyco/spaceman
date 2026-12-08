@@ -23,14 +23,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Result<CycleStatus, WorkerError> {
         let Some(target) = target else {
             let prior = self.active_always_on_choice();
-            let status = self.switch_with(
+            let mut status = self.switch_with(
                 workspace,
                 outputs.clone(),
                 cancelled,
                 RepeatSwitch::KeepFocus,
                 origin,
             )?;
+            let had_choice = self.focus.empty_choice().is_some();
             self.note_workspace_choice(workspace, &outputs, prior);
+            if self.focus.empty_choice().is_some() != had_choice {
+                let visible = self.visible_workspaces(&outputs);
+                status.menu = self.workspace_menu(&visible, &outputs).into_boxed_slice();
+            }
             return Ok(status);
         };
         self.ensure_managed_workspace(workspace)?;
@@ -49,7 +54,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 RepeatSwitch::KeepFocus,
                 origin,
             )
-            .inspect(|_| self.settle_target_focus(&window))
+            .map(|mut status| {
+                if self.settle_target_focus(workspace, &window, &outputs) {
+                    let visible = self.visible_workspaces(&outputs);
+                    status.menu = self.workspace_menu(&visible, &outputs).into_boxed_slice();
+                }
+                status
+            })
         };
         if result.is_err() {
             self.workspaces.restore_focus_intent(workspace, intent);
@@ -70,7 +81,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.remember_departing_visible_focus(departing, workspace, workspace, outputs);
         let frontmost = self.backend.frontmost_application();
         let candidates = std::slice::from_ref(window);
-        let outcome = self.focus_workspace_entry(workspace, candidates, reported, frontmost, false);
+        let outcome =
+            self.focus_workspace_entry(workspace, candidates, reported, frontmost, false, outputs);
         if matches!(outcome, WorkspaceFocusOutcome::Failed) {
             return Err(
                 format!("Workspace {workspace} could not focus the window asked for").into(),
@@ -87,13 +99,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// The switch kept a window of the workspace that already had focus (one left focused
     /// while hidden): the target takes focus from it.
-    fn settle_target_focus(&mut self, window: &crate::PhysicalWindowId) {
+    fn settle_target_focus(
+        &mut self,
+        workspace: WorkspaceId,
+        window: &crate::PhysicalWindowId,
+        outputs: &macos::DisplayOutputs,
+    ) -> bool {
         let reported = self.backend.focused_window();
         if self.effective_focus(reported.clone()).as_ref() == Some(window) {
-            return;
+            return false;
         }
-        if !self.request_focus(window, [reported]) {
+        if self.request_focus(window, [reported]) {
+            if self.stays_on_screen(window) {
+                self.note_requested_shown_focus(window, workspace, outputs);
+            }
+            true
+        } else {
             log_event!("switch target: could not focus {:?}", window);
+            false
         }
     }
 }

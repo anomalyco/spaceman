@@ -65,6 +65,10 @@ pub(super) struct DepartureGuard {
     /// Keeps rescuing a guarded off-screen modal whose rescue failed transiently even across an
     /// in-flight focus request or past the 3 s Space-slide window.
     pub(super) modal_rescue_pending: bool,
+    /// Window and workspace that departed on a `focused = None` cycle when a fallback
+    /// focus replaced `shown_focus`, so a delayed handoff to that app's parked sibling
+    /// is still guarded until this departure guard clears (#906).
+    pub(super) departed: Option<(PhysicalWindowId, WorkspaceId)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -114,6 +118,9 @@ pub(super) struct FocusTracker {
     /// closed float leaves it at once, yet closing either can hand focus to a
     /// parked sibling (#906).
     shown_focus: Option<(PhysicalWindowId, WorkspaceId)>,
+    /// Whether `shown_focus` is currently live (false while retained across a
+    /// `focused = None` cycle for the set-aside sibling-focus guard).
+    shown_focus_live: bool,
     /// When focus (or an explicit workspace choice / consumed desktop click) was last
     /// established, so passive empty-desktop click detection only reacts to newer clicks.
     last_focus_at: Option<Instant>,
@@ -229,6 +236,9 @@ impl FocusTracker {
             && !(request.live(now) && request.explains(reported.as_ref()))
         {
             self.end_request();
+        }
+        if effective.is_none() {
+            self.shown_focus_live = false;
         }
         effective
     }
@@ -402,6 +412,18 @@ impl FocusTracker {
         }
     }
 
+    /// Attaches the departed `(window, workspace)` to the active departure guard.
+    pub(super) fn set_guard_departed(&mut self, departed: (PhysicalWindowId, WorkspaceId)) {
+        match &mut self.phase {
+            FocusPhase::InFlight {
+                departure: Some(guard),
+                ..
+            }
+            | FocusPhase::GuardedDeparture { guard, .. } => guard.departed = Some(departed),
+            _ => {}
+        }
+    }
+
     /// Drops the departure guard: Accessibility reported a new focus.
     pub(super) fn clear_guard(&mut self) {
         match &mut self.phase {
@@ -556,12 +578,26 @@ impl FocusTracker {
         self.shown_focus.as_ref()
     }
 
+    /// The accepted focus on a shown workspace while it is still live (not
+    /// retained across a `focused = None` cycle for the sibling-focus guard).
+    pub(super) fn live_shown_focus(&self) -> Option<&(PhysicalWindowId, WorkspaceId)> {
+        self.shown_focus_live
+            .then_some(self.shown_focus.as_ref())
+            .flatten()
+    }
+
     pub(super) fn note_shown_focus(&mut self, window: PhysicalWindowId, workspace: WorkspaceId) {
         self.shown_focus = Some((window, workspace));
+        self.shown_focus_live = true;
+    }
+
+    pub(super) fn clear_live_shown_focus(&mut self) {
+        self.shown_focus_live = false;
     }
 
     pub(super) fn forget_shown_focus(&mut self) {
         self.shown_focus = None;
+        self.shown_focus_live = false;
     }
 
     /// Remembers that the workspace took focus. The first record after a launch
@@ -634,6 +670,16 @@ impl FocusTracker {
             self.fullscreen_restore.insert(target);
         }
         if let Some((_, workspace)) = &mut self.shown_focus
+            && *workspace == source
+        {
+            *workspace = target;
+        }
+        if let FocusPhase::InFlight {
+            departure: Some(guard),
+            ..
+        }
+        | FocusPhase::GuardedDeparture { guard, .. } = &mut self.phase
+            && let Some((_, workspace)) = &mut guard.departed
             && *workspace == source
         {
             *workspace = target;

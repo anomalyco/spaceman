@@ -11,7 +11,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         visible: &[ResolvedWorkspace],
         outputs: &macos::DisplayOutputs,
     ) -> Vec<status_item::DisplayWorkspaces> {
-        outputs
+        let per_display = self.config.per_display_workspaces();
+        let focused = self
+            .focus
+            .live_shown_focus()
+            .filter(|(window, _)| {
+                self.focus.empty_choice().is_none()
+                    && self.focus.guarded_window() != Some(window)
+                    && !self.parked.contains_key(window)
+            })
+            .map(|(window, workspace)| {
+                let workspace = if self.stays_on_screen(window) {
+                    *workspace
+                } else {
+                    self.workspaces
+                        .workspace_of_any(window)
+                        .unwrap_or(*workspace)
+                };
+                self.visible_workspace_for_display(workspace, visible, outputs)
+            })
+            .or(self.focus.history().current);
+        let sections: Vec<_> = outputs
             .ordered()
             .into_iter()
             .filter_map(|display| {
@@ -36,11 +56,30 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         }
                     })
                     .collect::<Vec<_>>();
-                (!workspaces.is_empty()).then(|| status_item::DisplayWorkspaces {
-                    display: outputs.label(display),
-                    workspaces,
-                })
+                (!workspaces.is_empty()).then_some((display, current, workspaces))
             })
+            .collect();
+        let shortcut_section = per_display.then(|| {
+            sections
+                .iter()
+                .position(|(_, current, _)| focused.is_some() && *current == focused)
+                .or_else(|| {
+                    sections
+                        .iter()
+                        .position(|(display, _, _)| display.id == outputs.main().id)
+                })
+                .unwrap_or(0)
+        });
+        sections
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, (display, _, workspaces))| status_item::DisplayWorkspaces {
+                    display: outputs.label(display),
+                    bind_number_shortcuts: !per_display || shortcut_section == Some(index),
+                    workspaces,
+                },
+            )
             .collect()
     }
 

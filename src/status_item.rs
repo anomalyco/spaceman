@@ -413,13 +413,13 @@ pub fn set_workspace_menu(displays: &[DisplayWorkspaces]) {
         if controller.workspace_menu == displays {
             return;
         }
+        if controller.menu.indexOfItem(&controller.automatic) < 0 {
+            return;
+        }
         for item in controller.workspace_items.drain(..) {
             controller.menu.removeItem(&item);
         }
         let start = controller.menu.indexOfItem(&controller.automatic);
-        if usize::try_from(start).is_err() {
-            return;
-        }
         let items = workspaces::items(displays, &controller.target, marker);
         for (offset, item) in (start..).zip(&items) {
             controller.menu.insertItem_atIndex(item, offset);

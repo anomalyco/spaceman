@@ -190,7 +190,9 @@ The menu-bar item shows active workspace/layout glyphs (`Settings › General �
 `Full`, `Compact`, or `Off` via `settings.menu_bar_icon`) and runtime errors:
 
 - `Setup Tour…` (shown while Accessibility permission is missing)
-- Per-display active and occupied workspaces (while tiling), with app icons and shortcut hints
+- Per-display active and occupied workspaces, plus each display's first empty enabled workspace
+  when its active one is occupied (while tiling), with app icons (or an `Empty` hint) and
+  shortcut hints
 - `Pause Tiling` / `Resume Tiling` (when first-run setup was closed before starting or rolled
   back with `Undo & restore`, `Resume Tiling` and Settings' `Automatic tiling` switch open the
   `Your workspaces` preview where `Arrange & start` applies the suggestion and `Skip` starts

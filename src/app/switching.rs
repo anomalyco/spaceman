@@ -113,6 +113,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .filter(|focused| self.workspaces.workspace_of(focused) == Some(workspace))
             {
                 self.workspaces.remember_focus(workspace, focused);
+                self.focus.note_shown_focus(focused.clone(), workspace);
                 self.record_focused_workspace(workspace);
                 self.focus.settle_fullscreen(workspace);
                 let frame = self.focus_window_frame(focused, workspace, output);
@@ -125,7 +126,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let frontmost = self.backend.frontmost_application();
             // A tile of this workspace that already has focus keeps it; only
             // focus elsewhere moves to the remembered tile.
-            let outcome = self.focus_workspace_entry(workspace, &windows, focused, frontmost, true);
+            let outcome =
+                self.focus_workspace_entry(workspace, &windows, focused, frontmost, true, &outputs);
             self.follow_pointer_for_workspace(origin, workspace, output, outcome, &outputs);
             // Selecting a workspace that is already up still moves focus there
             // when it lives on another display, so it belongs in the history.
@@ -367,6 +369,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         focused: Option<crate::PhysicalWindowId>,
         frontmost: Option<crate::AppInstanceId>,
         keep_reported: bool,
+        outputs: &macos::DisplayOutputs,
     ) -> WorkspaceFocusOutcome {
         let reported_window = focused.as_ref().filter(|window| windows.contains(window));
         let reported_inside = reported_window.is_some();
@@ -400,6 +403,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.request_focus(&window, [stale_window.clone()])
             };
             if focused {
+                self.note_requested_shown_focus(&window, workspace, outputs);
                 self.focus.settle_fullscreen(workspace);
                 WorkspaceFocusOutcome::Focused(window)
             } else {
@@ -414,6 +418,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         } else {
             self.focus.end_request();
+            self.focus.clear_live_shown_focus();
             WorkspaceFocusOutcome::Empty
         };
         // Focus already inside the workspace (focus follow switched to it) is
@@ -735,7 +740,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let focused = self.backend.focused_window();
             let frontmost = self.backend.frontmost_application();
             let outcome =
-                self.focus_workspace_entry(workspace, &windows, focused, frontmost, false);
+                self.focus_workspace_entry(workspace, &windows, focused, frontmost, false, outputs);
             self.follow_pointer_for_workspace(
                 CommandOrigin::Explicit,
                 workspace,

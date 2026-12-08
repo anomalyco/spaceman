@@ -49,17 +49,39 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // A window observed for the first time may not be bound yet.
             self.cycle(outputs.clone(), cancelled)?;
         }
-        let workspace = self
+        let home = self
             .workspaces
             .workspace_of_any(&window)
             .ok_or("Focused window is not managed by Spaceman")?;
+        let was_pinned = self.workspaces.is_pinned(&window);
+        // A pin shows on whichever workspace its display shows, which need not be its home, so
+        // toggling float tiles it onto that visible workspace instead of rejecting it as inactive.
+        let workspace = if was_pinned {
+            let visible = self.visible_workspaces(&outputs);
+            self.shown_workspace_for(&window, &visible, &outputs)
+                .ok_or("Focused window is not on an active workspace")?
+                .workspace
+        } else {
+            home
+        };
         if !self.is_visible(workspace, &outputs) {
             return Err("Focused window is not on an active workspace".into());
         }
+        self.ensure_managed_workspace(workspace)?;
         if self.workspaces.workspace_of(&window).is_some() {
             self.float_window(window, workspace, outputs, cancelled)
         } else {
-            self.tile_window(window, workspace, outputs, cancelled)
+            let focused = was_pinned && self.current_focus().as_ref() == Some(&window);
+            let mut status =
+                self.tile_window(window.clone(), workspace, outputs.clone(), cancelled)?;
+            if focused {
+                self.record_focused_workspace(workspace);
+                self.focus.note_shown_focus(window, workspace);
+                let hud = status.hud.take();
+                status = self.status(status.failed, &outputs);
+                status.hud = hud;
+            }
+            Ok(status)
         }
     }
 

@@ -19,6 +19,10 @@ use crate::WorkspaceId;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DisplayWorkspaces {
     pub(crate) display: String,
+    /// Whether numbered workspace rows in this section bind their Option key equivalents.
+    /// Always `true` with shared numbered workspaces; under `per_display_workspaces`, only
+    /// the focused display's section binds them.
+    pub(crate) bind_number_shortcuts: bool,
     pub(crate) workspaces: Vec<MenuWorkspace>,
 }
 
@@ -48,12 +52,10 @@ pub(super) fn items(
                 marker,
             ));
         }
-        items.extend(
-            display
-                .workspaces
-                .iter()
-                .map(|workspace| item(workspace, target, marker)),
-        );
+        items.extend(display.workspaces.iter().map(|workspace| {
+            let key = row_key_equivalent(workspace.workspace, display.bind_number_shortcuts);
+            item(workspace, &key, target, marker)
+        }));
     }
     if !items.is_empty() {
         items.push(NSMenuItem::separatorItem(marker));
@@ -61,20 +63,27 @@ pub(super) fn items(
     items
 }
 
+/// Option key equivalent for a menu row: numbered workspaces bind only when their display section
+/// owns the number shortcuts, while global named workspaces (`A`–`Z`) always keep theirs.
+fn row_key_equivalent(workspace: WorkspaceId, bind_number_shortcuts: bool) -> String {
+    if workspace.number().is_some() && !bind_number_shortcuts {
+        String::new()
+    } else {
+        key_equivalent(workspace)
+    }
+}
+
 fn item(
     workspace: &MenuWorkspace,
+    key: &str,
     target: &Target,
     marker: MainThreadMarker,
 ) -> Retained<NSMenuItem> {
     let label = workspace.workspace.to_string();
-    let item = super::action_item(
-        &label,
-        target,
-        sel!(switchWorkspace:),
-        &key_equivalent(workspace.workspace),
-        marker,
-    );
-    item.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
+    let item = super::action_item(&label, target, sel!(switchWorkspace:), key, marker);
+    if !key.is_empty() {
+        item.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
+    }
     item.setTag(isize::try_from(workspace.workspace.index()).unwrap_or_default());
     if workspace.current {
         item.setState(NSControlStateValueOn);
@@ -220,5 +229,21 @@ mod tests {
         assert_eq!(key_equivalent(WorkspaceId::ONE), "1");
         assert_eq!(key_equivalent(WorkspaceId::new(10).unwrap()), "0");
         assert_eq!(key_equivalent(WorkspaceId::named('D').unwrap()), "d");
+    }
+
+    #[test]
+    fn row_key_equivalents_gate_numbers_on_section_flag_and_keep_named() {
+        let ten = WorkspaceId::new(10).unwrap();
+        let sec_one = WorkspaceId::for_pool(1, 1).unwrap();
+        let named = WorkspaceId::named('D').unwrap();
+        assert_eq!(row_key_equivalent(WorkspaceId::ONE, true), "1");
+        assert_eq!(row_key_equivalent(ten, true), "0");
+        assert_eq!(row_key_equivalent(sec_one, true), "1");
+        assert_eq!(row_key_equivalent(named, true), "d");
+
+        assert_eq!(row_key_equivalent(WorkspaceId::ONE, false), "");
+        assert_eq!(row_key_equivalent(ten, false), "");
+        assert_eq!(row_key_equivalent(sec_one, false), "");
+        assert_eq!(row_key_equivalent(named, false), "d");
     }
 }

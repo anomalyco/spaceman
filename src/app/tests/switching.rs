@@ -620,6 +620,7 @@ fn status_menu_lists_each_displays_visible_occupied_and_next_empty_workspace() {
         vec![
             status_item::DisplayWorkspaces {
                 display: "Main".into(),
+                bind_number_shortcuts: true,
                 workspaces: vec![
                     entry(WorkspaceId::ONE, true, &[7, 8]),
                     entry(WorkspaceId::TWO, false, &[]),
@@ -628,6 +629,7 @@ fn status_menu_lists_each_displays_visible_occupied_and_next_empty_workspace() {
             },
             status_item::DisplayWorkspaces {
                 display: "Secondary".into(),
+                bind_number_shortcuts: true,
                 // Already sitting on an empty workspace, so no extra empty row is added.
                 workspaces: vec![entry(WorkspaceId::SIX, true, &[])],
             },
