@@ -2,7 +2,7 @@
 
 > Spaceman is a tiling window manager for macOS on Apple silicon (macOS 14 or later), version 0.3.11. Windows open side by side instead of on top of each other, across ten numbered workspaces you switch with the keyboard, with ordered rules for where apps open, native-tab continuity, durable window restoration and a local CLI.
 
-Spaceman uses macOS Accessibility APIs and needs no System Integrity Protection changes. It provides ten numbered workspaces (`1`–`10`) plus opt-in named workspaces (`A`–`Z`), nested weighted split layouts, drag-to-reorder and resize, and restores every hidden window on pause, quit or update. Window titles never leave memory, and it sends no telemetry.
+Spaceman uses macOS Accessibility APIs and needs no System Integrity Protection changes. It provides ten numbered workspaces (`1`–`10`) plus opt-in named workspaces (`A`–`Z`), nested weighted split layouts, drag-to-reorder and resize, and restores every hidden window on pause, quit or update. Window titles and document paths are stored only locally in mode-0600 `window-memory.json` for multi-window relaunch matching (never logged, shown in diagnostics/UI, or sent over the network), and Spaceman sends no telemetry.
 
 ## Install
 
