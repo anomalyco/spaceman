@@ -19,7 +19,8 @@ and centre in a wider panel.
 Custom-drawn overlay and preview surfaces draw objects, not settings rows, and keep their own
 measurements: the Workspace HUD (`agent/src/hud/`), the Window overlay's cards
 (`agent/src/window_overlay/`), the Drag drop-slot outline (`agent/src/drag_overlay.rs`), the
-Focus border and display dim (`agent/src/focus_overlay.rs`), shared overlay primitives
+Focus border and display dim (`agent/src/focus_overlay.rs`), the Ghost Slots launch overlay
+(`agent/src/ghost_overlay.rs`), shared overlay primitives
 (`agent/src/overlay.rs`), the Desk Switcher (`agent/src/switcher/`), the setup tour
 (`agent/src/onboarding/`), the Playground shell (`agent/src/playground.rs`), and the Layout
 pane's desk miniature (`agent/src/panes/layout/preview.rs`).

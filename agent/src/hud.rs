@@ -45,6 +45,7 @@ pub use menu::HudSink;
 pub use menu::LiveHudSink;
 #[cfg(test)]
 use menu::NoopHudSink;
+pub(crate) use pill::{HudView, slot as preview_slot};
 pub use pill::{Icons, PILL_HEIGHT};
 pub(crate) use stage::{HudPreview, SCENES, miniature, stage, triggers};
 

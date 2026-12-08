@@ -369,16 +369,21 @@ mod raster {
         for line in bytes.chunks_exact(stride) {
             out.extend_from_slice(&line[..row]);
         }
-        // The bitmap is premultiplied.
+        // The bitmap is premultiplied. Headless SSH sessions without an active iconservices
+        // cache can yield an all-transparent buffer; return None so views draw their fallback.
+        let mut any_visible = false;
         for pixel in out.as_chunks_mut::<4>().0 {
             let alpha = u16::from(pixel[3]);
+            if alpha > 0 {
+                any_visible = true;
+            }
             if alpha > 0 && alpha < 255 {
                 for channel in &mut pixel[..3] {
                     *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
                 }
             }
         }
-        Some((px, px, out))
+        any_visible.then_some((px, px, out))
     }
 
     fn draw(edge: isize, paint: impl FnOnce()) -> Option<Retained<NSBitmapImageRep>> {

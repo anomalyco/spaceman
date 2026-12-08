@@ -31,6 +31,7 @@ fn checked(path: &str) -> bool {
         || path.starts_with("src/window_overlay")
         || path.starts_with("src/drag_overlay")
         || path.starts_with("src/focus_overlay")
+        || path.starts_with("src/ghost_overlay")
         || path == "src/overlay.rs"
         || path.starts_with("src/switcher")
         || path == "src/panes/layout/preview.rs"
@@ -387,6 +388,7 @@ fn view(p: Paint) -> El {
     for skipped in [
         "src/onboarding/desk.rs",
         "src/hud/pill.rs",
+        "src/ghost_overlay.rs",
         "src/switcher/cards.rs",
         "src/playground.rs",
         "src/panes/layout/preview.rs",

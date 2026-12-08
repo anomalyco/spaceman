@@ -14,6 +14,7 @@ mod deep_link;
 mod design_tokens;
 mod drag_overlay;
 mod focus_overlay;
+mod ghost_overlay;
 #[cfg(target_os = "macos")]
 mod host;
 mod hud;
@@ -70,12 +71,15 @@ pub struct Ui {
     window_overlay: Option<window_overlay::WindowOverlayDriver>,
     drag_overlay: Option<drag_overlay::DragOverlayDriver>,
     focus_overlay: Option<focus_overlay::FocusOverlayDriver>,
+    ghost_overlay: Option<ghost_overlay::GhostOverlayDriver>,
     switcher_driver: Option<switcher::SwitcherDriver>,
     pub hud_preview: Option<hud::HudPreview>,
     /// The window overlay's Playground stage.
     pub overlay_preview: Option<window_overlay::OverlayPreview>,
     /// The Desk Switcher's Playground stage.
     pub switcher_preview: Option<switcher::SwitcherPreview>,
+    /// The Ghost Slots overlay's Playground stage.
+    pub ghost_preview: Option<ghost_overlay::GhostPreview>,
     frame_remembered: bool,
     undo_seq: u64,
     pub tour: Option<onboarding::Tour>,
@@ -132,10 +136,12 @@ impl Ui {
             window_overlay: None,
             drag_overlay: None,
             focus_overlay: None,
+            ghost_overlay: None,
             switcher_driver: None,
             hud_preview: None,
             overlay_preview: None,
             switcher_preview: None,
+            ghost_preview: None,
             frame_remembered: false,
             undo_seq: 0,
             tour: None,
@@ -216,7 +222,7 @@ impl Ui {
     pub fn open_arrange_preview(&mut self) {
         self.clear_transient();
         (self.hud_preview, self.overlay_preview) = (None, None);
-        self.switcher_preview = None;
+        (self.switcher_preview, self.ghost_preview) = (None, None);
         let keep_existing = self.tour.as_ref().is_some_and(|tour| {
             !tour.flow.manual() && tour.flow.step() == onboarding::Step::Arrange
         });
@@ -512,7 +518,8 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             && ui.tour.is_none()
             && ui.hud_preview.is_none()
             && ui.overlay_preview.is_none()
-            && ui.switcher_preview.is_none(),
+            && ui.switcher_preview.is_none()
+            && ui.ghost_preview.is_none(),
         ui.fixture,
     );
     let Some(bridge) = ui.bridge.clone() else {
@@ -722,6 +729,7 @@ pub(crate) fn live_app(
     let overlay = window_overlay::install(&mut app, &send, shared_apps.clone());
     let drag_overlay = drag_overlay::install(&mut app);
     let focus_overlay = focus_overlay::install(&mut app);
+    let ghost_overlay = ghost_overlay::install(&mut app, shared_apps.clone());
     let switcher_bridge = hud_bridge.clone();
     let switcher_send: switcher::CommandSink = Arc::new(move |action| match action {
         switcher::SwitcherAction::Hover(selection) => {
@@ -757,6 +765,7 @@ pub(crate) fn live_app(
         ui.window_overlay = Some(overlay);
         ui.drag_overlay = Some(drag_overlay);
         ui.focus_overlay = Some(focus_overlay);
+        ui.ghost_overlay = Some(ghost_overlay);
         ui.switcher_driver = Some(switcher_driver);
         false
     });

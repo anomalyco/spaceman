@@ -54,6 +54,17 @@ pub const DIM_PANEL_NAMES: [&str; PANEL_POOL_SIZE] = [
     "Spaceman Focus Dim 8",
 ];
 
+pub const GHOST_PANEL_NAMES: [&str; PANEL_POOL_SIZE] = [
+    "Spaceman Ghost Slots",
+    "Spaceman Ghost Slots 2",
+    "Spaceman Ghost Slots 3",
+    "Spaceman Ghost Slots 4",
+    "Spaceman Ghost Slots 5",
+    "Spaceman Ghost Slots 6",
+    "Spaceman Ghost Slots 7",
+    "Spaceman Ghost Slots 8",
+];
+
 /// State transition returned by single-panel overlay reducers (Drag Outline, Focus Border,
 /// Focus Dim).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +161,7 @@ mod tests {
         assert_eq!(HUD_PANEL_NAMES.len(), HUD_MAX_DISPLAYS);
         assert_eq!(WINDOW_OVERLAY_PANEL_NAMES.len(), HUD_MAX_DISPLAYS);
         assert_eq!(DIM_PANEL_NAMES.len(), HUD_MAX_DISPLAYS);
+        assert_eq!(GHOST_PANEL_NAMES.len(), HUD_MAX_DISPLAYS);
         assert_eq!(PANEL_POOL_SIZE, 8);
     }
 
