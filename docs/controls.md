@@ -53,8 +53,10 @@ minimizing, or hiding the focused window (tiled, floating, or ignored) keeps its
 even when macOS hands focus to another window of the same app on a hidden workspace.
 `Option+Shift+Tab` (`ctl move-workspace`) moves the focused workspace to another display, promotes
 the source display's previous workspace, parks the displaced target workspace, preserves Fullscreen
-Layout and focus, and persists the monitor assignment (or swaps matching `1`–`10` workspaces when
-`per_display_workspaces = true`).
+Layout and focus, and persists the monitor assignment. When `per_display_workspaces = true`, it
+instead shows the matching numbered `1`–`10` workspace on the destination display and moves the
+source workspace's windows into it, joining any windows already there (a one-way move, not a swap);
+named workspaces `A`–`Z` keep the regular move.
 
 **Fullscreen Layout** (`Option+Shift+F`, indicated by a filled menu-bar glyph) gives every tiled
 window the full padded display area (centered within `single_window_max_width` and
