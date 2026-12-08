@@ -85,6 +85,13 @@ pub(super) struct Prober {
 }
 
 impl Prober {
+    #[cfg(test)]
+    pub(super) fn inert() -> Self {
+        let (_sender, results) = mpsc::channel();
+        let (requests, _request_rx) = mpsc::channel();
+        Self { results, requests }
+    }
+
     /// Re-reads Launch at Login now instead of waiting out `LOGIN_STATUS_TTL`.
     pub(super) fn refresh_login(&self) {
         // A stopped probe thread has nothing left to refresh.

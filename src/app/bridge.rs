@@ -276,6 +276,10 @@ pub enum UiUpdateStatus {
     },
     /// Windows are restored and the update is swapped in; Spaceman relaunches.
     Installing,
+    /// The update is swapped in, but relaunching failed; the user must quit and reopen Spaceman.
+    NeedsReopen {
+        version: String,
+    },
     Failed,
 }
 
@@ -292,6 +296,7 @@ impl UiUpdateStatus {
             Self::Switch { .. } => "switch-available",
             Self::Download { .. } => "download-available",
             Self::Installing => "installing",
+            Self::NeedsReopen { .. } => "needs-reopen",
             Self::Failed => "failed",
         }
     }

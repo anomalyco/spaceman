@@ -5,7 +5,7 @@
 use rune::{El, Tx, el, row, text};
 use rune_kit::SegmentedControl;
 use spaceman::{
-    app::{UPDATE_FAILED_PREFIX, UiUpdateStatus},
+    app::{UPDATE_FAILED_PREFIX, UPDATE_REOPEN_PREFIX, UiUpdateStatus},
     config::UpdateChannel,
 };
 
@@ -40,6 +40,13 @@ fn install_failure(ui: &Ui) -> Option<&str> {
         .filter(|error| error.starts_with(UPDATE_FAILED_PREFIX))
 }
 
+fn reopen_notice(ui: &Ui) -> Option<&str> {
+    ui.agent
+        .as_ref()
+        .and_then(|agent| agent.last_error.as_deref())
+        .filter(|error| error.starts_with(UPDATE_REOPEN_PREFIX))
+}
+
 /// An update that wants something from the user: what it is, and what happens next.
 #[derive(Debug, PartialEq, Eq)]
 struct Notice {
@@ -63,6 +70,12 @@ fn notice(status: &UiUpdateStatus, install_error: Option<&str>) -> Option<Notice
             format!("Spaceman {version} is out"),
             "This copy can't replace itself. Download it, or move Spaceman to Applications \
              to update in place."
+                .to_owned(),
+        ),
+        UiUpdateStatus::NeedsReopen { version } => (
+            format!("Spaceman {version} is installed"),
+            install_error
+                .unwrap_or("Quit and reopen Spaceman to finish updating")
                 .to_owned(),
         ),
         UiUpdateStatus::Failed => match install_error {
@@ -91,6 +104,7 @@ fn sidebar_label(update: &UiUpdateStatus, install_error: Option<&str>) -> &'stat
         UiUpdateStatus::Switch { .. } => "Channel switch ready",
         UiUpdateStatus::Download { .. } => "Update available",
         UiUpdateStatus::Installing => "Restarting…",
+        UiUpdateStatus::NeedsReopen { .. } => "Quit and reopen Spaceman",
         UiUpdateStatus::Failed if install_error.is_some() => "Update install failed",
         UiUpdateStatus::Failed => "Update check failed",
         UiUpdateStatus::SourceBuild => "Built from source",
@@ -117,6 +131,7 @@ fn sidebar_press(update: &UiUpdateStatus, install_error: Option<&str>) -> Option
         UiUpdateStatus::Ready { .. } => Some(SidebarPress::Install),
         UiUpdateStatus::Download { .. } => Some(SidebarPress::Download),
         UiUpdateStatus::Switch { .. } => Some(SidebarPress::ReviewSwitch),
+        UiUpdateStatus::NeedsReopen { .. } => Some(SidebarPress::ShowDetails),
         UiUpdateStatus::Failed if install_error.is_some() => Some(SidebarPress::ShowDetails),
         _ if update.can_check() => Some(SidebarPress::Check),
         _ => None,
@@ -236,8 +251,16 @@ pub fn sidebar(ui: &Ui, p: Paint) -> El {
 pub fn section(ui: &Ui, p: Paint) -> El {
     let update = status(ui);
     let mut rows = Vec::new();
-    if let Some(notice) = notice(&update, install_failure(ui)) {
-        let color = if update == UiUpdateStatus::Failed {
+    let detail = match &update {
+        UiUpdateStatus::NeedsReopen { .. } => reopen_notice(ui),
+        UiUpdateStatus::Failed => install_failure(ui),
+        _ => None,
+    };
+    if let Some(notice) = notice(&update, detail) {
+        let color = if matches!(
+            update,
+            UiUpdateStatus::Failed | UiUpdateStatus::NeedsReopen { .. }
+        ) {
             p.warning()
         } else {
             p.muted()
@@ -293,6 +316,13 @@ fn action(p: Paint, update: &UiUpdateStatus) -> El {
             "Download",
             ButtonKind::Primary,
             |ui: &mut Ui, _: &mut Tx| ui.download_update(),
+        ),
+        UiUpdateStatus::NeedsReopen { .. } => controls::button(
+            p,
+            "quit",
+            "Quit Spaceman",
+            ButtonKind::Primary,
+            |ui: &mut Ui, _: &mut Tx| ui.quit(),
         ),
         _ if update.can_check() => controls::button(
             p,
@@ -487,5 +517,40 @@ mod tests {
         let mut ui = update_ui(Pane::Rules, UiUpdateStatus::Failed, None);
         SidebarPress::Check.run(&mut ui);
         assert_eq!(ui.pane, Pane::Rules);
+    }
+
+    #[test]
+    fn needs_reopen_prompts_to_quit_and_reopen_instead_of_restarting_forever() {
+        let status = UiUpdateStatus::NeedsReopen {
+            version: "0.3.4".into(),
+        };
+        assert!(!status.can_check());
+        assert_eq!(sidebar_label(&status, None), "Quit and reopen Spaceman");
+        assert_eq!(
+            sidebar_press(&status, None),
+            Some(SidebarPress::ShowDetails)
+        );
+        let fallback = notice(&status, None).unwrap();
+        assert_eq!(fallback.title, "Spaceman 0.3.4 is installed");
+        assert!(
+            fallback
+                .detail
+                .to_lowercase()
+                .contains("quit and reopen spaceman")
+        );
+
+        let detail = format!(
+            "{UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+        );
+        assert_eq!(
+            notice(&status, Some(&detail)).map(|notice| notice.detail),
+            Some(detail.clone())
+        );
+
+        let mut ui = update_ui(Pane::Rules, status, Some(&detail));
+        assert_eq!(install_failure(&ui), None);
+        assert_eq!(reopen_notice(&ui), Some(detail.as_str()));
+        SidebarPress::ShowDetails.run(&mut ui);
+        assert_eq!(ui.pane, Pane::General);
     }
 }

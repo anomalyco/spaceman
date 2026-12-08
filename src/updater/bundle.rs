@@ -14,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const BUNDLE_ID: &str = "anomaly.spaceman";
 const TEAM_ID: &str = "5NZ4Q7NXJ4";
@@ -23,6 +24,20 @@ const PREFIX: &str = ".Spaceman-update-";
 const APP: &str = "Spaceman.app";
 /// The executable whose hash identifies an installed build (`super::receipt`).
 pub(super) const EXECUTABLE: &str = "Contents/MacOS/spaceman-agent";
+static STAGE_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a fresh staging directory beside the installed bundle so each stage
+/// attempt uses a unique path and a delayed `discard` never deletes a newer one.
+fn next_staging_dir(parent: &Path, label: &str) -> PathBuf {
+    let pid = std::process::id();
+    loop {
+        let attempt = STAGE_ATTEMPT.fetch_add(1, Ordering::Relaxed) + 1;
+        let path = parent.join(format!("{PREFIX}{label}-{pid}-{attempt}"));
+        if fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+    }
+}
 
 /// An unpacked, verified bundle and the installed bundle it replaces.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,7 +78,7 @@ pub(super) fn stage(archive: &Path, installed: &Path, version: &str) -> Result<S
     let parent = installed
         .parent()
         .ok_or("Spaceman.app has no parent folder")?;
-    let staging = parent.join(format!("{PREFIX}{version}"));
+    let staging = next_staging_dir(parent, version);
     let result = unpack(archive, &staging).and_then(|update| {
         verify_bundle(&update, REQUIREMENT, Some(TEAM_ID))?;
         Ok(update)
@@ -173,30 +188,62 @@ fn verify_bundle_with(
     Ok(())
 }
 
+/// Failure while installing a staged update, split at the atomic `RENAME_SWAP`
+/// boundary so callers never delete the previous bundle or mark the install
+/// failed once the new bundle is already in place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum InstallError {
+    /// Verification or `RENAME_SWAP` failed; the installed bundle is untouched.
+    BeforeSwap(String),
+    /// `RENAME_SWAP` succeeded (the staging folder now holds the previous
+    /// bundle), but spawning the relaunch helper failed.
+    Relaunch(String),
+}
+
 /// Checks the staged bundle once more and swaps it in; with `relaunch`, opens
 /// it once this process has exited, else it starts at the next launch (a
 /// quit). Called only after every parked window is restored.
-pub(super) fn install(staged: &Staged, relaunch: bool) -> Result<(), String> {
-    verify_bundle(&staged.update, REQUIREMENT, Some(TEAM_ID))?;
-    swap(staged)?;
+pub(super) fn install(staged: &Staged, relaunch: bool) -> Result<(), InstallError> {
+    install_with(
+        staged,
+        relaunch,
+        |bundle| verify_bundle(bundle, REQUIREMENT, Some(TEAM_ID)),
+        swap,
+        spawn_relaunch,
+    )
+}
+
+fn install_with(
+    staged: &Staged,
+    relaunch: bool,
+    verify: impl FnOnce(&Path) -> Result<(), String>,
+    swap_bundle: impl FnOnce(&Staged) -> Result<(), String>,
+    relaunch_app: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), InstallError> {
+    verify(&staged.update).map_err(InstallError::BeforeSwap)?;
+    swap_bundle(staged).map_err(InstallError::BeforeSwap)?;
     if !relaunch {
         return Ok(());
     }
+    relaunch_app(&staged.installed).map_err(InstallError::Relaunch)
+}
+
+fn spawn_relaunch(installed: &Path) -> Result<(), String> {
     Command::new("/bin/sh")
         .args([
             "-c",
             "while kill -0 \"$SPACEMAN_PID\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$SPACEMAN_BUNDLE\"",
         ])
         .env("SPACEMAN_PID", std::process::id().to_string())
-        .env("SPACEMAN_BUNDLE", &staged.installed)
+        .env("SPACEMAN_BUNDLE", installed)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // Its own process group, so nothing that ends Spaceman's group ends it.
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("couldn't schedule the relaunch: {error}"))?;
-    Ok(())
+        .map(drop)
+        .map_err(|error| format!("couldn't schedule the relaunch: {error}"))
 }
 
 /// Afterwards the installed path holds the update and the staging folder the
@@ -464,6 +511,95 @@ mod tests {
         assert!(replaceable(&app));
         assert!(!replaceable(&root.join("AppTranslocation/x/Spaceman.app")));
         assert!(!replaceable(Path::new("/System/Applications/Spaceman.app")));
+        drop(fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn install_distinguishes_pre_swap_and_post_swap_relaunch_failures() {
+        let root = temporary("install-errors");
+        let installed = root.join(APP);
+        fs::create_dir_all(installed.join("Contents")).unwrap();
+        fs::write(installed.join("Contents/version"), "old").unwrap();
+        let staging = root.join(format!("{PREFIX}9.9.9"));
+        let update = staging.join(APP);
+        fs::create_dir_all(update.join("Contents")).unwrap();
+        fs::write(update.join("Contents/version"), "new").unwrap();
+        let staged = Staged {
+            update: update.clone(),
+            installed: installed.clone(),
+        };
+
+        // Verification failure happens before swap; bundles stay untouched.
+        let err = install_with(
+            &staged,
+            true,
+            |_| Err("bad signature".into()),
+            swap,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err, InstallError::BeforeSwap("bad signature".into()));
+        assert_eq!(
+            fs::read_to_string(installed.join("Contents/version")).unwrap(),
+            "old"
+        );
+
+        // Relaunch spawn failure after RENAME_SWAP reports Relaunch and leaves backup intact.
+        let err = install_with(
+            &staged,
+            true,
+            |_| Ok(()),
+            swap,
+            |_| Err("couldn't schedule the relaunch: EAGAIN".into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            InstallError::Relaunch("couldn't schedule the relaunch: EAGAIN".into())
+        );
+        assert_eq!(
+            fs::read_to_string(installed.join("Contents/version")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            fs::read_to_string(update.join("Contents/version")).unwrap(),
+            "old"
+        );
+        drop(fs::remove_dir_all(root));
+    }
+
+    #[test]
+    fn staging_attempts_get_unique_dirs_and_remove_beside_cleans_old_ones() {
+        let root = temporary("unique-stage");
+        let installed = root.join(APP);
+        fs::create_dir_all(&installed).unwrap();
+
+        let first = next_staging_dir(&root, "0.3.3-aaaaaaaaaaaa");
+        let second = next_staging_dir(&root, "0.3.3-aaaaaaaaaaaa");
+        assert_ne!(first, second);
+        for dir in [&first, &second] {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with(&format!("{PREFIX}0.3.3-aaaaaaaaaaaa-")));
+            fs::create_dir_all(dir.join(APP)).unwrap();
+        }
+
+        // Discarding the first attempt leaves the second untouched.
+        discard(&Staged {
+            update: first.join(APP),
+            installed: installed.clone(),
+        });
+        assert!(!first.exists());
+        assert!(second.join(APP).is_dir());
+
+        // `remove_beside` cleans earlier attempt dirs while keeping the active one.
+        let third = next_staging_dir(&root, "0.3.3-aaaaaaaaaaaa");
+        fs::create_dir_all(third.join(APP)).unwrap();
+        remove_beside(&installed, Some(&third.join(APP)));
+        assert!(!second.exists());
+        assert!(third.exists());
+
+        remove_beside(&installed, None);
+        assert!(!third.exists());
         drop(fs::remove_dir_all(root));
     }
 }

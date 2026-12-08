@@ -41,7 +41,7 @@ impl MainThreadAgent {
         {
             self.release_hotkeys();
             self.setup.clear_arrangement();
-            if !is_update_failed_error(self.last_error.as_deref())
+            if !is_retained_update_error(self.last_error.as_deref())
                 && !is_shortcuts_not_applied_error(self.last_error.as_deref())
             {
                 self.last_error = None;
@@ -77,11 +77,20 @@ impl MainThreadAgent {
         while let Ok(action) = self.actions.try_recv() {
             if self.exit_intent.is_some() {
                 match action {
-                    // A logout during a quit joins it: the quit exits anyway, within its deadline.
-                    Action::Terminate if self.exit_intent == Some(ExitIntent::Quit) => {
-                        self.exit_intent = Some(ExitIntent::Terminate);
+                    // A logout or shutdown during any in-flight exit supersedes it: keep AppKit's
+                    // termination gate pending and switch to the bounded `Terminate` path instead
+                    // of calling `cancel_pending()` and aborting the user's logout or reboot.
+                    Action::Terminate => {
+                        if upgrade_exit_to_terminate(
+                            Instant::now(),
+                            &mut self.exit_intent,
+                            &mut self.pending_restart,
+                            &mut self.pending_quit,
+                            &mut self.resume_after_update,
+                        ) {
+                            status_item::set_status("Terminating · restoring windows...");
+                        }
                     }
-                    Action::Terminate => termination::cancel_pending(),
                     Action::Hotkey(id) => self.input.refuse_hotkey(id, "Spaceman is quitting"),
                     _ => {}
                 }
@@ -347,5 +356,134 @@ impl MainThreadAgent {
                 status_item::set_status(&format!("Could not change Launch at Login: {error}"));
             }
         }
+    }
+}
+
+/// Upgrades an in-flight exit (`Quit`, `Restart`, or `Update`) to
+/// `ExitIntent::Terminate` so a macOS logout or shutdown stays pending instead
+/// of being cancelled.
+///
+/// - `Quit` preserves its existing `pending_quit` deadline.
+/// - `Restart` and `Update` drop `pending_restart` / `resume_after_update` and
+///   arm a bounded `pending_quit` deadline; once parked windows restore, the
+///   `Terminate` path still runs `install_update_on_quit()` (without relaunching
+///   into logout) and replies `true` to AppKit.
+/// - An existing `Terminate` stays unchanged without cancelling the pending gate.
+fn upgrade_exit_to_terminate(
+    now: Instant,
+    exit_intent: &mut Option<ExitIntent>,
+    pending_restart: &mut Option<restart::PendingRestart>,
+    pending_quit: &mut Option<exit::PendingQuit>,
+    resume_after_update: &mut bool,
+) -> bool {
+    if !matches!(
+        *exit_intent,
+        Some(ExitIntent::Quit | ExitIntent::Restart | ExitIntent::Update)
+    ) {
+        return false;
+    }
+    *exit_intent = Some(ExitIntent::Terminate);
+    *pending_restart = None;
+    *resume_after_update = false;
+    pending_quit.get_or_insert_with(|| exit::PendingQuit::new(now));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminate_during_restart_or_update_upgrades_without_cancelling_logout() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        for intent in [ExitIntent::Restart, ExitIntent::Update] {
+            let mut exit_intent = Some(intent);
+            let mut pending_restart = Some(restart::PendingRestart::new(start, true));
+            let mut pending_quit = None;
+            let mut resume_after_update = intent == ExitIntent::Update;
+
+            assert!(upgrade_exit_to_terminate(
+                later,
+                &mut exit_intent,
+                &mut pending_restart,
+                &mut pending_quit,
+                &mut resume_after_update,
+            ));
+            assert_eq!(exit_intent, Some(ExitIntent::Terminate));
+            assert_eq!(pending_restart, None);
+            assert!(!resume_after_update);
+            assert!(pending_quit.is_some());
+
+            // The old restart deadline can no longer cancel the logout.
+            let (mut worker, _rx) = exit::retrying_worker();
+            let mut next_retry = Some(later + Duration::from_secs(1));
+            let mut pending_auto = false;
+            assert_eq!(
+                restart::expire_pending_restart(
+                    start + restart::RESTART_RESTORE_DEADLINE,
+                    &mut pending_restart,
+                    &mut exit_intent,
+                    &mut next_retry,
+                    &mut worker,
+                    &mut pending_auto,
+                ),
+                None
+            );
+            assert_eq!(exit_intent, Some(ExitIntent::Terminate));
+            assert!(!pending_auto);
+
+            // The new quit deadline bounds the logout restore cleanly.
+            assert_eq!(
+                exit::expire_pending_quit(
+                    later + exit::QUIT_RESTORE_DEADLINE - Duration::from_millis(1),
+                    &mut pending_quit,
+                    exit_intent,
+                    &worker,
+                ),
+                None
+            );
+            assert_eq!(
+                exit::expire_pending_quit(
+                    later + exit::QUIT_RESTORE_DEADLINE,
+                    &mut pending_quit,
+                    exit_intent,
+                    &worker,
+                ),
+                Some(exit::QuitExpiry::GaveUp)
+            );
+        }
+    }
+
+    #[test]
+    fn terminate_during_quit_preserves_existing_deadline_and_duplicate_terminate_is_noop() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        let original = exit::PendingQuit::new(start);
+        let mut exit_intent = Some(ExitIntent::Quit);
+        let mut pending_restart = None;
+        let mut pending_quit = Some(original);
+        let mut resume_after_update = false;
+
+        assert!(upgrade_exit_to_terminate(
+            later,
+            &mut exit_intent,
+            &mut pending_restart,
+            &mut pending_quit,
+            &mut resume_after_update,
+        ));
+        assert_eq!(exit_intent, Some(ExitIntent::Terminate));
+        assert_eq!(pending_quit, Some(original));
+
+        // A second Terminate keeps the pending termination and deadline intact.
+        assert!(!upgrade_exit_to_terminate(
+            later + Duration::from_secs(2),
+            &mut exit_intent,
+            &mut pending_restart,
+            &mut pending_quit,
+            &mut resume_after_update,
+        ));
+        assert_eq!(exit_intent, Some(ExitIntent::Terminate));
+        assert_eq!(pending_quit, Some(original));
     }
 }

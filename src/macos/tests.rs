@@ -573,6 +573,54 @@ fn pointer_hit_testing_includes_windows_whose_resize_border_reaches_a_gap() {
 }
 
 #[test]
+fn pointer_hit_testing_handles_extreme_i32_coordinates_without_overflow() {
+    let at_min = WindowServerWindow {
+        pid: 1,
+        id: 1,
+        layer: 0,
+        frame: Rect {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: 100,
+            height: 100,
+        },
+    };
+    let at_max = WindowServerWindow {
+        pid: 2,
+        id: 2,
+        layer: 0,
+        frame: Rect {
+            x: i32::MAX - 5,
+            y: i32::MAX - 5,
+            width: i32::MAX,
+            height: i32::MAX,
+        },
+    };
+    let negative_size = WindowServerWindow {
+        pid: 3,
+        id: 3,
+        layer: 0,
+        frame: Rect {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: i32::MIN,
+            height: i32::MIN,
+        },
+    };
+    let windows = [at_min, at_max, negative_size];
+    let ids = |point| {
+        windows_reaching_point(&windows, point)
+            .map(|window| window.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids((i32::MIN, i32::MIN)), [1]);
+    assert!(ids((i32::MIN + 110, i32::MIN)).is_empty());
+    assert_eq!(ids((i32::MAX, i32::MAX)), [2]);
+    assert_eq!(ids((i32::MAX - 15, i32::MAX - 15)), [2]);
+    assert!(ids((0, 0)).is_empty());
+}
+
+#[test]
 fn position_only_validation_ignores_window_size() {
     let target = Rect {
         x: 100,

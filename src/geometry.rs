@@ -18,27 +18,56 @@ pub struct Rect {
 
 impl Rect {
     #[must_use]
-    pub fn approximately_equals(self, other: Self, tolerance: i32) -> bool {
+    pub const fn approximately_equals(self, other: Self, tolerance: i32) -> bool {
         self.position_approximately_equals(other, tolerance)
-            && (self.width - other.width).abs() <= tolerance
-            && (self.height - other.height).abs() <= tolerance
+            && self.size_approximately_equals(other, tolerance)
     }
 
     /// Position-only tolerance comparison; sizes may legitimately differ when
     /// an application constrains its own dimensions.
     #[must_use]
-    pub fn position_approximately_equals(self, other: Self, tolerance: i32) -> bool {
-        (self.x - other.x).abs() <= tolerance && (self.y - other.y).abs() <= tolerance
+    pub const fn position_approximately_equals(self, other: Self, tolerance: i32) -> bool {
+        tolerance >= 0
+            && self.x.abs_diff(other.x) <= tolerance.unsigned_abs()
+            && self.y.abs_diff(other.y) <= tolerance.unsigned_abs()
+    }
+
+    /// Size-only tolerance comparison.
+    #[must_use]
+    pub const fn size_approximately_equals(self, other: Self, tolerance: i32) -> bool {
+        tolerance >= 0
+            && self.width.abs_diff(other.width) <= tolerance.unsigned_abs()
+            && self.height.abs_diff(other.height) <= tolerance.unsigned_abs()
     }
 
     #[must_use]
     pub const fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+        self.contains_i64(x as i64, y as i64, 0)
+    }
+
+    /// Like [`Self::contains`], expanded outward by `margin` points on every
+    /// edge in `i64` so extreme coordinates never wrap or saturate.
+    #[must_use]
+    pub const fn contains_within(self, x: i32, y: i32, margin: i32) -> bool {
+        self.contains_i64(x as i64, y as i64, margin as i64)
     }
 
     #[must_use]
     pub const fn contains_center(self, other: Self) -> bool {
-        self.contains(other.x + other.width / 2, other.y + other.height / 2)
+        self.contains_i64(
+            other.x as i64 + (other.width as i64) / 2,
+            other.y as i64 + (other.height as i64) / 2,
+            0,
+        )
+    }
+
+    const fn contains_i64(self, x: i64, y: i64, margin: i64) -> bool {
+        let left = self.x as i64;
+        let top = self.y as i64;
+        x >= left - margin
+            && x < left + self.width as i64 + margin
+            && y >= top - margin
+            && y < top + self.height as i64 + margin
     }
 }
 
@@ -242,7 +271,9 @@ pub fn center_on(frame: Rect, output: Rect) -> Rect {
 /// the requested bottom corner; the horizontal position is what hides it.
 #[must_use]
 pub fn parked_at(actual: Rect, target: Rect, tolerance: i32) -> bool {
-    (actual.x - target.x).abs() <= tolerance && actual.y <= target.y + tolerance
+    tolerance >= 0
+        && actual.x.abs_diff(target.x) <= tolerance.unsigned_abs()
+        && i64::from(actual.y) <= i64::from(target.y) + i64::from(tolerance)
 }
 
 /// [`parked_frame_clear_of`] when the displays' full bounds are their visible frames.
@@ -764,5 +795,58 @@ mod tests {
                 height: 2000,
             }
         );
+    }
+
+    #[test]
+    fn rect_predicates_and_parked_at_handle_extreme_i32_bounds_and_negative_tolerance() {
+        let min = Rect {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: i32::MIN,
+            height: i32::MIN,
+        };
+        let max = Rect {
+            x: i32::MAX,
+            y: i32::MAX,
+            width: i32::MAX,
+            height: i32::MAX,
+        };
+        assert!(!min.approximately_equals(max, 4));
+        assert!(!min.position_approximately_equals(max, 4));
+        assert!(!min.size_approximately_equals(max, 4));
+        assert!(!max.approximately_equals(max, -1));
+        assert!(!max.size_approximately_equals(max, -1));
+        assert!(max.approximately_equals(
+            Rect {
+                x: i32::MAX - 2,
+                y: i32::MAX - 2,
+                width: i32::MAX - 2,
+                height: i32::MAX - 2,
+            },
+            2
+        ));
+        assert!(max.contains(i32::MAX, i32::MAX));
+        assert!(!min.contains(i32::MIN, i32::MIN));
+        assert!(max.contains_within(i32::MAX - 10, i32::MAX - 10, 10));
+        assert!(!min.contains_within(i32::MIN, i32::MIN, 10));
+        assert!(max.contains_center(max));
+        assert!(!min.contains_center(min));
+        assert!(
+            Rect {
+                x: i32::MAX - 5,
+                y: i32::MAX - 5,
+                width: 10,
+                height: 10,
+            }
+            .contains_center(Rect {
+                x: i32::MAX - 2,
+                y: i32::MAX - 2,
+                width: 4,
+                height: 4,
+            })
+        );
+        assert!(parked_at(max, max, 2));
+        assert!(!parked_at(min, max, 2));
+        assert!(!parked_at(max, max, -1));
     }
 }

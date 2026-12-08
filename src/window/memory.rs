@@ -581,8 +581,9 @@ pub fn assign_with<K: Ord + Clone>(
         &mut assignments,
         &allows,
         |_, cand, _, entry| {
-            ((entry.frame.width - cand.frame.width).abs() <= FRAME_MATCH_TOLERANCE
-                && (entry.frame.height - cand.frame.height).abs() <= FRAME_MATCH_TOLERANCE)
+            entry
+                .frame
+                .size_approximately_equals(cand.frame, FRAME_MATCH_TOLERANCE)
                 .then_some(1)
         },
     );
@@ -1232,5 +1233,91 @@ mod tests {
         let emoji = "😀".repeat(MAX_TITLE_LEN + 10);
         let normalized = normalize_title(&emoji).unwrap();
         assert_eq!(normalized.chars().count(), MAX_TITLE_LEN);
+    }
+
+    #[test]
+    fn size_only_matching_handles_extreme_dimensions_without_overflow() {
+        let remembered = [
+            RememberedWindow {
+                workspace: WorkspaceId::new(1).unwrap(),
+                frame: Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MAX,
+                    height: i32::MAX,
+                },
+                floating: false,
+                tile: None,
+                document: None,
+                title: None,
+            },
+            RememberedWindow {
+                workspace: WorkspaceId::new(2).unwrap(),
+                frame: Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MIN,
+                    height: i32::MIN,
+                },
+                floating: false,
+                tile: None,
+                document: None,
+                title: None,
+            },
+        ];
+        // Distinct x avoids Tier 4 (`Rect::approximately_equals`) and exercises Tier 5 directly.
+        let candidates = [
+            cand(
+                10,
+                Rect {
+                    x: 100,
+                    y: 0,
+                    width: i32::MIN + 4,
+                    height: i32::MIN + 4,
+                },
+                None,
+                None,
+            ),
+            cand(
+                20,
+                Rect {
+                    x: 100,
+                    y: 0,
+                    width: i32::MAX - 4,
+                    height: i32::MAX - 4,
+                },
+                None,
+                None,
+            ),
+        ];
+        let matched = assign(&remembered, &candidates);
+        assert_eq!(matched, vec![(10, 1), (20, 0)]);
+
+        // Identical (x, y) exercises Tier 4 (`Rect::approximately_equals`) against i32::MAX vs i32::MIN widths.
+        let same_origin = [
+            cand(
+                30,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MIN + 4,
+                    height: i32::MIN + 4,
+                },
+                None,
+                None,
+            ),
+            cand(
+                40,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MAX - 4,
+                    height: i32::MAX - 4,
+                },
+                None,
+                None,
+            ),
+        ];
+        assert_eq!(assign(&remembered, &same_origin), vec![(30, 1), (40, 0)]);
     }
 }

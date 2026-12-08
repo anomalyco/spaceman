@@ -403,13 +403,9 @@ pub(super) fn windows_reaching_point(
     point: (i32, i32),
 ) -> impl Iterator<Item = &WindowServerWindow> {
     windows.iter().filter(move |window| {
-        let reach = Rect {
-            x: window.frame.x - RESIZE_BORDER_REACH,
-            y: window.frame.y - RESIZE_BORDER_REACH,
-            width: window.frame.width + 2 * RESIZE_BORDER_REACH,
-            height: window.frame.height + 2 * RESIZE_BORDER_REACH,
-        };
-        reach.contains(point.0, point.1)
+        window
+            .frame
+            .contains_within(point.0, point.1, RESIZE_BORDER_REACH)
     })
 }
 

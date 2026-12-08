@@ -196,7 +196,7 @@ impl MainThreadAgent {
 /// preserving retained diagnostics that re-registration does not resolve
 /// (`Update failed:` and `Shortcuts not applied:`).
 pub(super) fn clear_hotkey_reinstall_error(last_error: &mut Option<String>) {
-    let keep = is_update_failed_error(last_error.as_deref())
+    let keep = is_retained_update_error(last_error.as_deref())
         || is_shortcuts_not_applied_error(last_error.as_deref());
     if !keep {
         *last_error = None;
