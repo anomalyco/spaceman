@@ -509,16 +509,23 @@ impl ConfigDoc {
         let (result, removed_rules) = edit(&mut doc)?;
         if let Some(removed_rules) = removed_rules {
             let rendered = doc.render_toml()?;
-            let text = source
-                .as_deref()
-                .and_then(|source| {
-                    if removed_rules.is_empty() {
-                        return Self::merged(source, &rendered);
-                    }
-                    let trimmed = super::merge::remove_entries(source, "rules", &removed_rules)?;
-                    Self::merged(&trimmed, &rendered)
-                })
-                .unwrap_or(rendered);
+            let text = match source.as_deref() {
+                None => rendered,
+                Some(source) => {
+                    let merged = if removed_rules.is_empty() {
+                        Self::merged(source, &rendered)
+                    } else {
+                        super::merge::remove_entries(source, "rules", &removed_rules)
+                            .and_then(|trimmed| Self::merged(&trimmed, &rendered))
+                    };
+                    merged.ok_or_else(|| {
+                        format!(
+                            "refused to rewrite {} because comments and formatting could not be preserved",
+                            path.display()
+                        )
+                    })?
+                }
+            };
             if source.as_deref() != Some(text.as_str()) {
                 write_config_atomic(path, text.as_bytes())
                     .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
@@ -528,8 +535,8 @@ impl ConfigDoc {
     }
 
     /// `source` edited to hold `rendered`'s content, when that edit is valid and
-    /// reads back as exactly `rendered`; otherwise `None`, and the caller writes
-    /// `rendered` itself.
+    /// reads back as exactly `rendered`; otherwise `None`, so the caller refuses
+    /// to overwrite the file and strip its comments.
     fn merged(source: &str, rendered: &str) -> Option<String> {
         let merged = super::merge::merge_into(source, rendered)?;
         Config::parse(&merged).ok()?;

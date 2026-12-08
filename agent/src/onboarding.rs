@@ -619,7 +619,12 @@ fn arrange_and_start(ui: &mut Ui, launch_at_login: bool) {
 
 fn placed_by_rule(ui: &Ui, bundle_id: &str, place: Place) -> bool {
     ui.doc.rules().iter().any(|rule| {
-        rule.app_wide() && rule.bundle_id.as_deref() == Some(bundle_id) && rule.place == place
+        rule.app_wide()
+            && rule
+                .bundle_id
+                .as_deref()
+                .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+            && rule.place == place
     })
 }
 

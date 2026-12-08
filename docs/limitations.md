@@ -13,9 +13,10 @@ Spaceman is an experimental public preview rather than a broadly qualified relea
   defers ambiguous transitions rather than guessing.
 - Multi-window apps whose windows lack titles (or reopen with identical titles and frames) fall back
   to creation-order matching during placement recall and may swap positions.
-- Rules support ordered `float`, `pin`, `tile`, `route`, and `ignore` actions with exact
-  `bundle_id`/`title` and case-insensitive `title_contains` matching, plus workspace `monitor` and
-  `launch` settings; regex title matching and orthogonal app-space schemas are intentionally omitted.
+- Rules support ordered `float`, `pin`, `tile`, `route`, and `ignore` actions with ASCII
+  case-insensitive `bundle_id`, exact `title`, and case-insensitive `title_contains` matching,
+  plus workspace `monitor` and `launch` settings; regex title matching and orthogonal app-space
+  schemas are intentionally omitted.
 - Rule, workspace, shortcut, gap, and `[settings]` edits reload live, while newly referenced named
   workspace letters (`A`–`Z`) register built-in global shortcuts on the next app start, and
   `spaceman ctl restart` exits after restoring windows without relaunching on its own.

@@ -6,7 +6,7 @@ struct MoveRollback<'a> {
     moved_floating_originals: &'a [(crate::PhysicalWindowId, crate::Rect)],
     parked_displaced: Vec<crate::PhysicalWindowId>,
     revealed_source: &'a [crate::PhysicalWindowId],
-    source_incoming_originals: &'a HashMap<crate::PhysicalWindowId, crate::Rect>,
+    source_incoming_originals: &'a HashMap<crate::PhysicalWindowId, ParkRecord>,
     source_output: crate::Rect,
     outputs: &'a macos::DisplayOutputs,
 }
@@ -100,9 +100,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .iter()
             .filter_map(|window| {
                 self.parked
-                    .get(window)
-                    .copied()
-                    .map(|frame| (window.clone(), frame))
+                    .record(window)
+                    .cloned()
+                    .map(|record| (window.clone(), record))
             })
             .collect();
         let mut displaced_outgoing = displaced
@@ -154,7 +154,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if !self.parked.contains_key(window) {
                 continue;
             }
-            match self.restore_window(window) {
+            match self.restore_incoming_window(window, &outputs) {
                 macos::ApplyOutcome::Applied => {
                     restored_source.push(window.clone());
                 }
@@ -196,7 +196,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             }
         }
-        if !self.wait_for_reveal(&source_incoming, cancelled) {
+        if !self.wait_for_reveal(&source_incoming, &outputs, cancelled) {
             let pending: Vec<_> = restored_source
                 .iter()
                 .filter(|w| self.parked.contains_key(w))
@@ -471,7 +471,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let _: bool = self.record_recovery(window, relocated);
                 self.parked.move_summon(window, relocated);
             }
-            let outcome = self.restore_window(window);
+            let outcome = self.restore_incoming_window(window, &outputs);
             if !self.backend.confirms_set_aside(window)
                 && (matches!(outcome, macos::ApplyOutcome::Applied)
                     || (matches!(outcome, macos::ApplyOutcome::Unavailable)
@@ -718,10 +718,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         for window in state.revealed_source {
-            if let Some(&original) = state.source_incoming_originals.get(window)
-                && !self.mark_parked(window.clone(), original)
+            if let Some(original) = state.source_incoming_originals.get(window)
+                && !self.reinstate_parked(window.clone(), original)
             {
-                log_event!("rollback mark_parked failed for {:?}", window);
+                log_event!("rollback reinstate_parked failed for {:?}", window);
             }
             let outcome =
                 self.park_window_without_dialog_capture(window, state.source_output, state.outputs);

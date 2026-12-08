@@ -43,6 +43,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(in crate::app) fn restore_incoming(
         &mut self,
         incoming: &[crate::PhysicalWindowId],
+        outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> Batch {
         let mut batch = Batch::default();
@@ -55,7 +56,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let Some(record) = self.parked.record(window).cloned() else {
                 continue;
             };
-            let (outcome, refuted) = match self.recovery_target(window) {
+            let (outcome, refuted) = match self.incoming_recovery_target(window, outputs) {
                 Some(target) => self.write_recovery_frame_noting_refuted(window, target),
                 None => (macos::ApplyOutcome::Applied, false),
             };
@@ -81,7 +82,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
         }
         if batch.stopped.is_none() {
-            removed.extend(self.confirm_restored(&batch.done));
+            removed.extend(self.confirm_restored(&batch.done, outputs));
         }
         self.persist_removals_or_rollback(removed);
         batch
@@ -92,6 +93,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     fn confirm_restored(
         &mut self,
         windows: &[crate::PhysicalWindowId],
+        outputs: &macos::DisplayOutputs,
     ) -> Vec<(crate::PhysicalWindowId, ParkRecord)> {
         let pending: Vec<_> = windows
             .iter()
@@ -102,7 +104,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return Vec::new();
         }
         let frames = self.reveal_frames(&pending);
-        self.confirm_restored_from_frames(&pending, frames.as_ref(), true)
+        self.confirm_restored_from_frames(&pending, frames.as_ref(), outputs, true)
     }
 
     /// Park `outgoing` (back to front) for a switch: read every window, make
@@ -216,17 +218,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         parked_outgoing: Vec<crate::PhysicalWindowId>,
         revealed: &[crate::PhysicalWindowId],
-        incoming_originals: &HashMap<crate::PhysicalWindowId, crate::Rect>,
+        incoming_originals: &HashMap<crate::PhysicalWindowId, ParkRecord>,
         output: crate::Rect,
         outputs: &macos::DisplayOutputs,
     ) {
         self.guard_reported_focus();
         let _: usize = self.restore_windows(parked_outgoing);
         for window in revealed {
-            if let Some(&original) = incoming_originals.get(window)
-                && !self.mark_parked(window.clone(), original)
+            if let Some(original) = incoming_originals.get(window)
+                && !self.reinstate_parked(window.clone(), original)
             {
-                log_event!("rollback mark_parked failed for {:?}", window);
+                log_event!("rollback reinstate_parked failed for {:?}", window);
             }
             // A pending restore may land after rollback. Supersede that write
             // even when its recovery entry has not yet been retired.

@@ -173,9 +173,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .iter()
             .filter_map(|window| {
                 self.parked
-                    .get(window)
-                    .copied()
-                    .map(|frame| (window.clone(), frame))
+                    .record(window)
+                    .cloned()
+                    .map(|record| (window.clone(), record))
             })
             .collect();
         // Capture departing child dialogs before revealing incoming windows so a failed
@@ -184,7 +184,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let departing_dialogs =
             self.capture_departing_app_dialogs(&outgoing, output, Some(previous), &outputs);
         // One window-server read and one persist for every restore (#628).
-        let reveal = self.restore_incoming(&incoming, cancelled);
+        let reveal = self.restore_incoming(&incoming, &outputs, cancelled);
         for window in &reveal.gone {
             self.forget_window(workspace, window);
         }
@@ -214,7 +214,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 );
             }
         }
-        if !self.wait_for_reveal(&incoming, cancelled) {
+        if !self.wait_for_reveal(&incoming, &outputs, cancelled) {
             let pending: Vec<_> = incoming
                 .iter()
                 .filter(|w| self.parked.contains_key(w))
@@ -494,6 +494,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     pub(super) fn wait_for_reveal(
         &mut self,
         incoming: &[crate::PhysicalWindowId],
+        outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
     ) -> bool {
         let started = self.backend.now();
@@ -520,14 +521,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.backend.pause(REVEAL_POLL_INTERVAL);
                 continue;
             };
-            let mut removed = self.confirm_restored_from_frames(&pending, Some(&frames), false);
+            let mut removed =
+                self.confirm_restored_from_frames(&pending, Some(&frames), outputs, false);
             let now = self.backend.now();
             if now.saturating_duration_since(last_rewrite) >= REVEAL_REWRITE_INTERVAL {
                 last_rewrite = now;
                 for window in &pending {
                     let (Some(record), Some(target)) = (
                         self.parked.record(window).cloned(),
-                        self.recovery_target(window),
+                        self.incoming_recovery_target(window, outputs),
                     ) else {
                         continue;
                     };

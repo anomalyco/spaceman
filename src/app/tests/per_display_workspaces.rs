@@ -2,6 +2,8 @@
 //! on each connected display, scoped switching/moving/routing, HUD/menu display, cross-display
 //! workspace moves (`⌥⇧Tab`), and clean recovery on secondary display disconnect.
 
+mod rehome;
+
 use super::*;
 
 fn sec_ws(n: u8) -> WorkspaceId {

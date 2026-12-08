@@ -451,7 +451,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         let _: bool = self.record_recovery(&window, relocated);
                     }
                 }
-                let outcome = self.restore_window(&window);
+                let outcome = self.restore_incoming_window(&window, &outputs);
                 if !self.backend.confirms_set_aside(&window)
                     && (matches!(outcome, macos::ApplyOutcome::Applied)
                         || (matches!(outcome, macos::ApplyOutcome::Unavailable)

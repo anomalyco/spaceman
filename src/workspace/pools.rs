@@ -252,8 +252,23 @@ impl Workspaces {
             .retain_previous(|_, ws| ws.pool() != Some(pool));
     }
 
+    fn promote_rehomed_intent(
+        &mut self,
+        target: WorkspaceId,
+        monocle: bool,
+        last_focused: Option<crate::SlotId>,
+    ) {
+        if monocle {
+            self.set_deck(target, DeckMode::Monocle);
+        }
+        if let Some(slot) = last_focused.filter(|slot| self.has_slot(target, *slot)) {
+            self.last_focused[target.index()] = Some(slot);
+        }
+    }
+
     /// Moves every slot and float from `pool`'s `1..=10` into Main's `1..=10`, returning every
-    /// window moved alongside `(source, target)`.
+    /// window moved alongside `(source, target)`. When a Main destination starts empty, it
+    /// inherits the rehomed workspace's `DeckMode::Monocle` and `last_focused` active-tile intent.
     pub(crate) fn rehome_pool_to_main(
         &mut self,
         pool: usize,
@@ -270,6 +285,9 @@ impl Workspaces {
             ) else {
                 continue;
             };
+            let target_was_empty = self.engine(target).model().workspace.slots.is_empty();
+            let source_monocle = self.decks[source.index()].is_monocle();
+            let source_last_focused = self.last_focused[source.index()];
             let slots = self
                 .engine_mut(source)
                 .take_all_slots(mode, crate::Rect::default());
@@ -278,6 +296,9 @@ impl Workspaces {
                 self.engine_mut(target)
                     .insert_slot_with(slot, mode, crate::Rect::default(), None);
                 moved.push((window, source, target));
+            }
+            if target_was_empty {
+                self.promote_rehomed_intent(target, source_monocle, source_last_focused);
             }
             for window in self.rehome_residency(source, target) {
                 moved.push((window, source, target));
@@ -404,12 +425,18 @@ impl Workspaces {
                     .enumerate()
                 {
                     let target = WorkspaceId::from_index(index);
+                    let target_was_empty = self.engine(target).model().workspace.slots.is_empty();
                     for saved in saved {
                         let mut slot = saved.slot();
                         if let crate::BindingState::Unresolved { since, .. } = &mut slot.binding {
                             *since = 0;
                         }
                         self.engine_mut(target).insert_slot(slot);
+                    }
+                    if target_was_empty {
+                        let monocle = pool.fullscreen_layout.get(index).copied().unwrap_or(false);
+                        let last_focused = pool.last_focused.get(index).copied().flatten();
+                        self.promote_rehomed_intent(target, monocle, last_focused);
                     }
                 }
                 for (window, workspace) in pool.floating {

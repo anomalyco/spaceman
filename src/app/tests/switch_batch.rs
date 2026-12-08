@@ -278,7 +278,7 @@ fn incoming_windows_that_have_not_arrived_keep_their_records_until_they_do() {
         .cloned()
         .collect();
 
-    let batch = runtime.restore_incoming(&incoming, &AtomicBool::new(false));
+    let batch = runtime.restore_incoming(&incoming, &outputs(), &AtomicBool::new(false));
 
     assert_eq!(batch.done, incoming);
     assert!(batch.stopped.is_none());
@@ -406,4 +406,317 @@ fn an_unreachable_parked_tile_still_rolls_its_switch_back() {
     assert_eq!(runtime.workspaces.workspace_of(&stuck), Some(target()));
     assert_eq!(runtime.parked.get(&stuck), Some(&normal));
     assert_eq!(runtime.backend.persisted.get(&stuck), Some(&normal));
+}
+
+#[test]
+fn parked_float_from_disconnected_display_restores_onto_workspaces_replacement_display() {
+    let all = three_outputs();
+    let displays = all.displays();
+    let original = frame(displays[1].frame.x + 100);
+    let floated = window(61);
+    for same_coords in [false, true] {
+        let backend = FakeBackend {
+            frames: HashMap::from([(floated.clone(), original)]),
+            observation: Some(observation(&floated, original)),
+            focused: Some(floated.clone()),
+            frontmost: Some(floated.app.clone()),
+            ..FakeBackend::default()
+        };
+        let mut rt = runtime(backend);
+        for action in [
+            WorkerAction::Retile,
+            WorkerAction::ToggleFloat,
+            WorkerAction::SelectWorkspace(WorkspaceId::new(7).unwrap()),
+        ] {
+            rt.backend.frames.insert(floated.clone(), original);
+            let Some(WorkerResult::Status { result, .. }) = rt.execute(
+                WorkerCommand::Action(action, all.clone()),
+                &AtomicBool::new(false),
+            ) else {
+                panic!("missing worker status");
+            };
+            assert_eq!(result.unwrap().failed, 0);
+        }
+        assert_eq!(
+            rt.workspaces.floating_workspace_of(&floated),
+            Some(WorkspaceId::SIX)
+        );
+        assert!(rt.parked.contains_key(&floated));
+
+        // Replace secondary display (displays[1]) with displays[2] (either offset or same coords).
+        let mut replacement = displays[2].clone();
+        if same_coords {
+            replacement.frame = displays[1].frame;
+        }
+        let replacement_frame = replacement.frame;
+        let connected = macos::DisplayOutputs::new(vec![displays[0].clone(), replacement]).unwrap();
+
+        let Some(WorkerResult::Status { result, .. }) = rt.execute(
+            WorkerCommand::Action(WorkerAction::SelectWorkspace(WorkspaceId::SIX), connected),
+            &AtomicBool::new(false),
+        ) else {
+            panic!("missing worker status");
+        };
+        assert_eq!(result.unwrap().failed, 0);
+        assert!(
+            !rt.parked.contains_key(&floated),
+            "same_coords={same_coords}: park record should retire after confirming arrival"
+        );
+        let restored = rt.backend.frames[&floated];
+        assert!(
+            replacement_frame.contains_center(restored),
+            "same_coords={same_coords}: expected float on replacement secondary {replacement_frame:?}, got {restored:?}"
+        );
+    }
+}
+
+#[test]
+fn oversized_parked_float_restores_and_confirms_on_narrow_replacement_secondary() {
+    let all = three_outputs();
+    let displays = all.displays();
+    let original = crate::Rect {
+        x: displays[1].frame.x + 50,
+        y: 100,
+        width: 1800,
+        height: 600,
+    };
+    let floated = window(62);
+    let backend = FakeBackend {
+        frames: HashMap::from([(floated.clone(), original)]),
+        observation: Some(observation(&floated, original)),
+        focused: Some(floated.clone()),
+        frontmost: Some(floated.app.clone()),
+        ..FakeBackend::default()
+    };
+    let mut rt = runtime(backend);
+    for action in [
+        WorkerAction::Retile,
+        WorkerAction::ToggleFloat,
+        WorkerAction::SelectWorkspace(WorkspaceId::new(7).unwrap()),
+    ] {
+        rt.backend.frames.insert(floated.clone(), original);
+        let Some(WorkerResult::Status { result, .. }) = rt.execute(
+            WorkerCommand::Action(action, all.clone()),
+            &AtomicBool::new(false),
+        ) else {
+            panic!("missing worker status");
+        };
+        assert_eq!(result.unwrap().failed, 0);
+    }
+    let parked_before = rt.parked.record(&floated).cloned().unwrap();
+    assert_eq!(parked_before.original, original);
+    assert_eq!(
+        parked_before.original_display.as_deref(),
+        Some(displays[1].id.as_str())
+    );
+
+    // Replace secondary with an 800px-wide display so the 1800px float's center lies outside it.
+    let mut narrow = displays[2].clone();
+    narrow.frame = crate::Rect {
+        x: displays[0].frame.width,
+        y: 0,
+        width: 800,
+        height: 900,
+    };
+    let expected = crate::Rect {
+        x: narrow.frame.x,
+        y: 100,
+        width: 1800,
+        height: 600,
+    };
+    assert!(!narrow.frame.contains_center(expected));
+    assert!(!displays[0].frame.contains_center(expected));
+    let connected = macos::DisplayOutputs::new(vec![displays[0].clone(), narrow.clone()]).unwrap();
+    rt.note_outputs(&connected);
+
+    // While unconfirmed, incoming_recovery_target must NOT mutate parked or write to disk.
+    let parked_pos = rt.backend.frames[&floated];
+    rt.backend.server_frames.insert(floated.clone(), parked_pos);
+    rt.backend.frozen_server_frames = true;
+    rt.backend.calls.clear();
+
+    let batch = rt.restore_incoming(
+        std::slice::from_ref(&floated),
+        &connected,
+        &AtomicBool::new(false),
+    );
+    assert!(batch.stopped.is_none());
+    assert_eq!(rt.backend.frames[&floated], expected);
+    assert_eq!(rt.parked.record(&floated).unwrap().original, original);
+    assert_eq!(
+        rt.parked.record(&floated).unwrap().original_display,
+        parked_before.original_display
+    );
+    assert_eq!(persists(&rt), 0);
+
+    // Once the window server shows the clamped frame, wait_for_reveal confirms it in one persist.
+    rt.backend.server_frames.insert(floated.clone(), expected);
+    assert!(rt.wait_for_reveal(
+        std::slice::from_ref(&floated),
+        &connected,
+        &AtomicBool::new(false),
+    ));
+    assert!(!rt.parked.contains_key(&floated));
+    assert_eq!(persists(&rt), 1);
+
+    // Re-parking and switching back while still on the narrow connected secondary keeps it anchored.
+    rt.parked
+        .insert(floated.clone(), expected, Some(narrow.id.clone()));
+    assert_eq!(
+        rt.incoming_recovery_target(&floated, &connected),
+        Some(expected)
+    );
+}
+
+#[test]
+fn post_restart_parked_float_restores_to_secondary_without_mutating_parked() {
+    let connected = outputs();
+    let secondary = connected.secondary().unwrap().frame;
+    let floated = window(63);
+    // Recorded on a now-disconnected display; loaded from disk so original_display is None.
+    let original = crate::Rect {
+        x: 4200,
+        y: 120,
+        width: 400,
+        height: 300,
+    };
+    let parked_pos = main_parked_frame(original);
+    let mut backend = FakeBackend {
+        frames: HashMap::from([(floated.clone(), parked_pos)]),
+        ..FakeBackend::default()
+    };
+    backend.server_frames.insert(floated.clone(), parked_pos);
+    backend.frozen_server_frames = true;
+
+    let mut rt = runtime_with_parked(backend, HashMap::from([(floated.clone(), original)]));
+    rt.note_outputs(&connected);
+    rt.workspaces
+        .own_floating(floated.clone(), WorkspaceId::SIX);
+    assert_eq!(rt.parked.record(&floated).unwrap().original_display, None);
+    rt.backend.calls.clear();
+
+    let batch = rt.restore_incoming(
+        std::slice::from_ref(&floated),
+        &connected,
+        &AtomicBool::new(false),
+    );
+    assert!(batch.stopped.is_none());
+    let written = rt.backend.frames[&floated];
+    assert!(
+        secondary.contains_center(written),
+        "expected float clamped onto secondary {secondary:?}, got {written:?}"
+    );
+    // Park record and #406 recovery_target stay untouched before confirmation, with zero disk writes.
+    assert_eq!(rt.parked.record(&floated).unwrap().original, original);
+    assert_eq!(rt.parked.record(&floated).unwrap().original_display, None);
+    assert_eq!(persists(&rt), 0);
+    assert!(
+        connected
+            .main()
+            .frame
+            .contains_center(rt.recovery_target(&floated).unwrap())
+    );
+
+    // Arrival confirms against the same pure target and retires in one persist.
+    rt.backend.server_frames.insert(floated.clone(), written);
+    assert!(rt.wait_for_reveal(
+        std::slice::from_ref(&floated),
+        &connected,
+        &AtomicBool::new(false),
+    ));
+    assert!(!rt.parked.contains_key(&floated));
+    assert_eq!(persists(&rt), 1);
+}
+
+#[test]
+fn rollback_switch_preserves_original_display_across_same_coords_replacement() {
+    let all = three_outputs();
+    let displays = all.displays();
+    let main = displays[0].clone();
+    let old_secondary = displays[1].clone();
+    let mut replacement = displays[2].clone();
+    replacement.frame = old_secondary.frame;
+    let connected = macos::DisplayOutputs::new(vec![main.clone(), replacement.clone()]).unwrap();
+
+    let original = crate::Rect {
+        x: old_secondary.frame.x + 120,
+        y: 120,
+        width: 400,
+        height: 300,
+    };
+    let outgoing = window(64);
+    let floated = window(65);
+    let parked_pos = main_parked_frame(original);
+    let mut backend = FakeBackend {
+        frames: HashMap::from([(outgoing.clone(), frame(40)), (floated.clone(), parked_pos)]),
+        ..FakeBackend::default()
+    };
+    backend.refuses_parking.insert(outgoing.clone());
+
+    let mut rt = runtime(backend);
+    rt.note_outputs(&all);
+    bind(&mut rt, WorkspaceId::ONE, &outgoing);
+    rt.workspaces.own_floating(floated.clone(), target());
+    rt.parked
+        .insert(floated.clone(), original, Some(old_secondary.id.clone()));
+    rt.persist_parked().unwrap();
+
+    // Unplug old_secondary and plug in replacement at the exact same coordinates.
+    rt.note_outputs(&connected);
+    rt.backend.calls.clear();
+
+    let cancelled = AtomicBool::new(false);
+    let Err(error) = rt.switch(target(), connected.clone(), &cancelled) else {
+        panic!("switch should roll back when outgoing parking fails");
+    };
+    assert!(error.contains("could not be parked"), "{error}");
+    assert_eq!(
+        rt.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::ONE)
+    );
+
+    // Reveal was confirmed onto main before outgoing park failed and rolled back.
+    assert!(
+        rt.backend.calls.iter().any(|call| matches!(
+            call,
+            BackendCall::SetPosition(w, rect) if w == &floated && main.frame.contains_center(*rect)
+        )),
+        "expected float reveal to land on main before rollback"
+    );
+
+    // Reinstated record preserves the disconnected display id and fresh parked phase.
+    let record = rt.parked.record(&floated).unwrap();
+    assert_eq!(record.original, original);
+    assert_eq!(
+        record.original_display.as_deref(),
+        Some(old_secondary.id.as_str())
+    );
+    assert!(!rt.parked.is_restoring(&floated));
+    assert_eq!(rt.parked.reparks(&floated), 0);
+    assert_eq!(rt.backend.persisted.get(&floated), Some(&original));
+
+    // Pause/quit (#406) and retry switch both target main, not the replacement display.
+    let pause_target = rt.recovery_target(&floated).unwrap();
+    assert!(
+        main.frame.contains_center(pause_target),
+        "expected #406 recovery_target on main {:?}, got {pause_target:?}",
+        main.frame
+    );
+    let retry_target = rt.incoming_recovery_target(&floated, &connected).unwrap();
+    assert!(
+        main.frame.contains_center(retry_target),
+        "expected retry incoming_recovery_target on main {:?}, got {retry_target:?}",
+        main.frame
+    );
+
+    // Once outgoing can park, retrying the switch places the float on main.
+    rt.backend.refuses_parking.remove(&outgoing);
+    rt.switch(target(), connected, &cancelled).unwrap();
+    assert!(!rt.parked.contains_key(&floated));
+    let restored = rt.backend.frames[&floated];
+    assert!(
+        main.frame.contains_center(restored),
+        "expected retried switch to restore float onto main {:?}, got {restored:?}",
+        main.frame
+    );
 }

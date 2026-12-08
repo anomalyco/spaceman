@@ -549,20 +549,68 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         crate::geometry::onto_displays(frame, &displays, outputs.main().frame)
     }
 
+    /// Whether `record`'s recorded display is no longer connected. A record
+    /// loaded from disk (`original_display == None`, e.g. after an app or
+    /// updater restart) counts as gone when no connected display contains its
+    /// center.
+    fn original_display_gone(
+        record: &super::parking::ParkRecord,
+        outputs: &macos::DisplayOutputs,
+    ) -> bool {
+        match record.original_display.as_deref() {
+            Some(id) => outputs.displays().iter().all(|display| display.id != id),
+            None => outputs
+                .frames()
+                .all(|display| !display.contains_center(record.original)),
+        }
+    }
+
+    fn recovery_target_with(
+        &self,
+        window: &crate::PhysicalWindowId,
+        outputs: Option<&macos::DisplayOutputs>,
+        fallback: impl FnOnce(&macos::DisplayOutputs) -> crate::Rect,
+    ) -> Option<crate::Rect> {
+        let record = self.parked.record(window)?;
+        let Some(outputs) = outputs else {
+            return Some(record.original);
+        };
+        let fallback = fallback(outputs);
+        Some(if Self::original_display_gone(record, outputs) {
+            crate::geometry::onto_displays(record.original, &[], fallback)
+        } else {
+            let displays: Vec<_> = outputs.frames().collect();
+            crate::geometry::onto_displays(record.original, &displays, fallback)
+        })
+    }
+
     /// Where a parked window is restored. When the display its recovery frame
     /// was recorded on is unplugged it goes to the main display, even if
     /// another display now covers the old position (#406).
     pub(super) fn recovery_target(&self, window: &crate::PhysicalWindowId) -> Option<crate::Rect> {
-        let record = self.parked.record(window)?;
-        let outputs = self.displays.known.as_ref();
-        let display_gone = record.original_display.as_ref().is_some_and(|id| {
-            outputs.is_some_and(|outputs| outputs.displays().iter().all(|d| &d.id != id))
-        });
-        Some(match outputs {
-            Some(outputs) if display_gone => {
-                crate::geometry::onto_displays(record.original, &[], outputs.main().frame)
-            }
-            _ => self.restore_target(record.original),
+        self.recovery_target_with(window, self.displays.known.as_ref(), |outputs| {
+            outputs.main().frame
+        })
+    }
+
+    /// Pure recovery target for a parked window entering a live workspace.
+    ///
+    /// When a parked float's recorded display is unplugged (or absent after
+    /// restart and off every connected display), or when an oversized float's
+    /// center lies outside every connected display, clamps onto its owning
+    /// workspace's current display (`output_for`) without mutating `self.parked`
+    /// or breaking #628 batching. Pause/quit (`restore_all`), unowned, and
+    /// scratchpad recovery keep [`Self::recovery_target`] (#406).
+    pub(super) fn incoming_recovery_target(
+        &self,
+        window: &crate::PhysicalWindowId,
+        outputs: &macos::DisplayOutputs,
+    ) -> Option<crate::Rect> {
+        self.recovery_target_with(window, Some(outputs), |outputs| {
+            self.workspaces.floating_workspace_of(window).map_or_else(
+                || outputs.main().frame,
+                |owner| output_for(&self.workspaces, owner, outputs),
+            )
         })
     }
 

@@ -16,7 +16,12 @@ pub(super) fn spawn_worker(
         let mut config_stamp = crate::config::modified();
         let restore_on_start = workspace_state.is_none();
         let mut runtime = objc2::rc::autoreleasepool(|_| {
-            let mut runtime = WorkspaceRuntime::new(scope, parked, config, workspace_state);
+            let mut runtime = Box::new(WorkspaceRuntime::new(
+                scope,
+                parked,
+                config,
+                workspace_state,
+            ));
             runtime.restore_window_memory(load_window_memory());
             runtime.journal_start(!restore_on_start);
             if let Some(outputs) = initial_outputs {

@@ -287,6 +287,13 @@ struct RawWorkspace {
     launch: Option<String>,
 }
 
+/// Whether two macOS bundle identifiers match (ASCII case-insensitively, as
+/// Launch Services compares them).
+#[must_use]
+pub fn same_bundle_id(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
 /// Checks that `bundle_id` is a safe reverse-DNS macOS bundle identifier.
 pub fn validate_bundle_id(bundle_id: &str) -> Result<(), String> {
     if bundle_id.trim().is_empty() {
@@ -561,16 +568,6 @@ impl Config {
         })
     }
 
-    /// How `window` is handled: the first matching user rule, else the built-in default
-    /// ([`crate::defaults`]), else managed.
-    #[must_use]
-    pub fn disposition(&self, bundle_id: &str, window: &ObservedWindow) -> WindowDisposition {
-        self.matching_rule(bundle_id, window).map_or_else(
-            || crate::defaults::disposition(bundle_id),
-            |rule| rule.action,
-        )
-    }
-
     /// What the rules and built-in defaults say about `window`: the first matching user rule
     /// over the built-in default. Callers add the window's traits with
     /// [`DispositionPatch::over`].
@@ -599,21 +596,6 @@ impl Config {
         self.matching_rule(bundle_id, window).is_some_and(|rule| {
             matches!(rule.action, WindowDisposition::Route(_)) && rule.matcher.matches_titles()
         })
-    }
-
-    #[must_use]
-    pub fn has_bundle_route(&self, bundle_id: &str) -> bool {
-        self.rules
-            .iter()
-            .find(|rule| {
-                !rule.matcher.matches_titles()
-                    && rule
-                        .matcher
-                        .bundle_id
-                        .as_deref()
-                        .is_some_and(|value| value == bundle_id)
-            })
-            .is_some_and(|rule| matches!(rule.action, WindowDisposition::Route(_)))
     }
 
     pub fn configure_workspaces(&self, workspaces: &mut Workspaces) {
@@ -732,7 +714,7 @@ impl WindowMatcher {
     ) -> bool {
         self.bundle_id
             .as_deref()
-            .is_none_or(|value| value == bundle_id)
+            .is_none_or(|value| same_bundle_id(value, bundle_id))
             && self
                 .title
                 .as_deref()

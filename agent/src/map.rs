@@ -525,7 +525,10 @@ impl MapView<'_> {
                     &app.name,
                     METRICS.icon,
                 );
-                let label = if ruled.contains(&bundle_id) {
+                let label = if ruled
+                    .iter()
+                    .any(|id| spaceman::config::same_bundle_id(id, &bundle_id))
+                {
                     format!("{}…", app.name)
                 } else {
                     app.name.clone()
