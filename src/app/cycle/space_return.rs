@@ -14,9 +14,9 @@
 //! first and any newly arrived windows are placed through normal tiling rules
 //! (#878); if any saved window closed, moved to another Space, floated, or
 //! joined another workspace, the snapshot is discarded and ordinary tiling runs.
-//! A tile moved in Mission Control onto the desktop being switched to, before
-//! the departing desktop retiled, is dropped from the save as if it had closed
-//! so the remaining tiles keep their order on return (#887).
+//! A tile moved in Mission Control onto the arriving desktop before the source
+//! retiled (#887), or a minority of saved tiles open on another desktop (#932),
+//! is dropped from the save as if closed so the rest keep their order.
 //!
 //! A cycle that runs mid-swipe, before the swipe's hold starts, can see the
 //! returning windows beside the departing desktop's still-visible tiles. It
@@ -38,6 +38,7 @@
 //! at most [`PRE_REPORT_HOLD`] (#862).
 
 mod departure;
+mod moved_away;
 
 use super::*;
 use crate::runtime::EngineSpaceSnapshot;
@@ -629,6 +630,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .extend(matching);
             return Ok(None);
         }
+        if slide_settled {
+            self.split_moved_here(
+                resolved,
+                &mut matching,
+                &observed_here,
+                onscreen_frames,
+                settings,
+            );
+            if matching.is_empty() {
+                self.clear_non_matching_return_state(
+                    &key,
+                    resolved.screen,
+                    onscreen_frames,
+                    &currently_bound,
+                    now,
+                );
+                return Ok(None);
+            }
+        }
         let Ok([mut snapshot]) = <[DepartedSpaceSnapshot; 1]>::try_from(matching) else {
             self.clear_non_matching_return_state(
                 &key,
@@ -650,8 +670,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         && onscreen_frames
                             .is_some_and(|onscreen| !onscreen.contains_key(&existing.window_id))))
         });
-        let all_saved_returned = snapshot.windows.is_subset(&observed_here);
         let return_settled = slide_settled || snapshot.return_seen_active(now);
+        if return_settled && no_slot_conflict {
+            snapshot.trim_moved_away(resolved, &observed_here, onscreen_frames, settings);
+        }
+        let all_saved_returned = snapshot.windows.is_subset(&observed_here);
         if !return_settled && all_saved_returned && no_slot_conflict {
             // Every saved window came back before macOS reported the Space
             // change (a Control+arrow return): keep the layout for the pass
