@@ -62,7 +62,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             }
         }
-        let status = match self.switch_with(
+        let mut status = match self.switch_with(
             workspace,
             outputs.clone(),
             cancelled,
@@ -76,16 +76,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return Err(error);
             }
         };
+        let had_choice = self.focus.empty_choice().is_some();
         self.note_workspace_choice(workspace, &outputs, prior);
-        if let Some(bundle_id) = launch_bundle {
-            self.activate_or_launch_for_workspace(
+        let mut refresh_menu = self.focus.empty_choice().is_some() != had_choice;
+        if let Some(bundle_id) = launch_bundle
+            && self.activate_or_launch_for_workspace(
                 workspace,
                 &bundle_id,
                 was_focused_on_workspace,
                 focus_before.as_ref(),
                 origin,
                 &outputs,
-            )?;
+            )?
+        {
+            refresh_menu = true;
+        }
+        if refresh_menu {
+            let visible = self.visible_workspaces(&outputs);
+            status.menu = self.workspace_menu(&visible, &outputs).into_boxed_slice();
         }
         Ok(status)
     }
@@ -98,7 +106,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         focus_before: Option<&crate::PhysicalWindowId>,
         origin: CommandOrigin,
         outputs: &macos::DisplayOutputs,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut server_frames: CachedServerFrames = None;
         let live_on_workspace =
             self.live_bundle_windows_on(workspace, bundle_id, false, &mut server_frames);
@@ -111,14 +119,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .as_ref()
                 .is_some_and(|window| live_on_workspace.contains(window))
             {
-                return Ok(());
+                return Ok(false);
             }
             if was_focused_on_workspace && current.as_ref() != focus_before {
                 // Repeat press stepped through the workspace's tiles; keep that step.
-                return Ok(());
+                return Ok(false);
             }
             let reported = self.backend.focused_window();
             if self.request_focus(&target, [reported]) {
+                if self.stays_on_screen(&target) {
+                    self.note_requested_shown_focus(&target, workspace, outputs);
+                }
                 self.workspaces.remember_focus(workspace, &target);
                 self.focus.settle_fullscreen(workspace);
                 let output = output_for(&self.workspaces, workspace, outputs);
@@ -130,12 +141,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     outputs,
                 );
                 self.persist_workspace_state_if_changed()?;
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if self.bundle_has_live_window(bundle_id, &mut server_frames) {
-            return Ok(());
+            return Ok(false);
         }
 
         let key = bundle_id.to_ascii_lowercase();
@@ -145,7 +157,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 && now.saturating_duration_since(pending.launched_at) < LAUNCH_DEBOUNCE
         }) {
             log_event!("switch launch debounced: {bundle_id} for workspace {workspace}");
-            return Ok(());
+            return Ok(false);
         }
         if self.backend.launch_application(bundle_id) {
             log_event!("switch launch: {bundle_id} for workspace {workspace}");
@@ -158,7 +170,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 },
             );
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The workspace a recent `launch` switch armed for `bundle_id`'s arriving initial window.

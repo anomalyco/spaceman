@@ -289,7 +289,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.record_focused_workspace(origin_ws);
         }
         let _: super::super::commands::WorkspaceFocusOutcome =
-            self.focus_workspace_entry(workspace, &[], reported.clone(), frontmost, false);
+            self.focus_workspace_entry(workspace, &[], reported.clone(), frontmost, false, outputs);
         self.record_focused_workspace(workspace);
         self.note_directional_empty_choice(workspace, reported, origin, in_flight);
         self.follow_pointer_to(
@@ -353,6 +353,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.remember_fullscreen_focus(workspace, target)?;
         }
         if let Some(workspace) = self.workspaces.workspace_of_any(target) {
+            if self.stays_on_screen(target) {
+                self.note_requested_shown_focus(target, workspace, outputs);
+            }
             self.record_focused_workspace(workspace);
             let display = outputs.resolve(self.workspaces.assignment(workspace));
             let output = display.frame;

@@ -984,3 +984,13 @@ fn per_display_named_workspaces_boot_switch_restart_and_unplug_cleanly() {
     rt_sec.sync_display_pools(&outs);
     assert_eq!(visible_on_ext(&rt_sec), Some(pool1_ws1));
 }
+
+#[test]
+fn menu_number_shortcuts_bind_only_to_focused_display() {
+    let mut rt = runtime_with_config(FakeBackend::default(), per_display_config(""));
+    let menu = rt.status(0, &outputs()).menu;
+    assert!(menu[0].bind_number_shortcuts && !menu[1].bind_number_shortcuts);
+    rt.record_focused_workspace(sec_ws(1));
+    let menu = rt.status(0, &outputs()).menu;
+    assert!(!menu[0].bind_number_shortcuts && menu[1].bind_number_shortcuts);
+}

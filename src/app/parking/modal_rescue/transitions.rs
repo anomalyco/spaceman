@@ -203,6 +203,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.focus.end_request();
         self.clear_suppressed_focus();
+        self.focus.note_shown_focus(dialog.clone(), workspace);
         self.focus.settle_fullscreen(workspace);
         Some(super::super::commands::WorkspaceFocusOutcome::Focused(
             dialog,
@@ -389,7 +390,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             } else {
                 (reported_focused_before, frontmost_before)
             };
-            self.focus_workspace_entry(workspace, live_incoming, reported, frontmost, true)
+            self.focus_workspace_entry(workspace, live_incoming, reported, frontmost, true, outputs)
         })
     }
 

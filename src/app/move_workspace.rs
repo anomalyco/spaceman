@@ -504,6 +504,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             reported_focused,
             frontmost_before,
             false,
+            &outputs,
         );
         self.follow_pointer_for_workspace(
             super::commands::CommandOrigin::Explicit,

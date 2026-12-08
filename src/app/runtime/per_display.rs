@@ -436,7 +436,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             Err(error) => return Some(Err(error)),
         };
         status.failed += failed;
+        let had_choice = self.focus.empty_choice().is_some();
         self.note_workspace_choice(target_ws, &outputs, None);
+        if self.focus.empty_choice().is_some() != had_choice {
+            let visible = self.visible_workspaces(&outputs);
+            status.menu = self.workspace_menu(&visible, &outputs).into_boxed_slice();
+        }
         Some(Ok(status))
     }
 

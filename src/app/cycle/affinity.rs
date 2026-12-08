@@ -496,11 +496,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         self.note_placement(&window.id, PlacementSource::Active, empty_ws);
                         self.focus.set_empty_choice(None);
                         self.record_focused_workspace(empty_ws);
-                        if self.backend.focused_window().as_ref() != Some(&window.id) {
-                            let reported = self.backend.focused_window();
-                            let _: bool = self.request_focus(&window.id, [reported]);
+                        let affinity = float_home(self, empty_ws, None);
+                        let reported = self.backend.focused_window();
+                        if reported.as_ref() == Some(&window.id)
+                            || self.request_focus(&window.id, [reported])
+                        {
+                            self.focus.note_shown_focus(window.id.clone(), empty_ws);
                         }
-                        float_home(self, empty_ws, None)
+                        affinity
                     } else if let Some(resolved) = visible
                         .iter()
                         .find(|resolved| resolved.screen.contains_center(window.frame))

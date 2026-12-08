@@ -50,6 +50,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let now = self.backend.now();
         self.focus.request(now, target.clone(), left);
         self.note_mru_focus(target);
+        if !self.stays_on_screen(target)
+            && let Some(workspace) = self.workspaces.workspace_of_any(target)
+        {
+            self.focus.note_shown_focus(target.clone(), workspace);
+        }
         if let Some(workspace) = self.workspaces.workspace_of(target) {
             self.workspaces
                 .engine_mut(workspace)
@@ -152,9 +157,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         frontmost: Option<&AppInstanceId>,
         focus_workspace: WorkspaceId,
         visible: &[ResolvedWorkspace],
+        outputs: &macos::DisplayOutputs,
         server_snapshot: Option<&HashMap<u32, crate::Rect>>,
     ) -> bool {
-        let Some((previous, previous_workspace)) = self.previous_shown_focus() else {
+        let Some((previous, previous_workspace)) =
+            self.previous_shown_focus(frontmost, visible, outputs)
+        else {
             return false;
         };
         if previous_workspace == focus_workspace
@@ -185,7 +193,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             focused,
             focus_workspace
         );
+        let departed = focused
+            .is_none()
+            .then_some((previous.clone(), previous_workspace));
         self.guard_departure(focused.cloned(), frontmost.cloned());
+        if focused.is_some() {
+            self.focus.forget_shown_focus();
+        } else {
+            self.focus.clear_live_shown_focus();
+        }
         let candidates = self.shown_focus_candidates(previous_workspace);
         let mru_candidates: Vec<_> = self
             .focus
@@ -205,25 +221,88 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     *candidate != previous && !self.backend.confirms_set_aside(candidate)
                 })
             });
-        if let Some(target) = fallback {
-            let _: bool = self.request_focus(&target, [focused.cloned()]);
+        if let Some(target) = fallback
+            && self.request_focus(&target, [focused.cloned()])
+        {
+            self.note_requested_shown_focus(&target, previous_workspace, outputs);
+            if let Some(departed) = departed {
+                self.focus.set_guard_departed(departed);
+            }
         }
         true
     }
 
+    /// Records `window` as the live shown focus on the workspace currently
+    /// showing it (resolving pinned or parking-exempt windows by their live
+    /// frame first so a pin dragged onto another display records that
+    /// display's visible workspace).
+    pub(in crate::app) fn note_requested_shown_focus(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        fallback: WorkspaceId,
+        outputs: &macos::DisplayOutputs,
+    ) {
+        let workspace = if self.stays_on_screen(window) {
+            let visible = self.visible_workspaces(outputs);
+            self.visible_workspace_under(window, &visible).map_or_else(
+                || self.visible_workspace_for_display(fallback, &visible, outputs),
+                |resolved| resolved.workspace,
+            )
+        } else {
+            fallback
+        };
+        self.focus.note_shown_focus(window.clone(), workspace);
+    }
+
+    /// Maps `workspace` to the workspace currently visible on its display, or
+    /// returns `workspace` itself when it is already visible or its display shows none.
+    pub(in crate::app) fn visible_workspace_for_display(
+        &self,
+        workspace: WorkspaceId,
+        visible: &[ResolvedWorkspace],
+        outputs: &macos::DisplayOutputs,
+    ) -> WorkspaceId {
+        if visible
+            .iter()
+            .any(|resolved| resolved.workspace == workspace)
+        {
+            return workspace;
+        }
+        let display_id = &outputs.resolve(self.workspaces.assignment(workspace)).id;
+        visible
+            .iter()
+            .find(|resolved| resolved.display_id == *display_id)
+            .map_or(workspace, |resolved| resolved.workspace)
+    }
+
     /// The window focus left and the shown workspace it sat on: the last
     /// accepted focus, managed or not (#906), where the model still places it
-    /// if it does, else the history's newest window.
-    fn previous_shown_focus(&self) -> Option<(crate::PhysicalWindowId, WorkspaceId)> {
-        if let Some((window, workspace)) = self.focus.shown_focus() {
-            let workspace = self
-                .workspaces
+    /// when it follows a workspace (keeping the recorded shown workspace when
+    /// it stays on screen across switches, mapped to that display's currently
+    /// visible workspace if the display switched away while focus was held).
+    fn previous_shown_focus(
+        &self,
+        frontmost: Option<&AppInstanceId>,
+        visible: &[ResolvedWorkspace],
+        outputs: &macos::DisplayOutputs,
+    ) -> Option<(crate::PhysicalWindowId, WorkspaceId)> {
+        let matches_frontmost = |(window, _): &&(crate::PhysicalWindowId, WorkspaceId)| {
+            frontmost.is_none_or(|app| &window.app == app)
+        };
+        let (window, workspace) = self
+            .focus
+            .guard()
+            .and_then(|guard| guard.departed.as_ref())
+            .filter(matches_frontmost)
+            .or_else(|| self.focus.shown_focus().filter(matches_frontmost))?;
+        let workspace = if self.stays_on_screen(window) {
+            self.visible_workspace_for_display(*workspace, visible, outputs)
+        } else {
+            self.workspaces
                 .workspace_of_any(window)
-                .unwrap_or(*workspace);
-            return Some((window.clone(), workspace));
-        }
-        let entry = self.focus.mru().front()?;
-        Some((entry.window.clone(), entry.workspace))
+                .unwrap_or_else(|| self.visible_workspace_for_display(*workspace, visible, outputs))
+        };
+        Some((window.clone(), workspace))
     }
 
     /// Records an accepted focus on a shown workspace: the workspace focus
@@ -240,12 +319,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         server_snapshot: Option<&HashMap<u32, crate::Rect>>,
     ) {
         let Some(window) = window else {
+            if self.focus.in_flight(self.backend.now()).is_some() {
+                return;
+            }
             if self
                 .focus
                 .shown_focus()
                 .is_some_and(|(shown, _)| frontmost != Some(&shown.app))
             {
                 self.focus.forget_shown_focus();
+            } else {
+                self.focus.clear_live_shown_focus();
             }
             return;
         };
@@ -271,6 +355,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         };
         if let Some(workspace) = shown {
             self.focus.note_shown_focus(window.clone(), workspace);
+        } else if self
+            .focus
+            .shown_focus()
+            .is_some_and(|(prev, _)| prev != window)
+        {
+            self.focus.forget_shown_focus();
         }
     }
 
@@ -284,6 +374,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             window,
             app,
             modal_rescue_pending: false,
+            departed: None,
         });
     }
 

@@ -137,6 +137,7 @@ monitor = "main"
 #
 # [shortcuts]
 # defaults = true
+# modifier = "alt"
 # option_click_keep_visible = true
 #
 # [shortcuts.bindings]

@@ -120,6 +120,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 frontmost.as_ref(),
                 workspace,
                 &visible,
+                &outputs,
                 server_snapshot.as_ref(),
             )
         {
