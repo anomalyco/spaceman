@@ -804,4 +804,39 @@ fn any_held_mouse_button_counts_as_down() {
     }
 }
 
+#[test]
+fn held_modifiers_combines_hid_and_session_flags() {
+    use super::modifiers_from_flags;
+    use objc2_core_graphics::CGEventFlags;
+    let empty = CGEventFlags(0);
+    let none = crate::shortcuts::Modifiers {
+        command: false,
+        control: false,
+        option: false,
+        shift: false,
+    };
+    assert_eq!(modifiers_from_flags(empty, empty), none);
+
+    // Physical Option+Shift survives Option being stripped from CombinedSessionState (#930).
+    let hid = CGEventFlags::MaskAlternate | CGEventFlags::MaskShift;
+    let session = CGEventFlags::MaskShift;
+    assert_eq!(
+        modifiers_from_flags(hid, session),
+        crate::shortcuts::Modifiers {
+            option: true,
+            shift: true,
+            ..none
+        }
+    );
+
+    // Software-injected Command (Screen Sharing, Universal Control) still reads as held.
+    assert_eq!(
+        modifiers_from_flags(empty, CGEventFlags::MaskCommand),
+        crate::shortcuts::Modifiers {
+            command: true,
+            ..none
+        }
+    );
+}
+
 mod hover;

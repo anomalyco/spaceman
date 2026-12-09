@@ -63,6 +63,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSTextAttachment",
   "NSTouch",
   "NSView",
+  "NSWindow",
   "NSWorkspace",
 ] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = [
