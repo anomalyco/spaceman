@@ -33,6 +33,8 @@ pub(super) struct GhostStage {
     pub(super) slots: Vec<SlotId>,
     pub(super) layout: LayoutTree,
     pub(super) fit: Option<DisplayFit>,
+    pub(super) mode: LayoutMode,
+    pub(super) canvas: Rect,
 }
 
 impl Engine {
@@ -98,12 +100,33 @@ impl Engine {
         projected
     }
 
+    /// Commits an edited staged layout tree and re-projects the ghost-free `self.layout` using
+    /// the stage's recorded `(mode, canvas)`, keeping persisted state aligned with `sync_ghost_slots`.
+    pub(super) fn commit_ghost_stage_layout(&mut self, layout: LayoutTree) {
+        let Some((mode, canvas)) = self
+            .ghost_stage
+            .as_ref()
+            .map(|stage| (stage.mode, stage.canvas))
+        else {
+            return;
+        };
+        let real = self.retain_real_layout(&layout, mode, canvas);
+        if let Some(stage) = &mut self.ghost_stage {
+            stage.layout = layout;
+            stage.fit = None;
+        }
+        self.layout = real;
+        self.commit_layout();
+    }
+
     /// Prunes any removed real slots from `ghost_stage` when a tile leaves outside a cycle
     /// (`take_slot_with`, `take_all_slots`, `forget_app_with`).
     pub(super) fn prune_ghost_stage_real_slots(&mut self, mode: LayoutMode, canvas: Rect) {
         let Some(stage) = &mut self.ghost_stage else {
             return;
         };
+        stage.mode = mode;
+        stage.canvas = canvas;
         let mut desired: Vec<SlotId> = self
             .model
             .workspace
@@ -153,7 +176,11 @@ impl Engine {
             slots: Vec::new(),
             layout: self.layout.clone(),
             fit: None,
+            mode,
+            canvas,
         });
+        stage.mode = mode;
+        stage.canvas = canvas;
 
         let mut claimed_any = false;
         for &(ghost_id, real_id) in claims {

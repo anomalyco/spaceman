@@ -809,4 +809,24 @@ fn multi_app_workspace_launch_survives_monitor_edits_in_settings_doc() {
         ]
     );
     assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
+
+    // Dropping back to one app serializes as a plain TOML string; adding a second writes an array.
+    doc.set_launches(ws("3"), &["com.apple.Notes".to_owned()]);
+    assert!(
+        doc.source().contains(r#"launch = "com.apple.Notes""#),
+        "{}",
+        doc.source()
+    );
+    doc.set_launches(
+        ws("3"),
+        &["com.apple.Notes".to_owned(), "com.brave.Browser".to_owned()],
+    );
+    assert_eq!(
+        doc.launches(ws("3")),
+        vec!["com.apple.Notes".to_owned(), "com.brave.Browser".to_owned()]
+    );
+    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
+    doc.set_launches(ws("3"), &[]);
+    assert!(doc.launches(ws("3")).is_empty());
+    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
 }

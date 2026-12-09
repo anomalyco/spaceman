@@ -152,6 +152,27 @@ impl Ui {
             self.edit(move |doc| doc.set_launch(workspace, bundle_id.as_deref()));
         }
     }
+
+    /// Toggles `bundle_id` in `workspace`'s ordered launch list so selecting or unchecking an app
+    /// in a multi-app launch menu never silently drops the other configured apps.
+    pub fn toggle_workspace_launch(&mut self, workspace: WorkspaceId, bundle_id: &str) {
+        self.menu = None;
+        let mut next = self.doc.launches(workspace);
+        if let Some(pos) = next
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(bundle_id))
+        {
+            next.remove(pos);
+        } else {
+            next.push(bundle_id.to_owned());
+        }
+        if !next.is_empty()
+            && spaceman::config::WorkspaceLaunch::try_new(workspace, next.clone()).is_err()
+        {
+            return;
+        }
+        self.edit(move |doc| doc.set_launches(workspace, &next));
+    }
 }
 
 pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
@@ -556,7 +577,7 @@ fn launch_control(
                 controls::icon_or_initial(p, ui.apps.cached(&bundle_id), &name, METRICS.icon);
             menu = menu.item(MenuItem::new(name).lead(lead).checked(checked).on_select(
                 move |ui: &mut Ui| {
-                    ui.set_workspace_launch(workspace, Some(&bundle_id));
+                    ui.toggle_workspace_launch(workspace, &bundle_id);
                 },
             ));
         }

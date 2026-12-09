@@ -449,8 +449,13 @@ impl MainThreadAgent {
                             live_drag.then(|| status.drag_outline.clone()).flatten(),
                         );
                         self.set_ghost_displays(status.ghost_displays.to_vec());
-                    } else if !live_drag {
-                        self.set_drag_outline(None);
+                    } else {
+                        if !live_drag {
+                            self.set_drag_outline(None);
+                        }
+                        if !matches!(&result, Err(WorkerError::Cancelled)) {
+                            self.clear_ghost_displays();
+                        }
                     }
                     self.window_overlay_result(
                         result
@@ -1020,15 +1025,42 @@ mod tests {
         let _ = agent.drain_results();
         assert_eq!(agent.bridge.take_news().ghost_displays, None);
 
+        // Cancelled cycles retry immediately without flickering Ghost Slots away.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Cancelled),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, None);
+
         // Untrusted Accessibility suppresses immediately, and re-granting restores while active.
         agent.accessibility = false;
         agent.sync_ghost_displays();
         assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
         agent.accessibility = true;
         agent.sync_ghost_displays();
-        assert_eq!(agent.bridge.take_news().ghost_displays, Some(sample));
+        assert_eq!(
+            agent.bridge.take_news().ghost_displays,
+            Some(sample.clone())
+        );
 
-        // Pausing / stopping automatic tiling clears to empty immediately.
+        // A non-cancelled worker error clears Ghost Slots so expiry failures never leave overlays stuck.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Message("transient ax failure".into())),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
+
+        // Restore active state, then verify pause / stop automatic clears immediately.
+        agent.set_ghost_displays(sample);
+        drop(agent.bridge.take_news());
         agent.stop_automatic_and_restore(RestoreKind::Restore);
         assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
     }

@@ -49,6 +49,7 @@ impl PendingLaunch {
 struct LaunchOutcome {
     focused_existing: bool,
     launched_any: bool,
+    displaced_workspaces: Vec<WorkspaceId>,
 }
 
 pub(in crate::app) struct LaunchDisposition {
@@ -144,12 +145,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if outcome.focused_existing {
                 refresh_menu = true;
             }
+            let mut displaced_changed = false;
+            for old_ws in outcome.displaced_workspaces {
+                let old_output = output_for(&self.workspaces, old_ws, &outputs);
+                let old_canvas = self.layout_settings(old_output).canvas();
+                if self.claim_and_sync_ghost_stage(old_ws, old_canvas) {
+                    displaced_changed = true;
+                    if self.is_visible(old_ws, &outputs)
+                        && !self.workspaces.engine(old_ws).bound_windows().is_empty()
+                    {
+                        status.failed +=
+                            self.layout_workspace(old_ws, old_output, cancelled).failed;
+                    }
+                }
+            }
             let canvas = self.layout_settings(output).canvas();
             let stage_changed = self.claim_and_sync_ghost_stage(workspace, canvas);
             if stage_changed && !self.workspaces.engine(workspace).bound_windows().is_empty() {
                 status.failed += self.layout_workspace(workspace, output, cancelled).failed;
             }
-            if outcome.launched_any || stage_changed {
+            if outcome.launched_any || stage_changed || displaced_changed {
                 let visible = self.visible_workspaces(&outputs);
                 status.ghost_displays = self.ghost_displays(&visible).into_boxed_slice();
                 status.close_recheck =
@@ -179,6 +194,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let mut live_launch_windows = Vec::new();
         let mut first_live_target = None;
         let mut launched_any = false;
+        let mut displaced_workspaces = Vec::new();
 
         for bundle_id in launch_bundles {
             let live_on_workspace =
@@ -231,7 +247,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         )
                     }
                 };
-                self.pending_launches.insert(
+                if let Some(previous) = self.pending_launches.insert(
                     key,
                     PendingLaunch {
                         bundle_id: bundle_id.clone(),
@@ -242,7 +258,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         satisfied: false,
                         claimant: None,
                     },
-                );
+                ) && previous.workspace != workspace
+                    && previous.ghost_slot.is_some()
+                    && !displaced_workspaces.contains(&previous.workspace)
+                {
+                    displaced_workspaces.push(previous.workspace);
+                }
                 launched_any = true;
             }
         }
@@ -279,6 +300,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Ok(LaunchOutcome {
             focused_existing,
             launched_any,
+            displaced_workspaces,
         })
     }
 

@@ -3,7 +3,7 @@
 //! While a workspace `launch` rule or batch arrangement has a `PendingLaunch` in flight, Spaceman
 //! reserves each arriving app's tile in the layout tree and draws a calm, recessed slot directly
 //! over the desktop where that window will land. Every pointer event passes straight through
-//! (`OverlayInput::None` at `CLICK_THROUGH_OVERLAY_LEVEL`), and zero window titles or `AXDocument`
+//! (`OverlayInput::None` at `GHOST_OVERLAY_LEVEL`, strictly below normal and floating app windows), and zero window titles or `AXDocument`
 //! paths ever enter the model or view.
 //!
 //! | What changes                    | What moves                                    | Spring (duration / bounce) |
@@ -32,7 +32,7 @@ use rune::{
 use spaceman::{
     Rect, WorkspaceId,
     app::{UiAgentSnapshot, UiGhostDisplay, UiGhostSlot},
-    macos::CLICK_THROUGH_OVERLAY_LEVEL,
+    macos::GHOST_OVERLAY_LEVEL,
 };
 
 #[allow(unused_imports)]
@@ -318,7 +318,7 @@ pub fn install<S: 'static>(
                     prewarm: false,
                     ..Default::default()
                 })
-                .macos_level(CLICK_THROUGH_OVERLAY_LEVEL as isize)
+                .macos_level(GHOST_OVERLAY_LEVEL as isize)
                 .animate_reveal()
                 .release_gpu_when_hidden();
             if index == 0 {
@@ -444,8 +444,7 @@ impl GhostOverlayDriver {
                 let content = by_native.remove(&native)?;
                 let bundles: Vec<String> =
                     content.slots.iter().map(|s| s.bundle_id.clone()).collect();
-                let (_, names) = shared.catalog.icons_and_names(bundles.iter());
-                let icons = shared.catalog.large_icons(bundles.iter());
+                let (icons, names) = shared.catalog.large_icons_and_names(bundles.iter());
                 Some((content, native, icons, names))
             });
             let panel = handle.clone();

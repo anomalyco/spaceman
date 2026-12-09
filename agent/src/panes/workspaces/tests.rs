@@ -574,6 +574,21 @@ fn launch_menu_lists_routed_apps_first_and_round_trips_config() {
         ui.doc.launch(two).as_deref(),
         Some("com.tinyspeck.slackmacgap")
     );
+    ui.toggle_workspace_launch(two, "com.apple.Notes");
+    assert_eq!(
+        ui.doc.launches(two),
+        vec![
+            "com.tinyspeck.slackmacgap".to_owned(),
+            "com.apple.Notes".to_owned()
+        ],
+        "toggling a second app preserves the first"
+    );
+    ui.toggle_workspace_launch(two, "com.tinyspeck.slackmacgap");
+    assert_eq!(
+        ui.doc.launches(two),
+        vec!["com.apple.Notes".to_owned()],
+        "unchecking an app preserves remaining launches"
+    );
     ui.set_workspace_launch(two, None);
     assert_eq!(ui.doc.launch(two), None);
 }

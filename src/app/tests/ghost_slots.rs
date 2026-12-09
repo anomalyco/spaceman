@@ -604,3 +604,108 @@ launch = ["com.mitchellh.ghostty", "com.apple.Notes"]
     assert_eq!(rt.backend.frames[&ghostty], main_frame);
     assert_clean_persisted_state(&rt);
 }
+
+#[test]
+fn displacing_pending_launch_to_another_workspace_clears_old_ghost_stage() {
+    let config = Config::parse(
+        r#"
+version = 1
+[[workspaces]]
+workspace = 2
+launch = ["com.mitchellh.ghostty", "com.apple.Notes"]
+[[workspaces]]
+workspace = 3
+launch = "com.apple.Notes"
+"#,
+    )
+    .unwrap();
+    let ghostty = app_window(701, 7001);
+    let main_frame = outputs().main().frame;
+    let mut backend = FakeBackend {
+        focused: Some(ghostty.clone()),
+        frontmost: Some(ghostty.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(ghostty.clone(), main_frame);
+    backend.server_frames.insert(ghostty.clone(), main_frame);
+    let mut rt = runtime_with_config(backend, config);
+    rt.memory
+        .bundles
+        .insert(ghostty.app.clone(), "com.mitchellh.ghostty".into());
+    bind(&mut rt, WorkspaceId::TWO, &ghostty);
+
+    let on_two = press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+    assert_eq!(on_two.ghost_displays.len(), 1);
+    assert!(rt.workspaces.engine(WorkspaceId::TWO).has_ghost_stage());
+
+    let on_three = press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::THREE));
+    assert_eq!(on_three.ghost_displays.len(), 1);
+    assert_eq!(
+        on_three.ghost_displays[0].workspace,
+        Some(WorkspaceId::THREE)
+    );
+    assert!(
+        !rt.workspaces.engine(WorkspaceId::TWO).has_ghost_stage(),
+        "overwriting a pending launch onto workspace 3 must clear workspace 2's ghost stage"
+    );
+    assert_clean_persisted_state(&rt);
+}
+
+#[test]
+fn toggle_axis_while_ghost_staged_keeps_persisted_layout_consistent_with_projection() {
+    let config = Config::parse(
+        r#"
+version = 1
+[settings]
+layout = "dwindle"
+[[workspaces]]
+workspace = 2
+launch = ["com.mitchellh.ghostty", "com.apple.Notes", "com.brave.Browser"]
+"#,
+    )
+    .unwrap();
+    let mut rt = runtime_with_config(FakeBackend::default(), config);
+    let _ = press(&mut rt, WorkerAction::SwitchWorkspace(WorkspaceId::TWO));
+
+    // Notes (slot 2) and Brave (slot 3) land into the inner vertical split while Ghostty's
+    // root-left ghost slot is still launching: Horizontal(ghost, Vertical(Notes, Brave)).
+    let notes = app_window(801, 8001);
+    let brave = app_window(802, 8002);
+    let main_frame = outputs().main().frame;
+    for win in [&notes, &brave] {
+        rt.backend.frames.insert(win.clone(), main_frame);
+        rt.backend.server_frames.insert(win.clone(), main_frame);
+    }
+    rt.backend.observation = Some(multi_app_observation(&[
+        ("com.apple.Notes", &notes, main_frame),
+        ("com.brave.Browser", &brave, main_frame),
+    ]));
+    let _ = observe_cycle(&mut rt);
+
+    let staged_root_before = rt.workspaces.engine(WorkspaceId::TWO).root_axis();
+    let real_before = rt.workspaces.engine(WorkspaceId::TWO).layout().clone();
+
+    // Toggling root axis flips the staged root without independently flipping the unwrapped
+    // inner split in persisted `layout`.
+    rt.workspaces.engine_mut(WorkspaceId::TWO).toggle_axis();
+    assert_ne!(
+        rt.workspaces.engine(WorkspaceId::TWO).root_axis(),
+        staged_root_before,
+        "staged root axis must toggle"
+    );
+    let after_toggle = rt.workspaces.engine(WorkspaceId::TWO).layout().clone();
+    assert_eq!(
+        after_toggle.root_axis(),
+        real_before.root_axis(),
+        "inner real split axis must stay aligned with the staged projection"
+    );
+
+    // Expiring Ghostty's ghost slot preserves the exact persisted layout computed at toggle time.
+    rt.backend.advance(LAUNCH_ROUTE_TIMEOUT);
+    let _ = observe_cycle(&mut rt);
+    assert_eq!(
+        rt.workspaces.engine(WorkspaceId::TWO).layout(),
+        &after_toggle
+    );
+    assert_clean_persisted_state(&rt);
+}

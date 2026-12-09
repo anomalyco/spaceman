@@ -485,32 +485,29 @@ impl Engine {
 
     /// Commit an already-edited layout tree as the workspace's requested layout.
     pub(crate) fn commit_layout_tree(&mut self, layout: LayoutTree) {
-        if self.ghost_stage.is_some() {
-            let real_only =
-                self.retain_real_layout(&layout, LayoutMode::Columns, crate::Rect::default());
-            if let Some(stage) = &mut self.ghost_stage {
-                let mut desired: Vec<crate::SlotId> = self
-                    .model
-                    .workspace
-                    .slots
-                    .iter()
-                    .map(|slot| slot.id)
-                    .collect();
-                desired.extend(stage.slots.iter().copied());
-                let mut next_stage = layout;
-                next_stage.sync_ids(
-                    next_stage.root_axis(),
-                    &desired,
-                    self.insertion_focus,
-                    LayoutMode::Columns,
-                    crate::Rect::default(),
-                    None,
-                );
-                stage.layout = next_stage;
-                stage.fit = None;
-            }
-            self.layout = real_only;
-            self.commit_layout();
+        if let Some((slots, mode, canvas)) = self
+            .ghost_stage
+            .as_ref()
+            .map(|stage| (stage.slots.clone(), stage.mode, stage.canvas))
+        {
+            let mut desired: Vec<crate::SlotId> = self
+                .model
+                .workspace
+                .slots
+                .iter()
+                .map(|slot| slot.id)
+                .collect();
+            desired.extend(slots);
+            let mut next_stage = layout;
+            next_stage.sync_ids(
+                next_stage.root_axis(),
+                &desired,
+                self.insertion_focus,
+                mode,
+                canvas,
+                None,
+            );
+            self.commit_ghost_stage_layout(next_stage);
             return;
         }
         self.layout = layout;

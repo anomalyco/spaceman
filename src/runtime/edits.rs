@@ -9,11 +9,12 @@ use super::{Engine, WindowMinimums};
 
 impl Engine {
     pub(crate) fn toggle_axis(&mut self) {
-        self.layout.toggle_root_axis();
-        if let Some(stage) = &mut self.ghost_stage {
-            stage.layout.toggle_root_axis();
-            stage.fit = None;
+        if let Some(mut layout) = self.ghost_stage.as_ref().map(|stage| stage.layout.clone()) {
+            layout.toggle_root_axis();
+            self.commit_ghost_stage_layout(layout);
+            return;
         }
+        self.layout.toggle_root_axis();
         self.commit_layout();
     }
 
@@ -112,17 +113,7 @@ impl Engine {
             if !layout.create_implicit_split(slot, direction) || !layout.regroups(&base) {
                 return false;
             }
-            let real = self.retain_real_layout(
-                &layout,
-                crate::config::LayoutMode::Columns,
-                crate::Rect::default(),
-            );
-            if let Some(stage) = &mut self.ghost_stage {
-                stage.layout = layout;
-                stage.fit = None;
-            }
-            self.layout = real;
-            self.commit_layout();
+            self.commit_ghost_stage_layout(layout);
             return true;
         }
         let mut layout = self.layout.clone();
@@ -172,17 +163,7 @@ impl Engine {
             return false;
         }
         if self.ghost_stage.is_some() {
-            let real = self.retain_real_layout(
-                &layout,
-                crate::config::LayoutMode::Columns,
-                crate::Rect::default(),
-            );
-            if let Some(stage) = &mut self.ghost_stage {
-                stage.layout = layout;
-                stage.fit = None;
-            }
-            self.layout = real;
-            self.commit_layout();
+            self.commit_ghost_stage_layout(layout);
             return true;
         }
         self.layout = layout;
@@ -204,17 +185,7 @@ impl Engine {
             if !op(&mut layout, slot) {
                 return false;
             }
-            let real = self.retain_real_layout(
-                &layout,
-                crate::config::LayoutMode::Columns,
-                crate::Rect::default(),
-            );
-            if let Some(stage) = &mut self.ghost_stage {
-                stage.layout = layout;
-                stage.fit = None;
-            }
-            self.layout = real;
-            self.commit_layout();
+            self.commit_ghost_stage_layout(layout);
             return true;
         }
         let mut layout = self.layout.clone();
