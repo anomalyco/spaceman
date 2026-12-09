@@ -325,11 +325,25 @@ pub fn mouse_down() -> bool {
     CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left)
 }
 
-/// The modifier keys held now, from the event system's state: no Accessibility, cheap enough
-/// for every main-thread tick.
+/// The modifier keys held now, combining the HID hardware state and the login session state:
+/// no Accessibility, cheap enough for every main-thread tick. Combining both keeps physical keys
+/// held even if a session-level `CGEventTap` (such as `OptionClickGuard`) strips `Option` from
+/// a cross-app `LeftMouseDown` (#930), while still observing software-injected modifiers from
+/// Screen Sharing, Universal Control, or automation tools.
 #[must_use]
 pub fn held_modifiers() -> crate::shortcuts::Modifiers {
-    let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+    modifiers_from_flags(
+        CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState),
+        CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState),
+    )
+}
+
+#[must_use]
+const fn modifiers_from_flags(
+    hid: CGEventFlags,
+    session: CGEventFlags,
+) -> crate::shortcuts::Modifiers {
+    let flags = CGEventFlags(hid.0 | session.0);
     crate::shortcuts::Modifiers {
         command: flags.contains(CGEventFlags::MaskCommand),
         control: flags.contains(CGEventFlags::MaskControl),
