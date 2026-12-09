@@ -93,6 +93,8 @@ pub struct MainThreadAgent {
     /// What the worker read for the Window overlay Lab.
     window_overlay: window_overlay::WindowOverlay,
     last_drag_outline: Option<UiDragOutline>,
+    latest_ghost_displays: Vec<UiGhostDisplay>,
+    last_ghost_displays: Vec<UiGhostDisplay>,
     focus_border: bool,
     dim_inactive_displays: bool,
     latest_focus_cues: UiFocusCues,
@@ -239,6 +241,8 @@ impl MainThreadAgent {
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
             last_drag_outline: None,
+            latest_ghost_displays: Vec::new(),
+            last_ghost_displays: Vec::new(),
             focus_border: settings.labs.focus_border,
             dim_inactive_displays: settings.labs.dim_inactive_displays,
             latest_focus_cues: UiFocusCues::default(),
@@ -347,6 +351,7 @@ impl MainThreadAgent {
                     self.switch_in_flight = None;
                     self.reset_window_overlay();
                     self.set_drag_outline(None);
+                    self.clear_ghost_displays();
                     self.clear_focus_cues();
                     self.bridge.clear_switcher();
                     self.builtin_display.clear_auto_pause();
@@ -427,7 +432,7 @@ impl MainThreadAgent {
                             Instant::now(),
                             self.opening_until,
                             self.frontmost_application.as_ref(),
-                            status.missing_frontmost_window.as_ref(),
+                            status.missing_frontmost_window.as_deref(),
                         );
                         self.observation_recheck =
                             [self.observation_recheck, status.close_recheck, opening]
@@ -443,8 +448,14 @@ impl MainThreadAgent {
                         self.set_drag_outline(
                             live_drag.then(|| status.drag_outline.clone()).flatten(),
                         );
-                    } else if !live_drag {
-                        self.set_drag_outline(None);
+                        self.set_ghost_displays(status.ghost_displays.to_vec());
+                    } else {
+                        if !live_drag {
+                            self.set_drag_outline(None);
+                        }
+                        if !matches!(&result, Err(WorkerError::Cancelled)) {
+                            self.clear_ghost_displays();
+                        }
                     }
                     self.window_overlay_result(
                         result
@@ -461,6 +472,7 @@ impl MainThreadAgent {
                     self.worker_gesture_in_flight = false;
                     self.switch_in_flight = None;
                     self.set_drag_outline(None);
+                    self.clear_ghost_displays();
                     self.clear_focus_cues();
                     if let Err(error) = result
                         && record_paused_worker_error(&mut self.last_error, error)
@@ -631,6 +643,7 @@ impl MainThreadAgent {
         self.worker_gesture_in_flight = false;
         self.reset_window_overlay();
         self.set_drag_outline(None);
+        self.clear_ghost_displays();
         self.clear_focus_cues();
         self.bridge.clear_switcher();
         if self.exit_intent.is_some() {
@@ -777,6 +790,8 @@ mod tests {
             hover: hover::HoverTracker::default(),
             window_overlay: window_overlay::WindowOverlay::default(),
             last_drag_outline: None,
+            latest_ghost_displays: Vec::new(),
+            last_ghost_displays: Vec::new(),
             focus_border: false,
             dim_inactive_displays: false,
             latest_focus_cues: UiFocusCues::default(),
@@ -922,5 +937,131 @@ mod tests {
         );
         agent.clear_update_failed_error();
         assert_eq!(agent.last_error, None);
+    }
+
+    #[test]
+    fn ghost_displays_deduplicate_steady_state_schedule_expiry_and_clear_on_pause_or_untrusted() {
+        let (mut agent, _actions_tx, results_tx, _commands_rx) = test_agent();
+        agent.automatic = true;
+        agent.accessibility = true;
+        drop(agent.bridge.take_news());
+
+        let empty_status = || CycleStatus {
+            missing_frontmost_window: None,
+            close_recheck: None,
+            space_hold_until: None,
+            active: vec![WorkspaceId::TWO],
+            layouts: Box::new([]),
+            menu: Box::new([]),
+            failed: 0,
+            hud: None,
+            window_overlay: None,
+            drag_outline: None,
+            ghost_displays: Box::new([]),
+        };
+
+        // Steady-state empty cycles emit zero ghost_displays bridge updates.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(empty_status()),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, None);
+
+        // Active launch publishes once, deduplicates identical repeat, and arms observation_recheck.
+        let expiry = Instant::now() + Duration::from_secs(15);
+        let sample = vec![UiGhostDisplay {
+            display_id: "main-id".into(),
+            screen: crate::Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            },
+            workspace: Some(WorkspaceId::TWO),
+            slots: vec![UiGhostSlot {
+                key: 1,
+                bundle_id: "com.tinyspeck.slackmacgap".into(),
+                frame: crate::Rect {
+                    x: 12,
+                    y: 40,
+                    width: 1256,
+                    height: 748,
+                },
+                single: true,
+            }],
+        }];
+        let mut launching = empty_status();
+        launching.close_recheck = Some(expiry);
+        launching.ghost_displays = sample.clone().into_boxed_slice();
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(launching),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(
+            agent.bridge.take_news().ghost_displays,
+            Some(sample.clone())
+        );
+        assert_eq!(agent.observation_recheck, Some(expiry));
+
+        // Repeat identical status emits None (deduplicated).
+        let mut repeat = empty_status();
+        repeat.close_recheck = Some(expiry);
+        repeat.ghost_displays = sample.clone().into_boxed_slice();
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(repeat),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, None);
+
+        // Cancelled cycles retry immediately without flickering Ghost Slots away.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Cancelled),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, None);
+
+        // Untrusted Accessibility suppresses immediately, and re-granting restores while active.
+        agent.accessibility = false;
+        agent.sync_ghost_displays();
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
+        agent.accessibility = true;
+        agent.sync_ghost_displays();
+        assert_eq!(
+            agent.bridge.take_news().ghost_displays,
+            Some(sample.clone())
+        );
+
+        // A non-cancelled worker error clears Ghost Slots so expiry failures never leave overlays stuck.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Message("transient ax failure".into())),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
+
+        // Restore active state, then verify pause / stop automatic clears immediately.
+        agent.set_ghost_displays(sample);
+        drop(agent.bridge.take_news());
+        agent.stop_automatic_and_restore(RestoreKind::Restore);
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
     }
 }

@@ -5,6 +5,7 @@ use serde::Deserialize;
 mod choices;
 mod disposition;
 mod labs;
+mod launch;
 mod paths;
 pub mod toml_comments;
 mod write;
@@ -14,6 +15,7 @@ pub use choices::{
 pub use disposition::{DispositionPatch, Management};
 use labs::RawLabs;
 pub use labs::{LabFeature, LabsConfig, LabsDoc};
+pub use launch::WorkspaceLaunch;
 use paths::parse_path;
 pub(crate) use paths::seed_first_run_config;
 #[cfg(test)]
@@ -81,7 +83,7 @@ pub struct Config {
     labs: LabsConfig,
     rules: Vec<WindowRule>,
     workspace_monitors: Vec<(WorkspaceId, DisplaySelector)>,
-    workspace_launches: Vec<(WorkspaceId, String)>,
+    workspace_launches: Vec<(WorkspaceId, Vec<String>)>,
     workspace_order: Vec<WorkspaceId>,
     shortcuts: Shortcuts,
 }
@@ -284,7 +286,7 @@ struct RawWindowRule {
 struct RawWorkspace {
     workspace: WorkspaceId,
     monitor: Option<String>,
-    launch: Option<String>,
+    launch: Option<WorkspaceLaunch>,
 }
 
 /// Whether two macOS bundle identifiers match (ASCII case-insensitively, as
@@ -393,9 +395,8 @@ impl Config {
                 workspace_monitors.push((id, DisplaySelector::parse(&monitor)));
             }
             if let Some(launch) = workspace.launch {
-                validate_bundle_id(&launch)
-                    .map_err(|reason| format!("workspace {id} launch {reason}"))?;
-                workspace_launches.push((id, launch));
+                launch.validate(id)?;
+                workspace_launches.push((id, launch.into_vec()));
             }
         }
         for (index, workspace) in raw.settings.workspace_order.iter().enumerate() {
@@ -582,6 +583,25 @@ impl Config {
         rule.over(crate::defaults::patch(bundle_id))
     }
 
+    /// Title-free bundle disposition before a window exists: the first app-wide rule matching
+    /// `bundle_id` over the built-in default.
+    #[must_use]
+    pub fn bundle_patch(&self, bundle_id: &str) -> DispositionPatch {
+        let rule = self
+            .rules
+            .iter()
+            .find(|rule| {
+                !rule.matcher.matches_titles()
+                    && rule
+                        .matcher
+                        .bundle_id
+                        .as_deref()
+                        .is_none_or(|value| same_bundle_id(value, bundle_id))
+            })
+            .map_or(DispositionPatch::NONE, |rule| rule.action.into());
+        rule.over(crate::defaults::patch(bundle_id))
+    }
+
     /// Whether the `route` rule matching `window` routes it even when its app already has a
     /// window: a title-matched route, or one with `windows = "all"`. A bundle-level route
     /// otherwise takes only an app's first window.
@@ -647,15 +667,24 @@ impl Config {
         workspaces.retain_named(|workspace| named.contains(&workspace));
     }
 
-    /// The macOS application bundle identifier configured to launch when switching to
-    /// `workspace` while it has no open windows (`[[workspaces]] launch = "..."`).
+    /// The ordered macOS application bundle identifiers configured to launch when switching to
+    /// `workspace` (`[[workspaces]] launch = "..."` or `launch = ["...", ...]`).
     #[must_use]
-    pub fn workspace_launch(&self, workspace: WorkspaceId) -> Option<&str> {
+    pub fn workspace_launches(&self, workspace: WorkspaceId) -> &[String] {
         let workspace = workspace.canonical();
         self.workspace_launches
             .iter()
             .find(|(existing, _)| *existing == workspace)
-            .map(|(_, bundle_id)| bundle_id.as_str())
+            .map_or(&[], |(_, bundles)| bundles.as_slice())
+    }
+
+    /// The first macOS application bundle identifier configured to launch when switching to
+    /// `workspace`, if any.
+    #[must_use]
+    pub fn workspace_launch(&self, workspace: WorkspaceId) -> Option<&str> {
+        self.workspace_launches(workspace)
+            .first()
+            .map(String::as_str)
     }
 
     pub fn set_workspace_monitor(&mut self, workspace: WorkspaceId, selector: DisplaySelector) {

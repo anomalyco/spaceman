@@ -248,3 +248,92 @@ fn workspaces_clear_keeps_solely_declared_named_workspace_on_main() {
         vec![d]
     );
 }
+
+#[test]
+fn workspaces_launch_supports_multi_app_arrays_and_keeps_single_string_toml_format() {
+    let temp = TempConfig::new("workspaces-multi-launch");
+
+    let single = temp.run(&[
+        "workspaces",
+        "launch",
+        "2",
+        "com.tinyspeck.slackmacgap",
+        "--json",
+    ]);
+    assert_eq!(single.exit_code, 0);
+    assert!(
+        temp.read()
+            .contains("launch = \"com.tinyspeck.slackmacgap\""),
+        "single-app launch must serialize as a plain TOML string:\n{}",
+        temp.read()
+    );
+
+    let multi = temp.run(&[
+        "workspaces",
+        "launch",
+        "3",
+        "com.mitchellh.ghostty",
+        "com.apple.Notes",
+        "com.brave.Browser",
+        "--json",
+    ]);
+    assert_eq!(multi.exit_code, 0, "stderr: {:?}", multi.stderr);
+    let multi_json: Value = serde_json::from_str(&multi.stdout.unwrap()).unwrap();
+    assert_eq!(
+        multi_json["launch"],
+        serde_json::json!([
+            "com.mitchellh.ghostty",
+            "com.apple.Notes",
+            "com.brave.Browser"
+        ])
+    );
+
+    // Case-insensitive duplicates are rejected cleanly.
+    let dup = temp.run(&[
+        "workspaces",
+        "launch",
+        "3",
+        "com.brave.Browser",
+        "com.BRAVE.browser",
+    ]);
+    assert_eq!(dup.exit_code, 1);
+
+    // Listing preserves single string for ws 2 and array for ws 3.
+    let listed: Value = serde_json::from_str(
+        temp.run(&["workspaces", "list", "--json"])
+            .stdout
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    let entries = listed["workspaces"].as_array().unwrap();
+    assert_eq!(entries[1]["launch"], "com.tinyspeck.slackmacgap");
+    assert_eq!(
+        entries[2]["launch"],
+        serde_json::json!([
+            "com.mitchellh.ghostty",
+            "com.apple.Notes",
+            "com.brave.Browser"
+        ])
+    );
+
+    // Unrelated `config set` preserves both single-string and array launches intact.
+    assert_eq!(
+        temp.run(&["config", "set", "hud_position", "top"])
+            .exit_code,
+        0
+    );
+    let parsed = Config::parse(&temp.read()).unwrap();
+    assert_eq!(
+        parsed.workspace_launch(WorkspaceId::TWO),
+        Some("com.tinyspeck.slackmacgap")
+    );
+    assert_eq!(
+        parsed.workspace_launches(WorkspaceId::THREE),
+        &[
+            "com.mitchellh.ghostty".to_owned(),
+            "com.apple.Notes".to_owned(),
+            "com.brave.Browser".to_owned(),
+        ]
+    );
+}

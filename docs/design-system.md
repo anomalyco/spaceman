@@ -19,7 +19,8 @@ and centre in a wider panel.
 Custom-drawn overlay and preview surfaces draw objects, not settings rows, and keep their own
 measurements: the Workspace HUD (`agent/src/hud/`), the Window overlay's cards
 (`agent/src/window_overlay/`), the Drag drop-slot outline (`agent/src/drag_overlay.rs`), the
-Focus border and display dim (`agent/src/focus_overlay.rs`), shared overlay primitives
+Focus border and display dim (`agent/src/focus_overlay.rs`), the Ghost Slots launch overlay
+(`agent/src/ghost_overlay.rs`), shared overlay primitives
 (`agent/src/overlay.rs`), the Desk Switcher (`agent/src/switcher/`), the setup tour
 (`agent/src/onboarding/`), the Playground shell (`agent/src/playground.rs`), and the Layout
 pane's desk miniature (`agent/src/panes/layout/preview.rs`).
@@ -65,7 +66,7 @@ concentric value with a name.
 | `METRICS.content_max` | 720 | Widest a card gets |
 | `WINDOW.size` / `min` | 920 × 660 / 860 × 580 | The window as it opens, and its smallest |
 | `WINDOW.panel_inset` | 8 | Content panel from the window's top, right and bottom |
-| `ModalWidth::{Narrow, Medium, Wide}` | 460 / 560 / 640 | Medium: Workspace HUD |
+| `ModalWidth::{Narrow, Medium}` | 460 / 560 | Medium: Workspace HUD |
 | `MODAL.{top, bottom, gap, margin}` | 20 / 16 / 16 / 24 | A modal's vertical rhythm and its clearance from the panel |
 
 Cards are 600 wide at the smallest window, 660 as it opens and 720 from 980 up

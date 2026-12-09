@@ -105,6 +105,13 @@ pub(super) const EXPOSE_SHIELD_LAYER: i64 = 19;
 /// Switcher (26), and is skipped by `hover_target` so Focus follows mouse passes through.
 pub const CLICK_THROUGH_OVERLAY_LEVEL: i64 = 4;
 
+/// macOS window level for Ghost Slots launch-reservation wells: `NSNormalWindowLevel (0) - 1`.
+/// Sits above desktop wallpaper and icons while staying strictly below every normal (0) and
+/// floating (3) app window, newly launched windows during AX settle/fade-out, focus/drag cues (4),
+/// Dock (20), Spotlight (23), Menu Bar (24), Workspace HUD (25), and Desk Switcher (26), and is
+/// skipped by `hover_target` so Focus follows mouse passes through.
+pub const GHOST_OVERLAY_LEVEL: i64 = -1;
+
 /// `kCGDockWindowLevel`: the Dock window sits at layer 20.
 const DOCK_LAYER: i64 = 20;
 /// `kCGPopUpMenuWindowLevel`: open menus, from the menu bar or a context menu.
@@ -261,7 +268,12 @@ fn skip_hover_overlay(window: &StackedWindow<'_>, own_pid: i32) -> bool {
     if !is_visible_alpha(window.alpha) {
         return true;
     }
-    if window.pid == own_pid && window.layer == CLICK_THROUGH_OVERLAY_LEVEL {
+    if window.pid == own_pid
+        && matches!(
+            window.layer,
+            CLICK_THROUGH_OVERLAY_LEVEL | GHOST_OVERLAY_LEVEL
+        )
+    {
         return true;
     }
     window.layer == DOCK_LAYER

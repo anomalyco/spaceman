@@ -414,6 +414,24 @@ pub struct UiDragOutline {
     pub frame: Rect,
 }
 
+/// One title-free Ghost Slot reserved in a visible display's layout while an app launch is in flight.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiGhostSlot {
+    pub key: u64,
+    pub bundle_id: String,
+    pub frame: Rect,
+    pub single: bool,
+}
+
+/// Active title-free Ghost Slots on one visible display, paired with the display's global bounds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiGhostDisplay {
+    pub display_id: String,
+    pub screen: Rect,
+    pub workspace: Option<WorkspaceId>,
+    pub slots: Vec<UiGhostSlot>,
+}
+
 /// Active-window highlight ring geometry for `[labs] focus_border` (#886).
 /// Contains only display ID and screen/window bounds (never window titles).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -442,6 +460,8 @@ pub struct UiNews {
     /// Drag drop-zone outline update: `Some(Some(outline))` shows or moves it,
     /// `Some(None)` hides it, and `None` means unchanged since the last poll.
     pub drag_outline: Option<Option<UiDragOutline>>,
+    /// Ghost Slot launch reservations update; `None` means unchanged since the last poll.
+    pub ghost_displays: Option<Vec<UiGhostDisplay>>,
     /// Focus border / inactive-display dim update; `None` means unchanged since the last poll.
     pub focus_cues: Option<UiFocusCues>,
     /// The `⌘Tab` switcher opened, moved or closed.
@@ -462,6 +482,7 @@ struct SharedState {
     pending_toast: Option<UiHudToast>,
     pending_window_overlay: Option<UiWindowOverlayNews>,
     pending_drag_outline: Option<Option<UiDragOutline>>,
+    pending_ghost_displays: Option<Vec<UiGhostDisplay>>,
     pending_focus_cues: Option<UiFocusCues>,
     pending_switcher: Option<UiSwitcherState>,
     pending_inventory: Option<Inventory>,
@@ -501,6 +522,7 @@ impl UiBridge {
             || shared.pending_toast.is_some()
             || shared.pending_window_overlay.is_some()
             || shared.pending_drag_outline.is_some()
+            || shared.pending_ghost_displays.is_some()
             || shared.pending_focus_cues.is_some()
             || shared.pending_switcher.is_some()
             || shared.pending_inventory.is_some()
@@ -526,6 +548,7 @@ impl UiBridge {
             toast: shared.pending_toast.take(),
             window_overlay: shared.pending_window_overlay.take(),
             drag_outline: shared.pending_drag_outline.take(),
+            ghost_displays: shared.pending_ghost_displays.take(),
             focus_cues: shared.pending_focus_cues.take(),
             switcher: shared.pending_switcher.take(),
             inventory: shared.pending_inventory.take(),
@@ -656,6 +679,20 @@ impl UiBridge {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.pending_drag_outline = Some(outline);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_ghost_displays(&self, displays: Vec<UiGhostDisplay>) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_ghost_displays = Some(displays);
             shared.waker.clone()
         };
         if let Some(waker) = waker {
@@ -804,6 +841,7 @@ mod tests {
                 toast: None,
                 window_overlay: None,
                 drag_outline: None,
+                ghost_displays: None,
                 focus_cues: None,
                 switcher: None,
                 inventory: None,
@@ -828,6 +866,7 @@ mod tests {
                 toast: None,
                 window_overlay: None,
                 drag_outline: None,
+                ghost_displays: None,
                 focus_cues: None,
                 switcher: None,
                 inventory: None,
@@ -852,6 +891,7 @@ mod tests {
                 toast: None,
                 window_overlay: None,
                 drag_outline: None,
+                ghost_displays: None,
                 focus_cues: None,
                 switcher: None,
                 inventory: None,
@@ -871,6 +911,7 @@ mod tests {
                 toast: Some(toast),
                 window_overlay: None,
                 drag_outline: None,
+                ghost_displays: None,
                 focus_cues: None,
                 switcher: None,
                 inventory: None,

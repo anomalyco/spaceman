@@ -95,8 +95,12 @@ CLI: `spaceman ctl switch 2`, `spaceman ctl move 7`, `spaceman ctl back-and-fort
 Config lives at `~/Library/Application Support/Spaceman/config.toml`, loaded at startup and
 reloaded automatically when the file changes (`SPACEMAN_CONFIG` overrides the path; newly enabled
 named-workspace letters `A`–`Z` register their built-in shortcuts on the next app start).
-Workspaces 1–5 prefer the main display, 6–10 the secondary; assignments accept `main`, `secondary`,
-a display UUID, or a display name. Schema version is `1`; rules are ordered and first-match. A rule
+Workspaces 1–5 prefer the main display, 6–10 the secondary; `[[workspaces]]` entries set `monitor`
+(`main`, `secondary`, a display UUID, or a display name) and/or `launch` (a single bundle ID string
+or an ordered array of bundle IDs, such as `launch = ["com.mitchellh.ghostty", "com.apple.Notes"]`,
+which launches closed apps on switch, reserves in-memory Ghost Slots so arriving windows land in
+their final frames without reflow churn, and expires unanswered slots after 15 s; CLI: `spaceman
+workspaces launch <ws> <bundle-id>...` or `--clear`). Schema version is `1`; rules are ordered and first-match. A rule
 accepts ASCII case-insensitive `bundle_id`, exact `title`, and/or case-insensitive `title_contains`
 matching, with an `action` of `float`, `pin`, `tile`, `route`, or `ignore`; `route` also requires
 `workspace` and accepts `windows = "first"` (default) or `"all"`. To inspect or change `[settings]` keys (including TOML-only options such as `float_new_windows = true`, which opens unrecognized new windows floating while preserving explicit rules and saved placements), use `spaceman config show|get|set|reset`.

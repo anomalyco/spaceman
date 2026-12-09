@@ -114,8 +114,9 @@ workspace = "D"
 
 # Workspace entries are optional and set monitor, launch, or both.
 # monitor accepts "main", "secondary", a display UUID, or an exact display name
-# from `spaceman displays`. launch accepts a macOS bundle ID: switching to that
-# workspace focuses its window there or opens the app when it has no windows.
+# from `spaceman displays`. launch accepts a macOS bundle ID or an ordered array
+# of bundle IDs: switching to that workspace focuses live configured apps there
+# or opens closed ones, reserving Ghost Slots while tiled apps finish starting.
 [[workspaces]]
 workspace = 9
 monitor = "main"

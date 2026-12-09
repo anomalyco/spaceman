@@ -41,8 +41,9 @@ pub use apply::{
     warp_pointer, window_rule_probe,
 };
 pub use ax::{
-    CLICK_THROUGH_OVERLAY_LEVEL, hover_window_at, mission_control_active, onscreen_window_frames,
-    onscreen_window_order, window_server_frame, window_server_frames, windows_at_point,
+    CLICK_THROUGH_OVERLAY_LEVEL, GHOST_OVERLAY_LEVEL, hover_window_at, mission_control_active,
+    onscreen_window_frames, onscreen_window_order, window_server_frame, window_server_frames,
+    windows_at_point,
 };
 #[cfg(feature = "motion")]
 pub use display_link::{DisplayFrame, DisplayLink, DisplayLinkError};

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::Serialize;
-use spaceman::{WorkspaceId, config::validate_bundle_id};
+use spaceman::{WorkspaceId, config::WorkspaceLaunch};
 
 use super::{
     Outcome,
@@ -16,7 +16,7 @@ struct WorkspaceEntry {
     default_monitor: &'static str,
     configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    launch: Option<String>,
+    launch: Option<WorkspaceLaunch>,
 }
 
 #[derive(Serialize)]
@@ -36,7 +36,7 @@ struct WorkspaceAssignOutput {
 struct WorkspaceLaunchOutput {
     path: String,
     workspace: WorkspaceId,
-    launch: Option<String>,
+    launch: Option<WorkspaceLaunch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cleared: Option<bool>,
 }
@@ -111,7 +111,7 @@ fn run_list(args: &[&str], path_override: Option<&Path>) -> Result<String, Strin
         .map(|workspace| {
             let default_monitor = default_monitor_for(workspace);
             let configured = doc.workspace_monitor(workspace);
-            let launch = doc.workspace_launch(workspace).map(str::to_owned);
+            let launch = doc.workspace_launch_spec(workspace).cloned();
             let is_configured = configured.is_some() || launch.is_some();
             WorkspaceEntry {
                 workspace,
@@ -139,10 +139,14 @@ fn run_list(args: &[&str], path_override: Option<&Path>) -> Result<String, Strin
             } else {
                 "(default)".into()
             };
-            match &entry.launch {
-                Some(launch) => format!(
-                    "{workspace:<3} {:<12} {note}  launch={launch}",
-                    entry.monitor
+            match entry.launch.as_ref().map(WorkspaceLaunch::as_slice) {
+                Some([only]) => {
+                    format!("{workspace:<3} {:<12} {note}  launch={only}", entry.monitor)
+                }
+                Some(many) => format!(
+                    "{workspace:<3} {:<12} {note}  launch=[{}]",
+                    entry.monitor,
+                    many.join(", ")
                 ),
                 None => format!("{workspace:<3} {:<12} {note}", entry.monitor),
             }
@@ -217,14 +221,19 @@ fn run_launch(args: &[&str], path_override: Option<&Path>) -> Result<String, Str
         }
         positional.push(arg);
     }
-    let usage = "usage: spaceman workspaces launch <ws> (<bundle-id> | --clear) [--json]";
-    let (workspace, bundle_id) = match (clear, positional.as_slice()) {
+    let usage = "usage: spaceman workspaces launch <ws> (<bundle-id>... | --clear) [--json]";
+    let (workspace, launch) = match (clear, positional.as_slice()) {
         (true, [raw_workspace]) => (WorkspaceId::parse(raw_workspace)?, None),
-        (false, [raw_workspace, raw_bundle]) => {
+        (false, [raw_workspace, raw_bundles @ ..]) if !raw_bundles.is_empty() => {
             let workspace = WorkspaceId::parse(raw_workspace)?;
-            validate_bundle_id(raw_bundle)
-                .map_err(|reason| format!("workspace {workspace} launch {reason}"))?;
-            (workspace, Some((*raw_bundle).to_owned()))
+            let bundles = raw_bundles
+                .iter()
+                .map(|bundle| (*bundle).to_owned())
+                .collect();
+            (
+                workspace,
+                Some(WorkspaceLaunch::try_new(workspace, bundles)?),
+            )
         }
         _ => return Err(usage.into()),
     };
@@ -235,21 +244,21 @@ fn run_launch(args: &[&str], path_override: Option<&Path>) -> Result<String, Str
             .workspaces
             .iter()
             .position(|entry| entry.workspace == workspace);
-        let changed = match (index, &bundle_id) {
-            (Some(index), Some(bundle_id)) => {
+        let changed = match (index, &launch) {
+            (Some(index), Some(launch)) => {
                 let entry = &mut doc.workspaces[index];
-                if entry.launch.as_deref() == Some(bundle_id.as_str()) {
+                if entry.launch.as_ref() == Some(launch) {
                     false
                 } else {
-                    entry.launch = Some(bundle_id.clone());
+                    entry.launch = Some(launch.clone());
                     true
                 }
             }
-            (None, Some(bundle_id)) => {
+            (None, Some(launch)) => {
                 doc.workspaces.push(WorkspaceDoc {
                     workspace,
                     monitor: None,
-                    launch: Some(bundle_id.clone()),
+                    launch: Some(launch.clone()),
                 });
                 true
             }
@@ -281,11 +290,14 @@ fn run_launch(args: &[&str], path_override: Option<&Path>) -> Result<String, Str
         to_json_pretty(&WorkspaceLaunchOutput {
             path: path.display().to_string(),
             workspace,
-            launch: bundle_id,
+            launch,
             cleared: clear.then_some(changed),
         })
-    } else if let Some(bundle_id) = bundle_id {
-        Ok(format!("set workspace {workspace} launch -> {bundle_id}"))
+    } else if let Some(launch) = launch {
+        Ok(format!(
+            "set workspace {workspace} launch -> {}",
+            launch.as_slice().join(", ")
+        ))
     } else if changed {
         Ok(format!("cleared workspace {workspace} launch"))
     } else {

@@ -154,6 +154,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .launch_candidates
             .retain(|(bundle_id, claimant, target)| {
                 if self.workspaces.workspace_of_any(claimant) == Some(*target) {
+                    let canvas = self
+                        .layout_settings(output_for(&self.workspaces, *target, outputs))
+                        .canvas();
+                    self.claim_and_sync_ghost_stage(*target, canvas);
                     self.satisfy_pending_launch(bundle_id);
                     false
                 } else {
@@ -166,7 +170,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// would split — in dwindle, the workspace's focused tile (a click on a shown workspace
     /// included, #603), else the one remembered from its last visit; in columns, that tile's
     /// split, else the root (#494).
-    fn insertion_anchor(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
+    pub(in crate::app) fn insertion_anchor(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
         let engine = self.workspaces.engine(workspace);
         match self.config.layout() {
             crate::config::LayoutMode::Dwindle => engine.insertion_focus().or_else(|| {

@@ -173,7 +173,7 @@ pub(super) trait WorkspaceBackend {
         false
     }
     /// Whether every display is asleep (closed lid, display sleep, background wake).
-    fn displays_asleep(&mut self) -> bool {
+    fn displays_asleep(&self) -> bool {
         false
     }
     /// When three or four fingers last touched the trackpad: a desktop swipe
@@ -434,7 +434,7 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         true
     }
 
-    fn displays_asleep(&mut self) -> bool {
+    fn displays_asleep(&self) -> bool {
         macos::displays_asleep()
     }
 

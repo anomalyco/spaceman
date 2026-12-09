@@ -542,7 +542,7 @@ fn launch_menu_lists_routed_apps_first_and_round_trips_config() {
     let two = WorkspaceId::TWO;
     ui.open_launch_menu(two);
     assert_eq!(ui.menu, Some(Menu::Launch(two)));
-    let candidates = launch_candidates(&ui, two, None);
+    let candidates = launch_candidates(&ui, two, &[]);
     assert_eq!(
         candidates.first().map(|(id, _)| id.as_str()),
         Some("com.tinyspeck.slackmacgap"),
@@ -573,6 +573,21 @@ fn launch_menu_lists_routed_apps_first_and_round_trips_config() {
     assert_eq!(
         ui.doc.launch(two).as_deref(),
         Some("com.tinyspeck.slackmacgap")
+    );
+    ui.toggle_workspace_launch(two, "com.apple.Notes");
+    assert_eq!(
+        ui.doc.launches(two),
+        vec![
+            "com.tinyspeck.slackmacgap".to_owned(),
+            "com.apple.Notes".to_owned()
+        ],
+        "toggling a second app preserves the first"
+    );
+    ui.toggle_workspace_launch(two, "com.tinyspeck.slackmacgap");
+    assert_eq!(
+        ui.doc.launches(two),
+        vec!["com.apple.Notes".to_owned()],
+        "unchecking an app preserves remaining launches"
     );
     ui.set_workspace_launch(two, None);
     assert_eq!(ui.doc.launch(two), None);
