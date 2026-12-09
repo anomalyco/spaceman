@@ -38,7 +38,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .and_then(|gesture| gesture.active_drag_outline(visible, &self.workspaces));
         CycleStatus {
             missing_frontmost_window: None,
-            close_recheck: None,
+            close_recheck: self.earliest_pending_launch_expiry(),
             space_hold_until: None,
             layouts: self.status_layouts(visible, outputs).into_boxed_slice(),
             menu: self.workspace_menu(visible, outputs).into_boxed_slice(),
@@ -47,6 +47,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             hud: None,
             window_overlay: None,
             drag_outline,
+            ghost_displays: self.ghost_displays(visible).into_boxed_slice(),
         }
     }
 

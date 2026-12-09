@@ -18,10 +18,37 @@ pub(in crate::app) type CachedServerFrames = Option<Option<HashMap<u32, crate::R
 
 #[derive(Clone, Debug)]
 pub(in crate::app) struct PendingLaunch {
+    pub(in crate::app) bundle_id: String,
     pub(in crate::app) workspace: WorkspaceId,
     pub(in crate::app) launched_at: Instant,
+    pub(in crate::app) order: u64,
+    pub(in crate::app) ghost_slot: Option<crate::SlotId>,
     pub(in crate::app) satisfied: bool,
     pub(in crate::app) claimant: Option<crate::PhysicalWindowId>,
+}
+
+#[cfg(test)]
+impl PendingLaunch {
+    pub(in crate::app) fn unreserved(
+        bundle_id: impl Into<String>,
+        workspace: WorkspaceId,
+        launched_at: Instant,
+    ) -> Self {
+        Self {
+            bundle_id: bundle_id.into(),
+            workspace,
+            launched_at,
+            order: 0,
+            ghost_slot: None,
+            satisfied: false,
+            claimant: None,
+        }
+    }
+}
+
+struct LaunchOutcome {
+    focused_existing: bool,
+    launched_any: bool,
 }
 
 pub(in crate::app) struct LaunchDisposition {
@@ -47,33 +74,44 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) -> Result<CycleStatus, WorkerError> {
         let prior = self.active_always_on_choice();
         let workspace = self.resolve_switch_workspace(workspace, &outputs);
-        let launch_bundle = self
+        let launch_bundles = self
             .config
-            .workspace_launch(workspace.canonical())
-            .map(str::to_owned);
+            .workspace_launches(workspace.canonical())
+            .to_vec();
         let focus_before = self.current_focus();
         let was_focused_on_workspace = focus_before
             .as_ref()
             .is_some_and(|window| self.workspaces.workspace_of_any(window) == Some(workspace));
         let saved_intent = self.workspaces.focus_intent(workspace);
-        if !was_focused_on_workspace && let Some(bundle_id) = &launch_bundle {
+        if !was_focused_on_workspace && !launch_bundles.is_empty() {
             let allow_parked = !self.is_visible(workspace, &outputs);
             let mut pre_switch_frames = None;
-            let candidates = self.live_bundle_windows_on(
-                workspace,
-                bundle_id,
-                allow_parked,
-                &mut pre_switch_frames,
-            );
-            if let Some(first) = candidates.first() {
-                let remembered_matches = self
-                    .workspaces
-                    .preferred_float_focus(workspace)
-                    .or_else(|| self.workspaces.preferred_focus(workspace))
-                    .is_some_and(|window| candidates.contains(&window));
-                if !remembered_matches {
-                    self.workspaces.remember_focus(workspace, first);
+            let remembered = self
+                .workspaces
+                .preferred_float_focus(workspace)
+                .or_else(|| self.workspaces.preferred_focus(workspace));
+            let mut first_live = None;
+            let mut remembered_is_launch = false;
+            for bundle_id in &launch_bundles {
+                let candidates = self.live_bundle_windows_on(
+                    workspace,
+                    bundle_id,
+                    allow_parked,
+                    &mut pre_switch_frames,
+                );
+                if first_live.is_none() {
+                    first_live = candidates.first().cloned();
                 }
+                if remembered
+                    .as_ref()
+                    .is_some_and(|window| candidates.contains(window))
+                {
+                    remembered_is_launch = true;
+                    break;
+                }
+            }
+            if !remembered_is_launch && let Some(first) = first_live.as_ref() {
+                self.workspaces.remember_focus(workspace, first);
             }
         }
         let mut status = match self.switch_with(
@@ -93,17 +131,33 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let had_choice = self.focus.empty_choice().is_some();
         self.note_workspace_choice(workspace, &outputs, prior);
         let mut refresh_menu = self.focus.empty_choice().is_some() != had_choice;
-        if let Some(bundle_id) = launch_bundle
-            && self.activate_or_launch_for_workspace(
+        if !launch_bundles.is_empty() {
+            let output = output_for(&self.workspaces, workspace, &outputs);
+            let outcome = self.activate_or_launch_for_workspace(
                 workspace,
-                &bundle_id,
+                &launch_bundles,
                 was_focused_on_workspace,
                 focus_before.as_ref(),
                 origin,
                 &outputs,
-            )?
-        {
-            refresh_menu = true;
+            )?;
+            if outcome.focused_existing {
+                refresh_menu = true;
+            }
+            let canvas = self.layout_settings(output).canvas();
+            let stage_changed = self.claim_and_sync_ghost_stage(workspace, canvas);
+            if stage_changed && !self.workspaces.engine(workspace).bound_windows().is_empty() {
+                status.failed += self.layout_workspace(workspace, output, cancelled).failed;
+            }
+            if outcome.launched_any || stage_changed {
+                let visible = self.visible_workspaces(&outputs);
+                status.ghost_displays = self.ghost_displays(&visible).into_boxed_slice();
+                status.close_recheck =
+                    [status.close_recheck, self.earliest_pending_launch_expiry()]
+                        .into_iter()
+                        .flatten()
+                        .min();
+            }
         }
         if refresh_menu {
             let visible = self.visible_workspaces(&outputs);
@@ -115,77 +169,117 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     fn activate_or_launch_for_workspace(
         &mut self,
         workspace: WorkspaceId,
-        bundle_id: &str,
+        launch_bundles: &[String],
         was_focused_on_workspace: bool,
         focus_before: Option<&crate::PhysicalWindowId>,
         origin: CommandOrigin,
         outputs: &macos::DisplayOutputs,
-    ) -> Result<bool, String> {
+    ) -> Result<LaunchOutcome, String> {
         let mut server_frames: CachedServerFrames = None;
-        let live_on_workspace =
-            self.live_bundle_windows_on(workspace, bundle_id, false, &mut server_frames);
-        if let Some(target) = live_on_workspace.first().cloned() {
-            if self.bundle_holds_route(bundle_id) {
-                self.satisfy_pending_launch(bundle_id);
-            }
-            let current = self.current_focus();
-            if current
-                .as_ref()
-                .is_some_and(|window| live_on_workspace.contains(window))
-            {
-                return Ok(false);
-            }
-            if was_focused_on_workspace && current.as_ref() != focus_before {
-                // Repeat press stepped through the workspace's tiles; keep that step.
-                return Ok(false);
-            }
-            let reported = self.backend.focused_window();
-            if self.request_focus(&target, [reported]) {
-                if self.stays_on_screen(&target) {
-                    self.note_requested_shown_focus(&target, workspace, outputs);
+        let mut live_launch_windows = Vec::new();
+        let mut first_live_target = None;
+        let mut launched_any = false;
+
+        for bundle_id in launch_bundles {
+            let live_on_workspace =
+                self.live_bundle_windows_on(workspace, bundle_id, false, &mut server_frames);
+            if !live_on_workspace.is_empty() {
+                if self.bundle_holds_route(bundle_id) {
+                    self.satisfy_pending_launch(bundle_id);
                 }
-                self.workspaces.remember_focus(workspace, &target);
-                self.focus.settle_fullscreen(workspace);
-                let output = output_for(&self.workspaces, workspace, outputs);
-                self.follow_pointer_for_workspace(
-                    origin,
-                    workspace,
-                    output,
-                    WorkspaceFocusOutcome::Focused(target),
-                    outputs,
-                );
-                self.persist_workspace_state_if_changed()?;
-                return Ok(true);
+                if first_live_target.is_none() {
+                    first_live_target = live_on_workspace.first().cloned();
+                }
+                live_launch_windows.extend(live_on_workspace);
+                continue;
             }
-            return Ok(false);
+            if self.bundle_has_live_window(bundle_id, &mut server_frames) {
+                continue;
+            }
+            let key = bundle_id.to_ascii_lowercase();
+            let now = self.backend.now();
+            if self.pending_launches.get(&key).is_some_and(|pending| {
+                pending.workspace == workspace
+                    && now.saturating_duration_since(pending.launched_at) < LAUNCH_DEBOUNCE
+            }) {
+                log_event!("switch launch debounced: {bundle_id} for workspace {workspace}");
+                continue;
+            }
+            if self.backend.launch_application(bundle_id) {
+                log_event!("switch launch: {bundle_id} for workspace {workspace}");
+                let tiled = self.bundle_launches_tiled(bundle_id);
+                let preserved = self
+                    .pending_launches
+                    .get(&key)
+                    .filter(|pending| {
+                        pending.workspace == workspace
+                            && self.is_pending_launch_active(pending, now)
+                    })
+                    .map(|pending| (pending.order, pending.ghost_slot));
+                let (order, ghost_slot) = match preserved {
+                    Some((order, slot)) => (
+                        order,
+                        tiled.then(|| {
+                            slot.unwrap_or_else(|| crate::runtime::ghost::ghost_slot_id(order))
+                        }),
+                    ),
+                    None => {
+                        let seq = self.alloc_launch_seq();
+                        (
+                            seq,
+                            tiled.then(|| crate::runtime::ghost::ghost_slot_id(seq)),
+                        )
+                    }
+                };
+                self.pending_launches.insert(
+                    key,
+                    PendingLaunch {
+                        bundle_id: bundle_id.clone(),
+                        workspace,
+                        launched_at: now,
+                        order,
+                        ghost_slot,
+                        satisfied: false,
+                        claimant: None,
+                    },
+                );
+                launched_any = true;
+            }
         }
 
-        if self.bundle_has_live_window(bundle_id, &mut server_frames) {
-            return Ok(false);
+        let mut focused_existing = false;
+        if let Some(target) = first_live_target {
+            let current = self.current_focus();
+            let already_on_launch = current
+                .as_ref()
+                .is_some_and(|window| live_launch_windows.contains(window));
+            let repeat_stepped = was_focused_on_workspace && current.as_ref() != focus_before;
+            if !already_on_launch && !repeat_stepped {
+                let reported = self.backend.focused_window();
+                if self.request_focus(&target, [reported]) {
+                    if self.stays_on_screen(&target) {
+                        self.note_requested_shown_focus(&target, workspace, outputs);
+                    }
+                    self.workspaces.remember_focus(workspace, &target);
+                    self.focus.settle_fullscreen(workspace);
+                    let output = output_for(&self.workspaces, workspace, outputs);
+                    self.follow_pointer_for_workspace(
+                        origin,
+                        workspace,
+                        output,
+                        WorkspaceFocusOutcome::Focused(target),
+                        outputs,
+                    );
+                    self.persist_workspace_state_if_changed()?;
+                    focused_existing = true;
+                }
+            }
         }
 
-        let key = bundle_id.to_ascii_lowercase();
-        let now = self.backend.now();
-        if self.pending_launches.get(&key).is_some_and(|pending| {
-            pending.workspace == workspace
-                && now.saturating_duration_since(pending.launched_at) < LAUNCH_DEBOUNCE
-        }) {
-            log_event!("switch launch debounced: {bundle_id} for workspace {workspace}");
-            return Ok(false);
-        }
-        if self.backend.launch_application(bundle_id) {
-            log_event!("switch launch: {bundle_id} for workspace {workspace}");
-            self.pending_launches.insert(
-                key,
-                PendingLaunch {
-                    workspace,
-                    launched_at: now,
-                    satisfied: false,
-                    claimant: None,
-                },
-            );
-        }
-        Ok(false)
+        Ok(LaunchOutcome {
+            focused_existing,
+            launched_any,
+        })
     }
 
     fn active_pending_launch(&self, bundle_id: &str) -> Option<&PendingLaunch> {
@@ -351,6 +445,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             pending.satisfied = true;
             pending.claimant = None;
+            pending.ghost_slot = None;
         }
     }
 
@@ -398,6 +493,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if settled {
                 pending.satisfied = true;
                 pending.claimant = None;
+                pending.ghost_slot = None;
             }
             let expired = if pending.satisfied {
                 now.saturating_duration_since(pending.launched_at) >= LAUNCH_DEBOUNCE

@@ -112,14 +112,12 @@ impl GhostPreview {
                 bundle_id: NOTES.to_owned(),
                 frame: rect(right_x, top, right_w, top_h),
                 status: GhostStatus::Launching,
-                dismiss_hint: false,
             },
             GhostSlot {
                 key: 302,
                 bundle_id: BRAVE.to_owned(),
                 frame: rect(right_x, bottom_y, quarter_w, bottom_h),
                 status: GhostStatus::Launching,
-                dismiss_hint: false,
             },
             GhostSlot {
                 key: 303,
@@ -131,7 +129,6 @@ impl GhostPreview {
                     bottom_h,
                 ),
                 status: GhostStatus::Launching,
-                dismiss_hint: false,
             },
         ];
 
@@ -174,7 +171,6 @@ impl GhostPreview {
             bundle_id: SLACK.to_owned(),
             frame: rect(OUTER_GAP, top, usable_w, usable_h),
             status: GhostStatus::LaunchingWorkspace,
-            dismiss_hint: false,
         }];
 
         let hud_row = UiHudDisplay {

@@ -106,7 +106,11 @@ retiles between per-app reads (`Input queue full; command was not queued` reject
 returns non-zero to `spaceman ctl`; pause, quit, or hotkey loss clears the queue). Pointer tracking
 reads window-server geometry without main-thread Accessibility calls. Workspace switches reveal
 incoming parked windows before hiding outgoing ones; if window-server confirmation times out, the
-switch rolls back and re-parks pending incoming windows.
+switch rolls back and re-parks pending incoming windows. When switching to a workspace configured
+with `[[workspaces]] launch` (single bundle ID or ordered array), closed tiled apps reserve in-memory
+layout slots and show non-activating click-through Ghost Slots on that display until each window
+binds (or the 15 s launch timeout reclaims the space), so faster apps land directly in their final
+split frames without shifting as slower apps finish starting.
 
 ## Send Tab to Workspace
 

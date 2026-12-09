@@ -10,6 +10,10 @@ use super::{Engine, WindowMinimums};
 impl Engine {
     pub(crate) fn toggle_axis(&mut self) {
         self.layout.toggle_root_axis();
+        if let Some(stage) = &mut self.ghost_stage {
+            stage.layout.toggle_root_axis();
+            stage.fit = None;
+        }
         self.commit_layout();
     }
 
@@ -103,6 +107,24 @@ impl Engine {
         let Some(slot) = self.slot_for_window(window) else {
             return false;
         };
+        if let Some(base) = self.ghost_stage.as_ref().map(|stage| stage.layout.clone()) {
+            let mut layout = base.clone();
+            if !layout.create_implicit_split(slot, direction) || !layout.regroups(&base) {
+                return false;
+            }
+            let real = self.retain_real_layout(
+                &layout,
+                crate::config::LayoutMode::Columns,
+                crate::Rect::default(),
+            );
+            if let Some(stage) = &mut self.ghost_stage {
+                stage.layout = layout;
+                stage.fit = None;
+            }
+            self.layout = real;
+            self.commit_layout();
+            return true;
+        }
         let mut layout = self.layout.clone();
         if !layout.create_implicit_split(slot, direction) || !layout.regroups(&self.layout) {
             return false;
@@ -149,6 +171,20 @@ impl Engine {
         if !op(&mut layout, slot) {
             return false;
         }
+        if self.ghost_stage.is_some() {
+            let real = self.retain_real_layout(
+                &layout,
+                crate::config::LayoutMode::Columns,
+                crate::Rect::default(),
+            );
+            if let Some(stage) = &mut self.ghost_stage {
+                stage.layout = layout;
+                stage.fit = None;
+            }
+            self.layout = real;
+            self.commit_layout();
+            return true;
+        }
         self.layout = layout;
         self.commit_layout();
         true
@@ -164,6 +200,23 @@ impl Engine {
         let Some(slot) = self.slot_for_window(window) else {
             return false;
         };
+        if let Some(mut layout) = self.ghost_stage.as_ref().map(|stage| stage.layout.clone()) {
+            if !op(&mut layout, slot) {
+                return false;
+            }
+            let real = self.retain_real_layout(
+                &layout,
+                crate::config::LayoutMode::Columns,
+                crate::Rect::default(),
+            );
+            if let Some(stage) = &mut self.ghost_stage {
+                stage.layout = layout;
+                stage.fit = None;
+            }
+            self.layout = real;
+            self.commit_layout();
+            return true;
+        }
         let mut layout = self.layout.clone();
         if !op(&mut layout, slot) {
             return false;
@@ -194,6 +247,23 @@ impl Engine {
             known: Some(&known),
             floor: crate::layout_tree::MIN_TILE_EXTENT + settings.spacing.inner.max(0),
         };
+        if let Some(stage) = &mut self.ghost_stage {
+            if let Some(tree) = stage
+                .fit
+                .as_mut()
+                .and_then(|fit| fit.tree.as_mut())
+                .filter(|tree| tree.regroups(&stage.layout))
+            {
+                let mut edited = tree.clone();
+                if !op(&mut edited, slot, floors) {
+                    return false;
+                }
+                *tree = edited;
+                self.invalidate();
+                return true;
+            }
+            return self.edit_shown(slot, |layout, slot| op(layout, slot, floors));
+        }
         let requested = &self.layout;
         let Some(tree) = self
             .fit

@@ -11,6 +11,32 @@ impl MainThreadAgent {
         }
     }
 
+    pub(super) fn set_ghost_displays(&mut self, displays: Vec<UiGhostDisplay>) {
+        self.latest_ghost_displays = displays;
+        self.sync_ghost_displays();
+    }
+
+    pub(super) fn clear_ghost_displays(&mut self) {
+        self.latest_ghost_displays.clear();
+        self.sync_ghost_displays();
+    }
+
+    pub(super) fn sync_ghost_displays(&mut self) {
+        let suppressed = !self.automatic
+            || !self.accessibility
+            || self.exit_intent.is_some()
+            || self.command_tab_open();
+        let effective = if suppressed {
+            Vec::new()
+        } else {
+            self.latest_ghost_displays.clone()
+        };
+        if self.last_ghost_displays != effective {
+            self.last_ghost_displays.clone_from(&effective);
+            self.bridge.publish_ghost_displays(effective);
+        }
+    }
+
     pub(super) fn clear_focus_cues(&mut self) {
         self.latest_focus_cues = UiFocusCues::default();
         self.sync_focus_cues();
@@ -126,6 +152,9 @@ impl MainThreadAgent {
         let was_trusted = self.accessibility;
         let trusted = macos::accessibility_trusted();
         self.accessibility = trusted;
+        if trusted != was_trusted {
+            self.sync_ghost_displays();
+        }
         status_item::set_accessibility(trusted);
         if trusted && !was_trusted {
             clear_accessibility_required_error(&mut self.last_error);

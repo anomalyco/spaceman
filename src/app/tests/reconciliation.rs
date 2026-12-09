@@ -359,7 +359,7 @@ fn early_open_event_rechecks_until_the_new_window_can_split_its_sibling() {
             now,
             until,
             Some(&opening.app),
-            status.missing_frontmost_window.as_ref(),
+            status.missing_frontmost_window.as_deref(),
         )
         .unwrap();
     }
@@ -377,7 +377,7 @@ fn early_open_event_rechecks_until_the_new_window_can_split_its_sibling() {
             now,
             until,
             Some(&opening.app),
-            status.missing_frontmost_window.as_ref()
+            status.missing_frontmost_window.as_deref()
         )
         .is_none()
     );

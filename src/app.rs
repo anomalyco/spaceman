@@ -72,9 +72,10 @@ pub use app_loop::{MainThreadAgent, TickOutcome};
 pub use arrange::undo_partial_restore_message;
 pub use bridge::{
     HUD_MAX_DISPLAYS, HUD_MAX_FLOATING, HUD_MAX_TILES, HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT,
-    UiAction, UiAgentSnapshot, UiBridge, UiDragOutline, UiFocusBorder, UiFocusCues, UiHudDisplay,
-    UiHudEvent, UiHudKind, UiHudLayout, UiHudScrub, UiHudTile, UiHudToast, UiHudWorkspace,
-    UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus, UiWindowOverlayNews, hud_preview_rect,
+    UiAction, UiAgentSnapshot, UiBridge, UiDragOutline, UiFocusBorder, UiFocusCues, UiGhostDisplay,
+    UiGhostSlot, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout, UiHudScrub, UiHudTile,
+    UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus,
+    UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
     UiSwitcherApp, UiSwitcherDisplay, UiSwitcherDrop, UiSwitcherFloat, UiSwitcherSelection,

@@ -1,6 +1,6 @@
 //! Pure Rune view functions for Ghost Slots: a single continuous squircle recessed well,
-//! real macOS icon (with geometric reticle fallback), title-free app display name, breathing
-//! `"Launching…"` indicator, and optional understated `esc` dismiss hint.
+//! real macOS icon (with geometric reticle fallback), title-free app display name, and
+//! breathing `"Launching…"` indicator.
 
 use std::collections::HashMap;
 
@@ -87,41 +87,6 @@ pub fn app_icon_el(
                     .color(pal.quiet()),
             ),
         )
-}
-
-fn dismiss_hint_el(width: f32, hair: f32, pal: Palette) -> El {
-    let (badge_fill, badge_rim) = pal.esc_badge();
-    let cap = row()
-        .key("esc-cap")
-        .h(18.0)
-        .px(6.0)
-        .center()
-        .radius(5.0)
-        .continuous_corners()
-        .fill(badge_fill)
-        .border(hair, badge_rim)
-        .child(
-            text("esc")
-                .key("esc-legend")
-                .font(TextStyle::new(10.0, 530.0).lh(12.0))
-                .color(pal.faint()),
-        );
-    let mut hint = row()
-        .key("dismiss-hint")
-        .pin(None, Some(13.0), Some(15.0), None)
-        .gap(6.0)
-        .center_y()
-        .opacity(0.84)
-        .child(cap);
-    if width >= 360.0 {
-        hint = hint.child(
-            text("Dismiss")
-                .key("dismiss-label")
-                .font(TextStyle::new(10.5, 450.0).lh(13.0))
-                .color(pal.faint()),
-        );
-    }
-    hint
 }
 
 /// Renders one Ghost Slot as a pure Rune element positioned inside `screen`.
@@ -255,9 +220,6 @@ pub fn ghost_slot_el(
 
     if !reduce_motion {
         card = card.motion(TRAVEL);
-    }
-    if slot.dismiss_hint && tier.shows_dismiss_hint(width, height) {
-        card = card.child(dismiss_hint_el(width, hair, pal));
     }
     card
 }

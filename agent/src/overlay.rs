@@ -152,6 +152,49 @@ pub fn reduce_motion() -> bool {
     false
 }
 
+/// Dispatches bridge overlay news across the Switcher, HUD, Window Overlay, Drag Outline,
+/// Focus Cues, and Ghost Slots drivers on the main thread.
+pub(crate) fn apply_news(ui: &crate::Ui, news: &mut spaceman::app::UiNews) {
+    if let (Some(switcher_state), Some(driver)) = (news.switcher.take(), &ui.switcher_driver) {
+        if switcher_state.open
+            && let Some(hud) = &ui.hud_driver
+        {
+            hud.dismiss();
+        }
+        driver.apply(switcher_state);
+    }
+    let switcher_open = ui
+        .switcher_driver
+        .as_ref()
+        .is_some_and(crate::switcher::SwitcherDriver::is_open);
+    if !switcher_open && let Some(driver) = &ui.hud_driver {
+        if let Some(hud_scrub) = news.hud_scrub.take() {
+            driver.scrub(hud_scrub);
+        }
+        if let Some(hud_event) = news.hud.take() {
+            driver.trigger(hud_event);
+        }
+        if let Some(toast) = news.toast.take() {
+            driver.trigger_toast(toast);
+        }
+    }
+    if let (Some(overlay), Some(driver)) = (news.window_overlay.take(), &ui.window_overlay) {
+        driver.apply(overlay);
+    }
+    if let (Some(drag_outline), Some(driver)) = (news.drag_outline.take(), &ui.drag_overlay) {
+        driver.apply(drag_outline);
+    }
+    if let (Some(focus_cues), Some(driver)) = (news.focus_cues.take(), &ui.focus_overlay) {
+        driver.apply(focus_cues);
+    }
+    crate::ghost_overlay::sync_live(
+        ui.ghost_overlay.as_ref(),
+        news.ghost_displays.take(),
+        switcher_open,
+        ui.agent.as_ref(),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

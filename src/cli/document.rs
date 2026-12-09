@@ -10,7 +10,7 @@ use spaceman::{
     DisplaySelector, WorkspaceId, Workspaces,
     config::{
         Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows,
-        UpdateChannel, config_path, lock_config, write_config_atomic,
+        UpdateChannel, WorkspaceLaunch, config_path, lock_config, write_config_atomic,
     },
     spacing::{Spacing, SpacingKey, check_outer},
     swipe::{Fingers, SwipeThreshold},
@@ -302,7 +302,7 @@ pub(crate) struct WorkspaceDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch: Option<String>,
+    pub launch: Option<WorkspaceLaunch>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -559,11 +559,11 @@ impl ConfigDoc {
             .and_then(|entry| entry.monitor.as_deref())
     }
 
-    pub(crate) fn workspace_launch(&self, workspace: WorkspaceId) -> Option<&str> {
+    pub(crate) fn workspace_launch_spec(&self, workspace: WorkspaceId) -> Option<&WorkspaceLaunch> {
         self.workspaces
             .iter()
             .find(|entry| entry.workspace == workspace)
-            .and_then(|entry| entry.launch.as_deref())
+            .and_then(|entry| entry.launch.as_ref())
     }
 
     pub(crate) fn active_workspaces(&self) -> Vec<WorkspaceId> {

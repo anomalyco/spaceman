@@ -243,13 +243,13 @@ pub(crate) fn workspaces_help(executable: &str) -> String {
         &format!(
             "  {executable} workspaces assign <ws> <main|secondary|display-name-or-uuid> [--json]"
         ),
-        &format!("  {executable} workspaces launch <ws> (<bundle-id> | --clear) [--json]"),
+        &format!("  {executable} workspaces launch <ws> (<bundle-id>... | --clear) [--json]"),
         &format!("  {executable} workspaces clear <ws> [--json]"),
         "",
         "Notes:",
         "  - Workspaces 1-5 default to 'main'; workspaces 6-10 default to 'secondary'.",
         "  - Named workspaces A-Z are opt-in and default to 'main'.",
-        "  - 'launch' opens <bundle-id> when switching to <ws> if the app has no open windows.",
+        "  - 'launch' opens one or more <bundle-id>s when switching to <ws> if closed.",
         "  - Use 'spaceman displays' to inspect display names and UUIDs.",
     ]
     .join("\n")

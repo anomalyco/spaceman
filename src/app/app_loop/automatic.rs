@@ -35,6 +35,7 @@ impl MainThreadAgent {
             // once the slide settles (#334).
             self.last_activity = Instant::now();
             self.set_drag_outline(None);
+            self.clear_ghost_displays();
             self.clear_focus_cues();
             if self.worker.is_interruptible_busy() {
                 self.cancelled.store(true, Ordering::Release);
@@ -86,6 +87,7 @@ impl MainThreadAgent {
             self.gesture_tracker.clear();
             self.worker_gesture_in_flight = false;
             self.set_drag_outline(None);
+            self.clear_ghost_displays();
             self.clear_focus_cues();
             if self.worker.is_interruptible_busy() {
                 self.cancelled.store(true, Ordering::Release);
@@ -172,7 +174,8 @@ impl MainThreadAgent {
                 if window_created || event_dirty {
                     self.last_activity = now;
                 }
-                refresh_due_awake(
+                let mut cleared_for_sleep = false;
+                let due = refresh_due_awake(
                     &mut self.last_refresh,
                     now,
                     fallback_refresh_interval(now.saturating_duration_since(self.last_activity)),
@@ -182,8 +185,18 @@ impl MainThreadAgent {
                         recheck_due: self.observation_recheck.is_some_and(|at| now >= at),
                         activation_ready,
                     },
-                    macos::displays_asleep,
-                )
+                    || {
+                        let asleep = macos::displays_asleep();
+                        if asleep {
+                            cleared_for_sleep = true;
+                        }
+                        asleep
+                    },
+                );
+                if cleared_for_sleep {
+                    self.clear_ghost_displays();
+                }
+                due
             }
             && match tick_outputs.take() {
                 Some(outputs) => self

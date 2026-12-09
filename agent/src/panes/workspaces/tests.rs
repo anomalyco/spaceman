@@ -542,7 +542,7 @@ fn launch_menu_lists_routed_apps_first_and_round_trips_config() {
     let two = WorkspaceId::TWO;
     ui.open_launch_menu(two);
     assert_eq!(ui.menu, Some(Menu::Launch(two)));
-    let candidates = launch_candidates(&ui, two, None);
+    let candidates = launch_candidates(&ui, two, &[]);
     assert_eq!(
         candidates.first().map(|(id, _)| id.as_str()),
         Some("com.tinyspeck.slackmacgap"),

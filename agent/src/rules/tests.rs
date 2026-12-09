@@ -781,3 +781,32 @@ fn dotted_and_inline_subtable_edits_keep_detached_comments_in_section_order() {
         "emptied root inline shortcuts lost or teleported comment:\n{saved_empty}"
     );
 }
+
+#[test]
+fn multi_app_workspace_launch_survives_monitor_edits_in_settings_doc() {
+    let source = concat!(
+        "version = 1\n\n",
+        "[[workspaces]]\n",
+        "workspace = 3\n",
+        "monitor = \"secondary\"\n",
+        "launch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\"]\n",
+    );
+    let mut doc = Doc::parse(source);
+    assert_eq!(
+        doc.launches(ws("3")),
+        vec![
+            "com.mitchellh.ghostty".to_owned(),
+            "com.apple.Notes".to_owned()
+        ]
+    );
+    doc.set_monitor(ws("3"), None);
+    assert_eq!(doc.monitor(ws("3")), None);
+    assert_eq!(
+        doc.launches(ws("3")),
+        vec![
+            "com.mitchellh.ghostty".to_owned(),
+            "com.apple.Notes".to_owned()
+        ]
+    );
+    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
+}

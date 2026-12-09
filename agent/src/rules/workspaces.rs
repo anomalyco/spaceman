@@ -14,9 +14,34 @@ impl Doc {
         self.workspace_field(workspace, "monitor")
     }
 
-    /// The bundle ID `workspace` launches on switch when closed (`launch = "..."`), if set.
+    /// Every bundle ID `workspace` launches on switch when closed (`launch = "..."` or `[...] `).
+    pub fn launches(&self, workspace: WorkspaceId) -> Vec<String> {
+        let item = match self.doc.get("workspaces") {
+            Some(Item::ArrayOfTables(tables)) => tables
+                .iter()
+                .find(|table| table_workspace(*table) == Some(workspace))
+                .and_then(|table| table.get("launch")),
+            Some(Item::Value(Value::Array(entries))) => entries
+                .iter()
+                .filter_map(Value::as_inline_table)
+                .find(|table| table_workspace(*table) == Some(workspace))
+                .and_then(|table| TableLike::get(table, "launch")),
+            _ => None,
+        };
+        match item.and_then(Item::as_value) {
+            Some(Value::String(bundle_id)) => vec![bundle_id.value().clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The primary bundle ID `workspace` launches on switch when closed, if set.
     pub fn launch(&self, workspace: WorkspaceId) -> Option<String> {
-        self.workspace_field(workspace, "launch")
+        self.launches(workspace).into_iter().next()
     }
 
     fn workspace_field(&self, workspace: WorkspaceId, key: &str) -> Option<String> {

@@ -705,6 +705,12 @@ impl Workspaces {
         self.engine(workspace).model().slot(slot).is_some()
     }
 
+    pub(crate) fn clear_ghost_stages(&mut self) {
+        for engine in &mut self.engines {
+            engine.clear_ghost_stage();
+        }
+    }
+
     pub(crate) fn inactive_windows_except(
         &self,
         visible: &HashSet<WorkspaceId>,

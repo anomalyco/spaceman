@@ -12,6 +12,7 @@ const REVEAL_REWRITE_INTERVAL: Duration = Duration::from_millis(100);
 use super::commands::{CommandOrigin, WorkspaceFocusOutcome};
 
 mod batch;
+mod ghost;
 mod launch;
 pub(in crate::app) use launch::CachedServerFrames;
 mod moves;

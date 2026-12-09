@@ -1,4 +1,5 @@
 mod edits;
+pub(crate) mod ghost;
 mod space_snapshot;
 pub(crate) use space_snapshot::EngineSpaceSnapshot;
 
@@ -29,6 +30,8 @@ pub struct Engine {
     // Only the requested layout above is persisted. The fit is shared by
     // placement, navigation and HUD previews until its inputs change.
     fit: Option<DisplayFit>,
+    /// Pure in-memory reservation tree while `PendingLaunch` tiles are booting.
+    ghost_stage: Option<ghost::GhostStage>,
     insertion_focus: Option<crate::SlotId>,
     /// Slots in the order they last had focus, most recent first, kept only in
     /// memory. A native tab keeps its slot, so it keeps its place here.
@@ -47,6 +50,7 @@ pub struct Engine {
 pub(crate) struct LayoutSnapshot {
     layout: LayoutTree,
     fit: Option<DisplayFit>,
+    ghost_stage: Option<ghost::GhostStage>,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +273,7 @@ impl Engine {
         self.evidence.previous_placements.clear();
         self.evidence.previous_frames.clear();
         self.sync_layout(None, mode, output);
+        self.prune_ghost_stage_real_slots(mode, output);
         self.invalidate_layout();
         slots
     }
@@ -287,6 +292,7 @@ impl Engine {
             .position(|slot| slot.bound_window() == Some(window))?;
         let slot = self.model.workspace.slots.remove(index);
         self.sync_layout(None, mode, output);
+        self.prune_ghost_stage_real_slots(mode, output);
         self.evidence.previous_placements.remove(&slot.id);
         self.evidence.previous_frames.remove(&slot.id);
         self.invalidate_layout();
@@ -317,6 +323,7 @@ impl Engine {
             .previous_frames
             .retain(|id, _| slots.iter().any(|slot| slot.id == *id));
         self.sync_layout(None, mode, output);
+        self.prune_ghost_stage_real_slots(mode, output);
         self.invalidate_layout();
         true
     }
@@ -403,7 +410,18 @@ impl Engine {
         self.focus_order.iter().position(|&id| id == slot)
     }
 
-    fn display_layout(&self) -> &LayoutTree {
+    pub(super) fn display_layout(&self) -> &LayoutTree {
+        if let Some(stage) = &self.ghost_stage {
+            return stage
+                .fit
+                .as_ref()
+                .and_then(|fit| fit.tree.as_ref())
+                .unwrap_or(&stage.layout);
+        }
+        self.real_display_layout()
+    }
+
+    fn real_display_layout(&self) -> &LayoutTree {
         self.fit
             .as_ref()
             .and_then(|fit| fit.tree.as_ref())
@@ -453,6 +471,7 @@ impl Engine {
         LayoutSnapshot {
             layout: self.layout.clone(),
             fit: self.fit.clone(),
+            ghost_stage: self.ghost_stage.clone(),
         }
     }
 
@@ -460,11 +479,40 @@ impl Engine {
     pub(crate) fn restore_layout_snapshot(&mut self, snapshot: LayoutSnapshot) {
         self.layout = snapshot.layout;
         self.fit = snapshot.fit;
+        self.ghost_stage = snapshot.ghost_stage;
         self.invalidate();
     }
 
     /// Commit an already-edited layout tree as the workspace's requested layout.
     pub(crate) fn commit_layout_tree(&mut self, layout: LayoutTree) {
+        if self.ghost_stage.is_some() {
+            let real_only =
+                self.retain_real_layout(&layout, LayoutMode::Columns, crate::Rect::default());
+            if let Some(stage) = &mut self.ghost_stage {
+                let mut desired: Vec<crate::SlotId> = self
+                    .model
+                    .workspace
+                    .slots
+                    .iter()
+                    .map(|slot| slot.id)
+                    .collect();
+                desired.extend(stage.slots.iter().copied());
+                let mut next_stage = layout;
+                next_stage.sync_ids(
+                    next_stage.root_axis(),
+                    &desired,
+                    self.insertion_focus,
+                    LayoutMode::Columns,
+                    crate::Rect::default(),
+                    None,
+                );
+                stage.layout = next_stage;
+                stage.fit = None;
+            }
+            self.layout = real_only;
+            self.commit_layout();
+            return;
+        }
         self.layout = layout;
         self.commit_layout();
     }
@@ -474,6 +522,9 @@ impl Engine {
         settings: &Settings,
         minimums: &std::collections::HashMap<PhysicalWindowId, (i32, i32)>,
     ) -> bool {
+        if let Some(changed) = self.fit_ghost_minimums(settings, minimums) {
+            return changed;
+        }
         let output = settings.canvas();
         let slots = self.slot_minimums(settings, minimums);
         if slots.is_empty() {
@@ -514,7 +565,7 @@ impl Engine {
     }
 
     pub(crate) fn preview(&self, output: crate::Rect) -> Vec<crate::Rect> {
-        self.display_layout()
+        self.real_display_layout()
             .placements(output)
             .into_iter()
             .map(|(_, frame)| frame)

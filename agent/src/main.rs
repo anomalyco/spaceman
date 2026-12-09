@@ -406,7 +406,7 @@ impl Ui {
             }
         }
         for workspace in spaceman::WorkspaceId::all() {
-            if let Some(bundle_id) = self.doc.launch(workspace) {
+            for bundle_id in self.doc.launches(workspace) {
                 self.apps.get(&bundle_id);
             }
         }
@@ -525,8 +525,8 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     let Some(bridge) = ui.bridge.clone() else {
         return changed;
     };
-    let news = bridge.take_news();
-    if let Some(mut snapshot) = news.snapshot {
+    let mut news = bridge.take_news();
+    if let Some(mut snapshot) = news.snapshot.take() {
         onboarding::filter_agent_snapshot(ui, &mut snapshot);
         if let Some(driver) = &ui.hud_driver {
             driver.set_enabled(snapshot.hud);
@@ -537,44 +537,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             changed |= onboarding::poll(ui, tx);
         }
     }
-    if let (Some(switcher_state), Some(driver)) = (news.switcher, &ui.switcher_driver) {
-        if switcher_state.open
-            && let Some(hud) = &ui.hud_driver
-        {
-            hud.dismiss();
-        }
-        driver.apply(switcher_state);
-    }
-    let switcher_open = ui
-        .switcher_driver
-        .as_ref()
-        .is_some_and(switcher::SwitcherDriver::is_open);
-    if !switcher_open && let Some(driver) = &ui.hud_driver {
-        if let Some(hud_scrub) = news.hud_scrub {
-            driver.scrub(hud_scrub);
-        }
-        if let Some(hud_event) = news.hud {
-            driver.trigger(hud_event);
-        }
-        if let Some(toast) = news.toast {
-            driver.trigger_toast(toast);
-        }
-    }
-    if let Some(overlay) = news.window_overlay
-        && let Some(driver) = &ui.window_overlay
-    {
-        driver.apply(overlay);
-    }
-    if let Some(drag_outline) = news.drag_outline
-        && let Some(driver) = &ui.drag_overlay
-    {
-        driver.apply(drag_outline);
-    }
-    if let Some(focus_cues) = news.focus_cues
-        && let Some(driver) = &ui.focus_overlay
-    {
-        driver.apply(focus_cues);
-    }
+    overlay::apply_news(ui, &mut news);
     if let Some(inventory) = news.inventory {
         changed |= onboarding::inventory(ui, inventory);
     }

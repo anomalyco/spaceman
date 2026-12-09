@@ -50,7 +50,7 @@ impl Palette {
         self.pick(oklch(0.82, 0.007, HUE), oklch(0.35, 0.010, HUE))
     }
 
-    /// Tertiary ink: `"Launching…"` status and `esc` dismiss hint.
+    /// Tertiary ink: `"Launching…"` status.
     #[must_use]
     pub fn faint(self) -> Color {
         self.pick(oklch(0.64, 0.009, HUE), oklch(0.49, 0.010, HUE))
@@ -116,18 +116,6 @@ impl Palette {
     #[must_use]
     pub fn status_dot(self) -> Color {
         self.pick(oklch(0.74, 0.010, HUE), oklch(0.44, 0.012, HUE))
-    }
-
-    /// Mini `esc` keycap fill and border.
-    #[must_use]
-    pub fn esc_badge(self) -> (Color, Color) {
-        self.pick(
-            (Color::WHITE.alpha(0.05), Color::WHITE.alpha(0.11)),
-            (
-                oklch(0.20, 0.010, HUE).alpha(0.05),
-                oklch(0.20, 0.010, HUE).alpha(0.13),
-            ),
-        )
     }
 
     /// Geometric fallback squircle gradient `(top, bottom)` and rim `(top, bottom)`.

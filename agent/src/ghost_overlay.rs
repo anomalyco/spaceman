@@ -9,7 +9,7 @@
 //! | What changes                    | What moves                                    | Spring (duration / bounce) |
 //! | ------------------------------- | --------------------------------------------- | -------------------------- |
 //! | A ghost slot appears            | fades in and settles from `.985` scale        | `.14 / 0`                  |
-//! | Its window arrives or `Esc`     | fades out cleanly                             | `.11 / 0`                  |
+//! | Its window arrives or expires   | fades out cleanly                             | `.11 / 0`                  |
 //! | A sibling arrives and reflows   | remaining ghost slots glide to their new rect | `.20 / 0`                  |
 //! | Waiting on launch               | status dot breathes softly                    | `2.4 s` opacity loop       |
 //!
@@ -29,7 +29,11 @@ use rune::{
     Cx, DisplayTarget, El, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput, OverlayOptions,
     OverlayPlacement, OverlaySpec, Tx, el,
 };
-use spaceman::{Rect, WorkspaceId, macos::CLICK_THROUGH_OVERLAY_LEVEL};
+use spaceman::{
+    Rect, WorkspaceId,
+    app::{UiAgentSnapshot, UiGhostDisplay, UiGhostSlot},
+    macos::CLICK_THROUGH_OVERLAY_LEVEL,
+};
 
 #[allow(unused_imports)]
 pub use card::{app_icon_el, ghost_display_el, ghost_slot_el};
@@ -80,8 +84,32 @@ pub struct GhostSlot {
     pub frame: Rect,
     /// Current launch status shown beneath the app display name.
     pub status: GhostStatus,
-    /// Whether this slot carries the display's understated `esc` dismiss hint.
-    pub dismiss_hint: bool,
+}
+
+impl From<UiGhostSlot> for GhostSlot {
+    fn from(slot: UiGhostSlot) -> Self {
+        Self {
+            key: slot.key,
+            bundle_id: slot.bundle_id,
+            frame: slot.frame,
+            status: if slot.single {
+                GhostStatus::LaunchingWorkspace
+            } else {
+                GhostStatus::Launching
+            },
+        }
+    }
+}
+
+impl From<UiGhostDisplay> for GhostDisplay {
+    fn from(display: UiGhostDisplay) -> Self {
+        Self {
+            display_id: display.display_id,
+            screen: display.screen,
+            workspace: display.workspace,
+            slots: display.slots.into_iter().map(GhostSlot::from).collect(),
+        }
+    }
 }
 
 /// Active ghost slots on a single display, paired with the display's global bounds.
@@ -146,31 +174,12 @@ impl SlotTier {
     pub const fn shows_status(self) -> bool {
         matches!(self, Self::Hero | Self::Regular)
     }
-
-    #[must_use]
-    pub fn shows_dismiss_hint(self, width: f32, height: f32) -> bool {
-        matches!(self, Self::Hero | Self::Regular) && width >= 220.0 && height >= 180.0
-    }
 }
 
 /// Converts a global `GhostSlot` frame on `screen` into display-local `(x, y, width, height)`.
 #[must_use]
 pub const fn local_rect(slot: &GhostSlot, screen: Rect) -> (f32, f32, f32, f32) {
     overlay::local_rect(slot.frame, screen)
-}
-
-/// Marks only the top-rightmost ghost slot on a display with `dismiss_hint = true`, so a group
-/// of adjacent ghost slots states `esc` once rather than repeating it in every tile.
-pub fn mark_primary_dismiss_hint(slots: &mut [GhostSlot]) {
-    for slot in slots.iter_mut() {
-        slot.dismiss_hint = false;
-    }
-    if let Some(primary) = slots
-        .iter_mut()
-        .max_by_key(|slot| (-slot.frame.y, slot.frame.x + slot.frame.width))
-    {
-        primary.dismiss_hint = true;
-    }
 }
 
 /// Human-friendly fallback app name when an app bundle is not installed on the current machine.
@@ -280,6 +289,7 @@ struct SharedGhostPanels {
     panels: Vec<OverlayHandle<PanelState>>,
     assigned: Vec<Option<u32>>,
     desired: Vec<GhostDisplay>,
+    suppressed: bool,
     catalog: apps::Catalog,
     last_connected: HashMap<String, u32>,
 }
@@ -324,6 +334,7 @@ pub fn install<S: 'static>(
             panels,
             assigned,
             desired: Vec::new(),
+            suppressed: false,
             catalog: apps::Catalog::with_shared(shared_apps),
             last_connected: HashMap::new(),
         })),
@@ -337,13 +348,34 @@ pub fn install<S: 'static>(
     driver
 }
 
+/// Forwards bridge Ghost Slot news and suppression state (`switcher_open`, paused, untrusted)
+/// to `driver`, skipping work when nothing changed.
+pub fn sync_live(
+    driver: Option<&GhostOverlayDriver>,
+    news: Option<Vec<UiGhostDisplay>>,
+    switcher_open: bool,
+    agent: Option<&UiAgentSnapshot>,
+) {
+    let Some(driver) = driver else {
+        return;
+    };
+    let suppressed = switcher_open
+        || agent.is_some_and(|snapshot| !snapshot.automatic || !snapshot.accessibility);
+    driver.apply(
+        news.map(|list| list.into_iter().map(GhostDisplay::from).collect()),
+        suppressed,
+    );
+}
+
 impl GhostOverlayDriver {
-    /// Applies the active ghost-slot reservations per display on the main thread.
-    #[allow(dead_code)]
-    pub fn apply(&self, mut displays: Vec<GhostDisplay>) {
-        for display in &mut displays {
-            if !display.slots.iter().any(|slot| slot.dismiss_hint) {
-                mark_primary_dismiss_hint(&mut display.slots);
+    /// Applies the active ghost-slot reservations and suppression state on the main thread.
+    pub fn apply(&self, next: Option<Vec<GhostDisplay>>, suppressed: bool) {
+        {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            if next.is_none() && shared.suppressed == suppressed {
+                return;
             }
         }
         let connected = overlay::display_ids();
@@ -351,7 +383,10 @@ impl GhostOverlayDriver {
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
-        shared.desired = displays;
+        if let Some(displays) = next {
+            shared.desired = displays;
+        }
+        shared.suppressed = suppressed;
         shared.last_connected.clone_from(&connected);
         self.reconcile_locked(&mut shared, &connected, reduce_motion);
     }
@@ -377,7 +412,12 @@ impl GhostOverlayDriver {
     ) {
         let mut by_native: HashMap<u32, GhostDisplay> = HashMap::new();
         let mut wanted: Vec<u32> = Vec::new();
-        for display in &shared.desired {
+        let active_desired = if shared.suppressed {
+            &[][..]
+        } else {
+            shared.desired.as_slice()
+        };
+        for display in active_desired {
             if display.slots.is_empty() {
                 continue;
             }
@@ -524,7 +564,6 @@ mod tests {
             bundle_id: bundle_id.to_owned(),
             frame,
             status: GhostStatus::Launching,
-            dismiss_hint: false,
         }
     }
 
@@ -542,17 +581,14 @@ mod tests {
     fn slot_tier_scales_down_and_hides_subtitle_on_compact_and_micro_tiles() {
         assert_eq!(SlotTier::classify(1256.0, 748.0), SlotTier::Hero);
         assert!(SlotTier::Hero.shows_title() && SlotTier::Hero.shows_status());
-        assert!(SlotTier::Hero.shows_dismiss_hint(1256.0, 748.0));
 
         assert_eq!(SlotTier::classify(307.0, 369.0), SlotTier::Regular);
         assert!(SlotTier::Regular.shows_title() && SlotTier::Regular.shows_status());
-        assert!(SlotTier::Regular.shows_dismiss_hint(307.0, 369.0));
 
         let compact = SlotTier::classify(160.0, 360.0);
         assert_eq!(compact, SlotTier::Compact);
         assert_eq!(compact.icon_size(160.0, 360.0), 28.0);
         assert!(compact.shows_title() && !compact.shows_status());
-        assert!(!compact.shows_dismiss_hint(160.0, 360.0));
 
         let micro = SlotTier::classify(92.0, 140.0);
         assert_eq!(micro, SlotTier::Micro);
@@ -561,19 +597,28 @@ mod tests {
     }
 
     #[test]
-    fn mark_primary_dismiss_hint_picks_top_rightmost_slot_once() {
-        let mut slots = vec![
-            slot(1, "com.apple.Notes", rect(644, 40, 624, 369)),
-            slot(2, "com.brave.Browser", rect(644, 419, 307, 369)),
-            slot(3, "com.tinyspeck.slackmacgap", rect(961, 419, 307, 369)),
-        ];
-        slots[1].dismiss_hint = true;
-        slots[2].dismiss_hint = true;
-        mark_primary_dismiss_hint(&mut slots);
-        assert_eq!(
-            slots.iter().map(|s| s.dismiss_hint).collect::<Vec<_>>(),
-            vec![true, false, false]
-        );
+    fn ui_ghost_display_converts_single_and_multi_slot_statuses_cleanly() {
+        let converted = GhostDisplay::from(UiGhostDisplay {
+            display_id: "main".to_owned(),
+            screen: rect(0, 0, 1280, 800),
+            workspace: Some(WorkspaceId::TWO),
+            slots: vec![
+                UiGhostSlot {
+                    key: 1,
+                    bundle_id: "com.tinyspeck.slackmacgap".to_owned(),
+                    frame: rect(0, 0, 1280, 800),
+                    single: true,
+                },
+                UiGhostSlot {
+                    key: 2,
+                    bundle_id: "com.apple.Notes".to_owned(),
+                    frame: rect(640, 0, 640, 800),
+                    single: false,
+                },
+            ],
+        });
+        assert_eq!(converted.slots[0].status, GhostStatus::LaunchingWorkspace);
+        assert_eq!(converted.slots[1].status, GhostStatus::Launching);
     }
 
     #[test]

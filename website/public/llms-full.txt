@@ -56,6 +56,14 @@ workspace = 1
 monitor = "main"
 
 [[workspaces]]
+workspace = 2
+launch = "com.tinyspeck.slackmacgap"
+
+[[workspaces]]
+workspace = 3
+launch = ["com.mitchellh.ghostty", "com.apple.Notes", "com.brave.Browser"]
+
+[[workspaces]]
 workspace = "C"
 monitor = "Studio Display"
 
@@ -81,6 +89,8 @@ Rule actions:
 - `pin`: float matching windows and keep them visible across every workspace on their display without parking them on switches or pulling focus to their home workspace.
 - `tile`: tile matching windows even if Spaceman would otherwise float them (such as built-in utilities, dialogs, popups, or non-resizable windows).
 - `ignore`: never adopt, tile, or park matching windows.
+
+`[[workspaces]] launch` accepts a single macOS bundle ID or an ordered non-empty array of bundle IDs (`spaceman workspaces launch <ws> <bundle-id>...` or `--clear`): switching to `<ws>` focuses live configured apps there or launches any that have no open windows anywhere, reserving in-memory layout slots and drawing title-free click-through Ghost Slots on the visible display so arriving windows land directly in their final frames without shifting siblings (expiring unanswered slots after 15 s and never persisting placeholders to disk).
 
 Edits to rules, display assignments and `[settings]` apply when the file changes; a newly referenced named-workspace letter registers its shortcut on the next app start. The Workspace HUD is on by default (`[settings] hud = true`) and draws `hud_style = "icons"` (numbers and app icons) or `"layouts"`. Set `[settings] float_new_windows = true` (or `spaceman config set float_new_windows true`) to open unrecognized new windows floating while keeping explicit rules, remembered tiled placements, and `Option+Shift+Space` tiling into `layout`.
 

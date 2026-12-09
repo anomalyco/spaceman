@@ -23,6 +23,7 @@ mod focus_follows_mouse;
 mod focus_recent;
 mod fullscreen;
 mod gestures;
+mod ghost_slots;
 mod journal;
 mod launch_switch;
 mod layout;
@@ -593,7 +594,7 @@ impl WorkspaceBackend for FakeBackend {
         self.tracks_all_window_ids
     }
 
-    fn displays_asleep(&mut self) -> bool {
+    fn displays_asleep(&self) -> bool {
         self.displays_asleep
     }
 

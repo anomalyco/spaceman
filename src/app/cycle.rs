@@ -404,8 +404,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 &outputs,
             ));
         }
-        status.close_recheck = close_recheck;
-        status.missing_frontmost_window = missing_frontmost_window;
+        status.close_recheck = [status.close_recheck, close_recheck]
+            .into_iter()
+            .flatten()
+            .min();
+        status.missing_frontmost_window = missing_frontmost_window.map(Box::new);
         self.settle_tab_detach(status, &outputs, cancelled)
     }
 
@@ -597,6 +600,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let workspaces = &self.workspaces;
         self.minimum_sizes
             .retain(|window, _| workspaces.workspace_of(window).is_some());
+        self.claim_and_sync_ghost_stage(workspace, settings.canvas());
         let engine = self.workspaces.engine_mut(workspace);
         engine.fit_minimums(&settings, &self.minimum_sizes);
         let mut placements = engine.placements(&settings);

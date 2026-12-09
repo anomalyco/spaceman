@@ -66,7 +66,7 @@ concentric value with a name.
 | `METRICS.content_max` | 720 | Widest a card gets |
 | `WINDOW.size` / `min` | 920 × 660 / 860 × 580 | The window as it opens, and its smallest |
 | `WINDOW.panel_inset` | 8 | Content panel from the window's top, right and bottom |
-| `ModalWidth::{Narrow, Medium, Wide}` | 460 / 560 / 640 | Medium: Workspace HUD |
+| `ModalWidth::{Narrow, Medium}` | 460 / 560 | Medium: Workspace HUD |
 | `MODAL.{top, bottom, gap, margin}` | 20 / 16 / 16 / 24 | A modal's vertical rhythm and its clearance from the panel |
 
 Cards are 600 wide at the smallest window, 660 as it opens and 720 from 980 up

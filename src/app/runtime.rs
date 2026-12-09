@@ -9,7 +9,7 @@ use outputs::selector_available;
 pub(super) use outputs::{failed_results, output_for};
 
 pub(super) struct CycleStatus {
-    pub(super) missing_frontmost_window: Option<AppInstanceId>,
+    pub(super) missing_frontmost_window: Option<Box<AppInstanceId>>,
     pub(super) close_recheck: Option<Instant>,
     pub(super) space_hold_until: Option<Instant>,
     pub(super) active: Vec<WorkspaceId>,
@@ -21,6 +21,8 @@ pub(super) struct CycleStatus {
     pub(super) window_overlay: Option<Box<UiWindowOverlay>>,
     /// Drop-slot outline for an active tile drag preview, if any.
     pub(super) drag_outline: Option<UiDragOutline>,
+    /// Reserved Ghost Slots on currently visible managed displays.
+    pub(super) ghost_displays: Box<[UiGhostDisplay]>,
 }
 
 pub(super) struct LayoutStatus {
@@ -106,6 +108,7 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) space_transition: space_transition::SpaceTransitionState,
     /// Workspace-switch launches awaiting their initial window or debounce expiry.
     pub(super) pending_launches: HashMap<String, switching::PendingLaunch>,
+    pub(super) next_launch_seq: u64,
     /// Transient per-cycle snapshot reused by `focus_cues` in `published_status`
     /// so steady-state cycles avoid duplicate CG window-list and MC queries.
     pub(super) cycle_cues_cache: Option<CycleCuesCache>,
@@ -262,6 +265,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let requested = self.parked.len();
                 // Restored scratchpad windows are ordinary windows when tiling resumes.
                 self.clear_scratchpad();
+                self.clear_all_pending_launches();
                 self.space_transition.departed_layouts.clear();
                 let failed = self.restore_all();
                 self.journal_restore("restore all", requested, failed);
@@ -316,14 +320,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     for r in self.visible_workspaces(&outputs) {
                         if self.scope.manages_selector(&r.selector)
                             && self.exact_spacing_workspaces.contains(&r.workspace)
-                            && !self.workspaces.windows(r.workspace).is_empty()
                         {
-                            self.cycle_cues_cache = None;
-                            status.failed += self
-                                .layout_workspace(r.workspace, r.output, cancelled)
-                                .failed;
+                            if !self.workspaces.windows(r.workspace).is_empty() {
+                                self.cycle_cues_cache = None;
+                                status.failed += self
+                                    .layout_workspace(r.workspace, r.output, cancelled)
+                                    .failed;
+                            } else {
+                                self.exact_spacing_workspaces.remove(&r.workspace);
+                            }
                         }
                     }
+                    status.ghost_displays = self
+                        .ghost_displays(&self.visible_workspaces(&outputs))
+                        .into_boxed_slice();
                 }
                 Ok(status)
             }
@@ -499,6 +509,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             arranging: super::arrange::ArrangeState::default(),
             space_transition: space_transition::SpaceTransitionState::default(),
             pending_launches: HashMap::new(),
+            next_launch_seq: 1,
             cycle_cues_cache: None,
         }
     }
@@ -693,6 +704,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if dragged.is_none() && self.exact_spacing_workspaces.contains(&workspace) {
             settings.frame_tolerance = 0;
         }
+        self.claim_and_sync_ghost_stage(workspace, settings.canvas());
         let engine = self.workspaces.engine_mut(workspace);
         engine.fit_minimums(&settings, &self.minimum_sizes);
         let mut placements = engine.placements(&settings);
