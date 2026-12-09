@@ -33,9 +33,7 @@ use spaceman::{Rect, WorkspaceId, macos::CLICK_THROUGH_OVERLAY_LEVEL};
 
 #[allow(unused_imports)]
 pub use card::{app_icon_el, ghost_display_el, ghost_slot_el};
-pub use look::{
-    CORNER_INSET, CORNER_RADIUS, ENTER, EXIT, HUE, Palette, RADIUS, REST_SCALE, TRAVEL,
-};
+pub use look::{ENTER, EXIT, HUE, Palette, RADIUS, REST_SCALE, TRAVEL};
 pub(crate) use stage::{GhostPreview, multi_scene, single_scene, stage};
 
 use crate::{

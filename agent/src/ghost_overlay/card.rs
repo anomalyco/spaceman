@@ -1,25 +1,17 @@
-//! Pure Rune view functions for Ghost Slots: the recessed well, concentric 12 pt corner brackets,
-//! whisper-faint edge dashes, real macOS icon (with geometric reticle fallback), title-free app
-//! display name, breathing `"Launching…"` indicator, and understated `esc` dismiss hint.
+//! Pure Rune view functions for Ghost Slots: a single continuous squircle recessed well,
+//! real macOS icon (with geometric reticle fallback), title-free app display name, breathing
+//! `"Launching…"` indicator, and optional understated `esc` dismiss hint.
 
 use std::collections::HashMap;
 
-use rune::{
-    Color, El, LineCap, Shadow, Shape, SpringPair, TextStyle, Transition, col, el, row, text,
-};
+use rune::{El, LineCap, Shadow, Shape, SpringPair, TextStyle, Transition, col, el, row, text};
 use spaceman::Rect;
 
 use super::{
-    CORNER_INSET, CORNER_RADIUS, ENTER, EXIT, GhostDisplay, GhostSlot, Palette, RADIUS, REST_SCALE,
-    SlotTier, TRAVEL, display_name_for, local_rect, look,
+    ENTER, EXIT, GhostDisplay, GhostSlot, Palette, RADIUS, REST_SCALE, SlotTier, TRAVEL,
+    display_name_for, local_rect, look,
 };
 use crate::hud::Icons;
-
-const CORNER_STEPS: usize = 16;
-const CORNER_STROKE: f32 = 1.25;
-const DASH_LEN: f32 = 5.0;
-const DASH_GAP: f32 = 8.0;
-const DASH_CLEARANCE: f32 = 10.0;
 
 /// Renders the app's real macOS icon at `size` with softly muted presence, or a crisp geometric
 /// squircle reticle with the app's initial when the app isn't installed locally.
@@ -95,118 +87,6 @@ pub fn app_icon_el(
                     .color(pal.quiet()),
             ),
         )
-}
-
-/// Concentric corner-arc brackets and ultra-faint edge dashes inside a slot of `(width, height)`.
-fn perimeter_marks_el(width: f32, height: f32, hair: f32, pal: Palette) -> El {
-    let inset = CORNER_INSET;
-    let r = CORNER_RADIUS
-        .min((width / 2.0 - inset).max(1.0))
-        .min((height / 2.0 - inset).max(1.0));
-    let arm = 11.0_f32.min((width.min(height) * 0.14).max(3.0));
-    let tick_color = pal.corner_tick();
-
-    let arc_pts = |cx: f32, cy: f32, start_deg: f32, end_deg: f32| -> Vec<[f32; 2]> {
-        (0..=CORNER_STEPS)
-            .map(|step| {
-                let t = step as f32 / CORNER_STEPS as f32;
-                let a = (start_deg + (end_deg - start_deg) * t).to_radians();
-                [cx + r * a.cos(), cy + r * a.sin()]
-            })
-            .collect()
-    };
-
-    let mut shape = Shape::new();
-    for (start_pt, (cx, cy, s_deg, e_deg), end_pt) in [
-        (
-            [inset, inset + r + arm],
-            (inset + r, inset + r, 180.0, 270.0),
-            [inset + r + arm, inset],
-        ),
-        (
-            [width - inset - r - arm, inset],
-            (width - inset - r, inset + r, 270.0, 360.0),
-            [width - inset, inset + r + arm],
-        ),
-        (
-            [width - inset, height - inset - r - arm],
-            (width - inset - r, height - inset - r, 0.0, 90.0),
-            [width - inset - r - arm, height - inset],
-        ),
-        (
-            [inset + r + arm, height - inset],
-            (inset + r, height - inset - r, 90.0, 180.0),
-            [inset, height - inset - r - arm],
-        ),
-    ] {
-        let mut pts = vec![start_pt];
-        pts.extend(arc_pts(cx, cy, s_deg, e_deg));
-        pts.push(end_pt);
-        shape = shape.stroke_with(pts, false, CORNER_STROKE, LineCap::Round, tick_color);
-    }
-
-    let (dash_color, dash_stroke) = (pal.perimeter_dash(), hair.max(0.8));
-    let h_start = inset + r + arm + DASH_CLEARANCE;
-    if width - 2.0 * h_start >= 24.0 {
-        for y in [inset, height - inset] {
-            shape = add_centered_dashes(
-                shape,
-                h_start,
-                width - h_start,
-                y,
-                true,
-                dash_stroke,
-                dash_color,
-            );
-        }
-    }
-    let v_start = inset + r + arm + DASH_CLEARANCE;
-    if height - 2.0 * v_start >= 24.0 {
-        for x in [inset, width - inset] {
-            shape = add_centered_dashes(
-                shape,
-                v_start,
-                height - v_start,
-                x,
-                false,
-                dash_stroke,
-                dash_color,
-            );
-        }
-    }
-
-    el().key("perimeter-marks")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .shape(shape)
-        .a11y_hidden()
-}
-
-fn add_centered_dashes(
-    mut shape: Shape,
-    start: f32,
-    end: f32,
-    fixed: f32,
-    horizontal: bool,
-    stroke: f32,
-    color: Color,
-) -> Shape {
-    let (span, step) = (end - start, DASH_LEN + DASH_GAP);
-    let count = ((span + DASH_GAP) / step).floor() as usize;
-    if count == 0 {
-        return shape;
-    }
-    let used = count as f32 * DASH_LEN + count.saturating_sub(1) as f32 * DASH_GAP;
-    let mut cursor = start + (span - used) / 2.0;
-    for _ in 0..count {
-        let (a, b) = if horizontal {
-            ([cursor, fixed], [cursor + DASH_LEN, fixed])
-        } else {
-            ([fixed, cursor], [fixed, cursor + DASH_LEN])
-        };
-        shape = shape.line(a, b, stroke, LineCap::Round, color);
-        cursor += step;
-    }
-    shape
 }
 
 fn dismiss_hint_el(width: f32, hair: f32, pal: Palette) -> El {
@@ -358,21 +238,19 @@ pub fn ghost_slot_el(
         .size(width, height)
         .radius(RADIUS)
         .continuous_corners()
-        .clip_rounded(RADIUS)
         .backdrop_blur(pal.blur())
         .fill(pal.well_bottom())
         .gradient(pal.well_top(), pal.well_bottom())
-        .border_gradient(hair, lip_top, lip_bottom)
+        .border_gradient(1.0, lip_top, lip_bottom)
         .box_shadow(Shadow {
-            y: 1.5,
-            blur: 6.0,
+            y: 2.0,
+            blur: 10.0,
             color: pal.inset_shadow(),
             inset: true,
             ..Shadow::default()
         })
         .transition(transition)
         .a11y_hidden()
-        .child(perimeter_marks_el(width, height, hair, pal))
         .child(center_stack);
 
     if !reduce_motion {

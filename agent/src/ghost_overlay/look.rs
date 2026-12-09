@@ -1,6 +1,6 @@
 //! Visual tokens for Ghost Slots: cool-slate OKLCH neutrals (`HUE = 255.0`), a recessed well in
-//! Dark and Light that feels carved into the desktop rather than pasted over it, concentric
-//! rounded corner brackets, and critically damped zero-bounce springs. Zero gaudy colour.
+//! Dark and Light with a single continuous squircle hairline rim that feels carved into the
+//! desktop rather than pasted over it, and critically damped zero-bounce springs.
 
 use std::time::Duration;
 
@@ -12,11 +12,6 @@ pub const HUE: f32 = 255.0;
 
 /// Matches macOS window corners (`window_overlay::dim::RADIUS` and `drag_overlay::RADIUS`).
 pub const RADIUS: f32 = 12.0;
-/// Corner-tick and guide inset from the slot's outer edge: clears the superellipse clip at 45°
-/// while staying strictly concentric with [`RADIUS`].
-pub const CORNER_INSET: f32 = 1.5;
-pub const CORNER_RADIUS: f32 = RADIUS - CORNER_INSET;
-const _: () = assert!(CORNER_RADIUS + CORNER_INSET == RADIUS);
 
 pub const ENTER: Spring = Spring::new(0.14, 0.0);
 pub const EXIT: Spring = Spring::new(0.11, 0.0);
@@ -86,43 +81,28 @@ impl Palette {
         )
     }
 
-    /// Top and bottom edge of the carved rim: shadowed along the upper crease, catching light
-    /// along the lower lip (the optical inverse of an elevated live window).
+    /// Single continuous squircle hairline rim: soft along the upper crease, catching slightly
+    /// more light along the lower lip so the slot reads calmly recessed with zero seam artifacts.
     #[must_use]
     pub fn well_lip(self) -> (Color, Color) {
         self.pick(
-            (Color::BLACK.alpha(0.34), Color::WHITE.alpha(0.13)),
             (
-                oklch(0.20, 0.012, HUE).alpha(0.15),
-                Color::WHITE.alpha(0.82),
+                oklch(0.84, 0.008, HUE).alpha(0.11),
+                oklch(0.88, 0.006, HUE).alpha(0.18),
+            ),
+            (
+                oklch(0.22, 0.012, HUE).alpha(0.14),
+                Color::WHITE.alpha(0.76),
             ),
         )
     }
 
-    /// Subtle inner shadow along the upper crease of the carved slot.
+    /// Soft inner shadow along the upper crease of the carved slot.
     #[must_use]
     pub fn inset_shadow(self) -> Color {
         self.pick(
-            Color::BLACK.alpha(0.40),
-            oklch(0.20, 0.012, HUE).alpha(0.10),
-        )
-    }
-
-    /// Crisp low-contrast rounded corner ticks marking the incoming window's four corners.
-    #[must_use]
-    pub fn corner_tick(self) -> Color {
-        self.pick(
-            oklch(0.82, 0.007, HUE).alpha(0.34),
-            oklch(0.28, 0.012, HUE).alpha(0.32),
-        )
-    }
-
-    /// Whisper-quiet hairline dashes connecting the corner brackets on long edges.
-    #[must_use]
-    pub fn perimeter_dash(self) -> Color {
-        self.pick(
-            Color::WHITE.alpha(0.085),
-            oklch(0.24, 0.012, HUE).alpha(0.10),
+            Color::BLACK.alpha(0.42),
+            oklch(0.20, 0.012, HUE).alpha(0.11),
         )
     }
 

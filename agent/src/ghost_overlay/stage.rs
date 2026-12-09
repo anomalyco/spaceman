@@ -19,7 +19,7 @@ use spaceman::{
 use super::{
     GhostDisplay, GhostSlot, GhostStatus, Palette,
     backdrop::{MENU_BAR_H, live_editor_window, menu_bar, wallpaper},
-    ghost_display_el, mark_primary_dismiss_hint,
+    ghost_display_el,
 };
 use crate::{
     Pane, Ui, apps,
@@ -106,7 +106,7 @@ impl GhostPreview {
         let bottom_h = usable_h - top_h - INNER_GAP;
         let quarter_w = (right_w - INNER_GAP) / 2;
 
-        let mut slots = vec![
+        let slots = vec![
             GhostSlot {
                 key: 301,
                 bundle_id: NOTES.to_owned(),
@@ -134,7 +134,6 @@ impl GhostPreview {
                 dismiss_hint: false,
             },
         ];
-        mark_primary_dismiss_hint(&mut slots);
 
         let hud_row = UiHudDisplay {
             id: "stage".to_owned(),
@@ -175,7 +174,7 @@ impl GhostPreview {
             bundle_id: SLACK.to_owned(),
             frame: rect(OUTER_GAP, top, usable_w, usable_h),
             status: GhostStatus::LaunchingWorkspace,
-            dismiss_hint: true,
+            dismiss_hint: false,
         }];
 
         let hud_row = UiHudDisplay {
