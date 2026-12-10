@@ -83,6 +83,11 @@ pub struct RememberedSplit {
     pub before: Vec<RememberedBranch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<RememberedBranch>,
+    /// Whether the split's axis was chosen automatically (Dwindle), so a
+    /// recalled split keeps re-orienting when its area expands. Older records
+    /// omit it and restore as manually set splits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_axis: bool,
 }
 
 /// Where a tiled window sat relative to its neighbors in its workspace's layout tree.
@@ -1128,6 +1133,7 @@ mod tests {
                     share_bps: 3_000,
                     bundles: vec!["com.example.Sidebar".into()],
                 }],
+                auto_axis: false,
             }],
         };
         let mut memory = WindowMemory::default();
