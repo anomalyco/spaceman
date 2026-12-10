@@ -191,11 +191,27 @@ impl LayoutTree {
         if !recalled.is_empty() {
             added.sort_by_key(|slot| !recalled.contains_key(&slot.id));
         }
-        for slot in added {
-            if let Some(tile) = recalled.get(&slot.id)
+        let mut queue: std::collections::VecDeque<&crate::Slot> = added.into();
+        let mut deferred: HashSet<SlotId> = HashSet::new();
+        while let Some(slot) = queue.pop_front() {
+            let tile = recalled.get(&slot.id);
+            if let Some(tile) = tile
                 && self.insert_remembered(slot.id, tile, &live_bundles)
             {
                 shown = None;
+            } else if let Some(tile) = tile
+                && deferred.insert(slot.id)
+                && queue.iter().any(|later| {
+                    slot_bundles
+                        .get(&later.id)
+                        .is_some_and(|bundle| recall::tile_mentions(tile, bundle))
+                })
+            {
+                // Its remembered neighbors arrive later in this same change
+                // (both windows of a pair returning together, #947): place
+                // them first so it can return beside them.
+                queue.push_back(slot);
+                continue;
             } else {
                 match mode {
                     LayoutMode::Dwindle => {

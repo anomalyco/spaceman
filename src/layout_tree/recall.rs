@@ -484,6 +484,11 @@ fn ordered_pair(
     }
 }
 
+/// Whether `tile` remembers a neighbor from `bundle`.
+pub(super) fn tile_mentions(tile: &RememberedTile, bundle: &str) -> bool {
+    steps_mention(&tile.splits, bundle)
+}
+
 fn steps_mention(steps: &[RememberedSplit], bundle: &str) -> bool {
     steps.iter().any(|step| step_mentions(step, bundle))
 }
