@@ -73,7 +73,11 @@ fn collect_splits(
 ) -> bool {
     match node {
         Node::Leaf(existing) => *existing == slot,
-        Node::Split { axis, children, .. } => {
+        Node::Split {
+            axis,
+            auto_axis,
+            children,
+        } => {
             let Some(idx) = children.iter().position(|child| child.node.contains(slot)) else {
                 return false;
             };
@@ -90,6 +94,7 @@ fn collect_splits(
                         share_bps: bps_of(children[idx].weight, total),
                         before,
                         after,
+                        auto_axis: *auto_axis,
                     });
                 }
             }
@@ -175,6 +180,7 @@ fn place_in_node(
             let (w_existing, w_new) = pair_weights(step.share_bps, matched_bps);
             *node = split_two(
                 step.axis,
+                step.auto_axis,
                 new_before,
                 slot,
                 w_new,
@@ -192,7 +198,7 @@ fn place_in_node(
             let (new_before, matched_bps) = side_for_subtree(&existing, step, slot_bundles);
             let (w_existing, w_new) = pair_weights(step.share_bps, matched_bps);
             *axis = step.axis;
-            *auto_axis = false;
+            *auto_axis = step.auto_axis;
             *children = ordered_pair(new_before, slot, w_new, existing, w_existing);
             true
         }
@@ -237,13 +243,21 @@ fn place_in_node(
                         node: Node::Leaf(slot),
                     },
                 );
-                *auto_axis = false;
+                *auto_axis &= step.auto_axis;
                 true
             } else {
                 let (new_before, matched_bps) = side_for_subtree(node, step, slot_bundles);
                 let (w_existing, w_new) = pair_weights(step.share_bps, matched_bps);
                 let existing = std::mem::replace(node, Node::Leaf(slot));
-                *node = split_two(step.axis, new_before, slot, w_new, existing, w_existing);
+                *node = split_two(
+                    step.axis,
+                    step.auto_axis,
+                    new_before,
+                    slot,
+                    w_new,
+                    existing,
+                    w_existing,
+                );
                 true
             }
         }
@@ -449,6 +463,7 @@ fn normalize_split_weights(children: &mut [Child]) {
 
 fn split_two(
     axis: Axis,
+    auto_axis: bool,
     new_before: bool,
     slot: SlotId,
     w_new: u32,
@@ -457,7 +472,7 @@ fn split_two(
 ) -> Node {
     Node::Split {
         axis,
-        auto_axis: false,
+        auto_axis,
         children: ordered_pair(new_before, slot, w_new, existing, w_existing),
     }
 }
