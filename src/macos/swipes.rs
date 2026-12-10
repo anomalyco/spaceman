@@ -451,12 +451,13 @@ fn natural_scrolling() -> bool {
 }
 
 /// Watches three- and four-finger trackpad swipes while automatic tiling runs and
-/// reports each with the pointer's position. When `suppress_scroll` is on, the tap
-/// also drops `ScrollWheel` events belonging to recognized workspace swipes and
-/// their bounded inertial momentum tail; otherwise it runs `ListenOnly`.
+/// reports each with the pointer's position. Gesture and pointer events are only
+/// ever observed, through a `ListenOnly` tap: an active tap on gesture events
+/// leaves the Touch Bar unresponsive to touch (#951). When `suppress_scroll` is
+/// on, a second, active tap sees only `ScrollWheel` and drops events belonging
+/// to recognized workspace swipes and their bounded inertial momentum tail.
 pub struct SwipeMonitor {
-    tap: CFRetained<CFMachPort>,
-    source: CFRetained<CFRunLoopSource>,
+    taps: Vec<(CFRetained<CFMachPort>, CFRetained<CFRunLoopSource>)>,
     suppress_scroll: bool,
     context: Box<Context>,
 }
@@ -480,7 +481,23 @@ struct Context {
     scrub_natural: Cell<Option<bool>>,
     suppress_scroll: bool,
     active: Cell<bool>,
-    tap: RefCell<Option<CFRetained<CFMachPort>>>,
+    taps: RefCell<Vec<CFRetained<CFMachPort>>>,
+}
+
+/// The tap masks [`SwipeMonitor`] installs: a listen-only mask for gesture and
+/// pointer events, plus an active mask (only `ScrollWheel`) when it suppresses
+/// workspace-swipe scrolling. Gesture events never enter the active mask (#951).
+fn tap_masks(suppress_scroll: bool) -> (u64, Option<u64>) {
+    let gesture = NSEventType::Gesture.0 as u32;
+    let mut listen = (1u64 << gesture)
+        | (1u64 << CGEventType::LeftMouseDown.0)
+        | (1u64 << CGEventType::LeftMouseDragged.0)
+        | (1u64 << CGEventType::LeftMouseUp.0);
+    if !suppress_scroll {
+        return (listen, None);
+    }
+    listen |= (1u64 << CGEventType::RightMouseDown.0) | (1u64 << CGEventType::OtherMouseDown.0);
+    (listen, Some(1u64 << CGEventType::ScrollWheel.0))
 }
 
 impl SwipeMonitor {
@@ -499,21 +516,23 @@ impl SwipeMonitor {
             scrub_natural: Cell::new(None),
             suppress_scroll,
             active: Cell::new(true),
-            tap: RefCell::default(),
+            taps: RefCell::default(),
         });
-        let gesture = NSEventType::Gesture.0 as u32;
-        let mut mask = (1u64 << gesture)
-            | (1u64 << CGEventType::LeftMouseDown.0)
-            | (1u64 << CGEventType::LeftMouseDragged.0)
-            | (1u64 << CGEventType::LeftMouseUp.0);
-        let options = if suppress_scroll {
-            mask |= (1u64 << CGEventType::RightMouseDown.0)
-                | (1u64 << CGEventType::OtherMouseDown.0)
-                | (1u64 << CGEventType::ScrollWheel.0);
-            CGEventTapOptions::Default
-        } else {
-            CGEventTapOptions::ListenOnly
+        // Built first so `Drop` tears down any tap already added if a later one fails.
+        let mut monitor = Self {
+            taps: Vec::new(),
+            suppress_scroll,
+            context,
         };
+        let (listen, filter) = tap_masks(suppress_scroll);
+        monitor.add_tap(CGEventTapOptions::ListenOnly, listen)?;
+        if let Some(filter) = filter {
+            monitor.add_tap(CGEventTapOptions::Default, filter)?;
+        }
+        Ok(monitor)
+    }
+
+    fn add_tap(&mut self, options: CGEventTapOptions, mask: u64) -> Result<(), String> {
         // SAFETY: `tap_callback` matches `CGEventTapCallBack`, and `context` stays
         // heap-pinned in the monitor until `Drop` invalidates the tap.
         let tap = unsafe {
@@ -523,23 +542,24 @@ impl SwipeMonitor {
                 options,
                 mask,
                 Some(tap_callback),
-                (&raw const *context).cast_mut().cast(),
+                (&raw const *self.context).cast_mut().cast(),
             )
         }
         .ok_or("trackpad swipes need Accessibility")?;
-        let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0)
-            .ok_or("could not listen for trackpad swipes")?;
-        let main = CFRunLoop::main().ok_or("the main run loop is unavailable")?;
+        let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
+            tap.invalidate();
+            return Err("could not listen for trackpad swipes".into());
+        };
+        let Some(main) = CFRunLoop::main() else {
+            tap.invalidate();
+            return Err("the main run loop is unavailable".into());
+        };
         // SAFETY: `kCFRunLoopCommonModes` is a static Core Foundation mode constant.
         main.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-        context.tap.replace(Some(tap.clone()));
+        self.context.taps.borrow_mut().push(tap.clone());
         CGEvent::tap_enable(&tap, true);
-        Ok(Self {
-            tap,
-            source,
-            suppress_scroll,
-            context,
-        })
+        self.taps.push((tap, source));
+        Ok(())
     }
 
     /// Whether this monitor filters workspace-swipe `ScrollWheel` events.
@@ -587,12 +607,18 @@ impl SwipeMonitor {
 impl Drop for SwipeMonitor {
     fn drop(&mut self) {
         self.context.active.set(false);
-        CGEvent::tap_enable(&self.tap, false);
-        if let Some(main) = CFRunLoop::main() {
-            // SAFETY: `kCFRunLoopCommonModes` is a static Core Foundation mode constant.
-            main.remove_source(Some(&self.source), unsafe { kCFRunLoopCommonModes });
+        let main = CFRunLoop::main();
+        for (tap, source) in &self.taps {
+            CGEvent::tap_enable(tap, false);
+            if let Some(main) = &main {
+                // SAFETY: `kCFRunLoopCommonModes` is a static Core Foundation mode constant.
+                main.remove_source(Some(source), unsafe { kCFRunLoopCommonModes });
+            }
+            tap.invalidate();
         }
-        self.tap.invalidate();
+        if let Ok(mut taps) = self.context.taps.try_borrow_mut() {
+            taps.clear();
+        }
     }
 }
 
@@ -622,10 +648,10 @@ unsafe extern "C-unwind" fn tap_callback(
                 context.scrub_natural.set(None);
                 (context.report)(SwipeEvent::Scrub(cancelled, (0, 0)));
             }
-            if let Ok(tap) = context.tap.try_borrow()
-                && let Some(tap) = tap.as_ref()
-            {
-                CGEvent::tap_enable(tap, true);
+            if let Ok(taps) = context.taps.try_borrow() {
+                for tap in &*taps {
+                    CGEvent::tap_enable(tap, true);
+                }
             }
             return event.as_ptr();
         }
@@ -779,6 +805,19 @@ mod tests {
         (0..count)
             .map(|finger| (x + finger as f64 * 0.05, y))
             .collect()
+    }
+
+    #[test]
+    fn gesture_events_only_ever_reach_a_listen_only_tap() {
+        let gesture = 1u64 << NSEventType::Gesture.0;
+        let scroll = 1u64 << CGEventType::ScrollWheel.0;
+        for suppress_scroll in [false, true] {
+            let (listen, filter) = tap_masks(suppress_scroll);
+            assert_ne!(listen & gesture, 0);
+            assert_eq!(listen & scroll, 0);
+            assert_eq!(filter.is_some(), suppress_scroll);
+            assert!(filter.is_none_or(|filter| filter == scroll));
+        }
     }
 
     fn sweep(
