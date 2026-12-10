@@ -427,6 +427,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     app_owns_window = true;
                     app_owns_tiled = true;
                     FrozenWindowAffinity::ExplicitRoute(target)
+                } else if patch.home.is_some()
+                    && !launch.force_route
+                    && let Some(home) = self.fullscreen_home(&window.id)
+                {
+                    // A routed app's window back from native fullscreen goes to the workspace
+                    // it left, as an unrouted one does, even once the route no longer applies
+                    // because its app has other tiles (#952).
+                    app_owns_window = true;
+                    app_owns_tiled = true;
+                    FrozenWindowAffinity::Inferred(home)
                 } else if let Some(raw_target) = patch.home {
                     let target = if self.config.per_display_workspaces()
                         && raw_target.pool() == Some(0)
