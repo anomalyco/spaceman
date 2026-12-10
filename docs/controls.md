@@ -86,7 +86,8 @@ dropped frame.
 **Reflow, sizing, and pointer drags:** Minimizing (`⌘M`) or hiding (`⌘H`) reflows siblings
 immediately (macOS native fullscreen retires the slot after 2 s; on exit the window returns to the
 workspace it left, even if another workspace is showing by then, and to its previous split position
-beside the same neighbors), and
+beside the same neighbors; the app's other windows that left the layout with it come back the same
+way), and
 returning to another macOS Space restores saved splits, weights, Fullscreen Layout, and focus when
 the same live windows remain. `Option+Shift+H/J/K/L` swaps or nests tiles and crosses onto adjacent
 displays. When a window refuses its assigned size, Spaceman expands that tile to its minimum and

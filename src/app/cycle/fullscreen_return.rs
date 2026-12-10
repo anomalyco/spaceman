@@ -11,7 +11,10 @@
 //! in native fullscreen, its workspace and, beside other tiles, its split
 //! position relative to its neighbors are kept in memory; when that same window
 //! is seen again unowned, it is sent back to that workspace (parked there when
-//! hidden) and returns to that position. Nothing is persisted.
+//! hidden) and returns to that position. The same app's other tiles released
+//! with it in the same snapshot, left behind on the desktop it moved off (not
+//! minimized or hidden), are kept the same way so they don't join whichever
+//! workspace is active when they reappear (#955). Nothing is persisted.
 
 use super::*;
 use crate::window_memory::RememberedTile;
@@ -131,7 +134,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Before reconciling `workspace`: the bound tiles that `observation` no
-    /// longer lists and whose windows are in native fullscreen, with their
+    /// longer lists and whose windows are in native fullscreen, plus the same
+    /// app's other unlisted tiles that are not minimized or hidden, with their
     /// split positions beside other tiles, in case this cycle releases them.
     pub(super) fn native_fullscreen_positions(
         &mut self,
@@ -158,9 +162,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .then(|| (slot.id, window.clone()))
             })
             .collect();
+        let fullscreen: HashSet<crate::PhysicalWindowId> = missing
+            .iter()
+            .filter(|(_, window)| self.backend.confirms_native_fullscreen(window))
+            .map(|(_, window)| window.clone())
+            .collect();
+        // The app's other tiles missing in this same snapshot, left on the
+        // desktop its fullscreen window moved off, go back with it too (#955).
+        // A minimized or hidden one is not part of that move: it keeps
+        // returning wherever it is shown again.
+        let fullscreen_apps: HashSet<AppInstanceId> =
+            fullscreen.iter().map(|window| window.app.clone()).collect();
         let missing: Vec<_> = missing
             .into_iter()
-            .filter(|(_, window)| self.backend.confirms_native_fullscreen(window))
+            .filter(|(_, window)| {
+                fullscreen.contains(window)
+                    || (fullscreen_apps.contains(&window.app)
+                        && !self.released_set_aside_tiles.contains(window)
+                        && !self.backend.confirms_set_aside(window))
+            })
             .collect();
         if missing.is_empty() {
             return Vec::new();
