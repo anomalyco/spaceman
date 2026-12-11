@@ -309,8 +309,10 @@ fn a_same_app_pair_returning_together_keeps_its_order() {
     }
 }
 
+type Placements = Vec<(SlotId, Rect)>;
+
 /// Recalls C into `[A | (B over C)]`, closes A, and returns B and C's frames.
-fn recall_then_close_left(inner_auto: bool) -> (Vec<(SlotId, Rect)>, Vec<(SlotId, Rect)>) {
+fn recall_then_close_left(inner_auto: bool) -> (Placements, Placements) {
     let output = Rect {
         x: 0,
         y: 0,
@@ -346,10 +348,22 @@ fn recall_then_close_left(inner_auto: bool) -> (Vec<(SlotId, Rect)>, Vec<(SlotId
     };
     let remembered = original.remember_tile(SlotId(3), &bundles).unwrap();
     let mut control = original.clone();
-    control.sync_near(Axis::Horizontal, &[slot(2), slot(3)], Some(SlotId(2)), mode, output);
+    control.sync_near(
+        Axis::Horizontal,
+        &[slot(2), slot(3)],
+        Some(SlotId(2)),
+        mode,
+        output,
+    );
 
     let mut recalled = original.clone();
-    recalled.sync_near(Axis::Horizontal, &[slot(1), slot(2)], Some(SlotId(2)), mode, output);
+    recalled.sync_near(
+        Axis::Horizontal,
+        &[slot(1), slot(2)],
+        Some(SlotId(2)),
+        mode,
+        output,
+    );
     assert!(recalled.sync_shown_with_recalled(
         Axis::Horizontal,
         &[slot(1), slot(2), slot(3)],
@@ -361,7 +375,13 @@ fn recall_then_close_left(inner_auto: bool) -> (Vec<(SlotId, Rect)>, Vec<(SlotId
         &bundles,
     ));
     assert_eq!(recalled.placements(output), original.placements(output));
-    recalled.sync_near(Axis::Horizontal, &[slot(2), slot(3)], Some(SlotId(2)), mode, output);
+    recalled.sync_near(
+        Axis::Horizontal,
+        &[slot(2), slot(3)],
+        Some(SlotId(2)),
+        mode,
+        output,
+    );
     (control.placements(output), recalled.placements(output))
 }
 
