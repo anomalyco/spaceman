@@ -68,6 +68,8 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// Owned windows Accessibility reports gone while the window server still
     /// lists them, and when that began.
     pub(super) inaccessible_since: HashMap<crate::PhysicalWindowId, Instant>,
+    /// When each `inaccessible_since` window was last checked; a longer gap restarts its grace.
+    pub(super) inaccessible_checked: HashMap<crate::PhysicalWindowId, Instant>,
     /// Smallest width and height each window has refused to shrink below.
     pub(super) minimum_sizes: HashMap<crate::PhysicalWindowId, (i32, i32)>,
     /// Where each window last floated, for Toggle Float to restore instead of
@@ -489,6 +491,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             tab_handoffs: HashMap::new(),
             departed_tiles: HashMap::new(),
             inaccessible_since: HashMap::new(),
+            inaccessible_checked: HashMap::new(),
             minimum_sizes: HashMap::new(),
             float_frames: HashMap::new(),
             unmovable_stale: super::stale_parked::UnmovableStale::default(),

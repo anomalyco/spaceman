@@ -29,8 +29,9 @@ while the menu reports `Restoring windows` unless it is genuinely stuck.
 Unplugged target displays fall back to `main`, and arrival is confirmed by window-server position so
 size-clamping apps still finish restoring. Parked windows that Accessibility cannot currently reach
 (such as on an inactive macOS Space or during display sleep) retain their recovery entries and retry
-until the window server drops the window or its app quits (sleep/lid-close also preserves workspace
-slots until a display has been awake for 30 seconds).
+until the window server drops the window or its app quits (sleep/lid-close and the lock screen also
+preserve workspace slots until a display has been awake and unlocked for 30 seconds of continuous
+checks, so a brief wake on the lock screen never counts toward it).
 
 ## After A Crash
 

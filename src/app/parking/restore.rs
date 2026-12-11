@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{INACCESSIBLE_GRACE, ParkRecord, RESTORE_CONFIRM_TOLERANCE};
+use super::{ParkRecord, RESTORE_CONFIRM_TOLERANCE};
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Confirms that an Accessibility `Gone` result means `window` actually
@@ -32,71 +32,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return false;
         }
         self.forget_window(workspace, window);
-        true
-    }
-
-    /// Whether an Accessibility "gone" for `window` is real: the window
-    /// server no longer lists it, its process exited, or Accessibility has
-    /// failed to find it for [`INACCESSIBLE_GRACE`] while a display is awake
-    /// (time with every display asleep never counts, #739). A parked window never
-    /// times out: Accessibility cannot reach a window on another macOS
-    /// desktop, and dropping its recovery frame would strand it off screen
-    /// (#328), so only the window server or its process may retire it.
-    pub(super) fn confirm_gone(&mut self, window: &crate::PhysicalWindowId) -> bool {
-        self.confirm_gone_with(window, None)
-    }
-
-    pub(super) fn confirm_gone_with(
-        &mut self,
-        window: &crate::PhysicalWindowId,
-        server_frames: Option<&HashMap<u32, crate::Rect>>,
-    ) -> bool {
-        let missing_from_server = match server_frames {
-            Some(frames) if !frames.is_empty() => !frames.contains_key(&window.window_id),
-            _ => self.backend.window_server_frame(window).is_none(),
-        };
-        if missing_from_server || !self.backend.is_process_running(&window.app) {
-            self.inaccessible_since.remove(window);
-            return true;
-        }
-        if self.parked.contains_key(window) {
-            if !self.inaccessible_since.contains_key(window) {
-                log_event!(
-                    "keeping recovery for {:?}: Accessibility cannot reach it but the window server lists it (another macOS desktop?); it restores once that desktop is shown",
-                    window
-                );
-                let now = self.backend.now();
-                self.inaccessible_since.insert(window.clone(), now);
-            }
-            return false;
-        }
-        let now = self.backend.now();
-        let since = *self
-            .inaccessible_since
-            .entry(window.clone())
-            .or_insert_with(|| {
-                log_event!(
-                    "keeping {:?}: Accessibility cannot find it but the window server still lists it",
-                    window
-                );
-                now
-            });
-        if self.backend.displays_asleep() {
-            // Asleep, Accessibility misses windows that are still there; a
-            // background wake must not run out the grace (#739). It restarts
-            // once a display is awake to recheck.
-            self.inaccessible_since.insert(window.clone(), now);
-            return false;
-        }
-        if now.saturating_duration_since(since) < INACCESSIBLE_GRACE {
-            return false;
-        }
-        log_event!(
-            "forgetting {:?}: inaccessible for {}s although the window server lists it",
-            window,
-            INACCESSIBLE_GRACE.as_secs()
-        );
-        self.inaccessible_since.remove(window);
         true
     }
 

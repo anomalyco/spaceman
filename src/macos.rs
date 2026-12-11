@@ -312,7 +312,9 @@ fn is_lock_screen(application: &NSRunningApplication) -> bool {
         .is_some_and(|bundle| &*bundle == ns_string!("com.apple.loginwindow"))
 }
 
-fn is_screen_locked() -> bool {
+/// Whether the lock screen (`loginwindow`) is the frontmost application.
+#[must_use]
+pub fn is_screen_locked() -> bool {
     autoreleasepool(|_| {
         NSWorkspace::sharedWorkspace()
             .frontmostApplication()
