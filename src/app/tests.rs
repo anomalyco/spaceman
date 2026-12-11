@@ -204,6 +204,8 @@ struct FakeBackend {
     multi_tab_windows: HashSet<crate::PhysicalWindowId>,
     /// Every display is asleep (closed lid, background wake).
     displays_asleep: bool,
+    /// The lock screen is frontmost.
+    screen_locked: bool,
     /// When three or four fingers last touched the trackpad.
     space_gesture_at: Option<Instant>,
     /// Whether Mission Control, App Exposé, or Show Desktop is currently on screen.
@@ -596,6 +598,10 @@ impl WorkspaceBackend for FakeBackend {
 
     fn displays_asleep(&self) -> bool {
         self.displays_asleep
+    }
+
+    fn screen_locked(&self) -> bool {
+        self.screen_locked
     }
 
     fn space_gesture_at(&mut self) -> Option<Instant> {

@@ -176,6 +176,10 @@ pub(super) trait WorkspaceBackend {
     fn displays_asleep(&self) -> bool {
         false
     }
+    /// Whether the lock screen is frontmost: Accessibility misses app windows behind it.
+    fn screen_locked(&self) -> bool {
+        false
+    }
     /// When three or four fingers last touched the trackpad: a desktop swipe
     /// shows the arriving Space before macOS reports a change (#513).
     fn space_gesture_at(&mut self) -> Option<Instant> {
@@ -436,6 +440,10 @@ impl WorkspaceBackend for MacWorkspaceBackend {
 
     fn displays_asleep(&self) -> bool {
         macos::displays_asleep()
+    }
+
+    fn screen_locked(&self) -> bool {
+        macos::is_screen_locked()
     }
 
     fn space_gesture_at(&mut self) -> Option<Instant> {

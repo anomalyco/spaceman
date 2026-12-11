@@ -1,5 +1,6 @@
 use super::*;
 
+mod inaccessible;
 mod modal_rescue;
 mod restore;
 mod salvage;
