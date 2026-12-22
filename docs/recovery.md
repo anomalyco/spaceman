@@ -31,7 +31,8 @@ size-clamping apps still finish restoring. Parked windows that Accessibility can
 (such as on an inactive macOS Space or during display sleep) retain their recovery entries and retry
 until the window server drops the window or its app quits (sleep/lid-close and the lock screen also
 preserve workspace slots until a display has been awake and unlocked for 30 seconds of continuous
-checks, so a brief wake on the lock screen never counts toward it).
+checks, so a brief wake on the lock screen never counts toward it). A floating window like that, or
+one whose app is too slow to answer, does not roll back a switch to or from its workspace.
 
 ## After A Crash
 
