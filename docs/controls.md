@@ -111,8 +111,10 @@ reads window-server geometry without main-thread Accessibility calls. Workspace 
 incoming parked windows before hiding outgoing ones; if window-server confirmation times out, the
 switch rolls back and re-parks pending incoming windows. A floating window whose app does not answer
 in time does not hold the switch back: the switch goes ahead, the float keeps its recovery entry and
-workspace, and it is retried at most once a second while that workspace shows (tiles still roll the
-switch back). When switching to a workspace configured with `[[workspaces]] launch` (single bundle
+workspace, and it is retried at most once a second while that workspace shows. A tile whose app
+does not answer still rolls the switch back; so does a parked tile Accessibility cannot reach while
+the window server still lists it, unless another of the workspace's tiles came back, in which case
+the switch goes ahead with a gap and the tile keeps its slot and recovery entry. When switching to a workspace configured with `[[workspaces]] launch` (single bundle
 ID or ordered array), closed tiled apps reserve in-memory layout slots and show non-activating
 click-through Ghost Slots on that display until each window binds (or the 15 s launch timeout
 reclaims the space), so faster apps land directly in their final split frames without shifting as

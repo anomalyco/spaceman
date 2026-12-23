@@ -86,7 +86,18 @@ fn a_float_whose_app_is_not_answering_no_longer_rolls_back_its_switch() {
         Some(target())
     );
     assert!(!slow.runtime.parked.contains_key(&slow.tile));
-    assert_eq!(slow.runtime.backend.frames[&slow.tile], frame(100));
+    // Restored, then laid out as the workspace's only tile.
+    let single = slow
+        .runtime
+        .layout_settings(outputs().main().frame)
+        .single();
+    assert_eq!(slow.runtime.backend.frames[&slow.tile], single);
+    assert!(
+        slow.runtime
+            .backend
+            .calls
+            .contains(&BackendCall::Apply(slow.tile.clone(), single))
+    );
     assert!(slow.runtime.parked.contains_key(&slow.outgoing));
     assert_float_kept(&slow);
     // The attempt is recorded, so cycles retry it at the restore throttle.

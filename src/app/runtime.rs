@@ -28,6 +28,9 @@ pub(super) struct CycleStatus {
 pub(super) struct LayoutStatus {
     pub(super) failed: usize,
     pub(super) blocked: bool,
+    /// Some placement got no result: the layout was cut short.
+    pub(super) cut_short: bool,
+    pub(super) gone: Vec<crate::PhysicalWindowId>,
     pub(super) unavailable: Vec<crate::PhysicalWindowId>,
 }
 
@@ -736,30 +739,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // Managed layout runs without a fresh observation; the next cycle validates readback.
         self.record_results(workspace, &results);
         self.retire_laid_out(&results);
-        let failed = failed_results(&results);
         let expected = placements.iter().filter(|p| p.window.is_some()).count();
-        // Deferred means a drag is in progress and layout retries next cycle;
-        // it must not be treated as a failure that rolls back a switch.
-        let blocked = results.len() != expected
-            || results.iter().any(|result| {
-                matches!(
-                    result.outcome,
-                    macos::ApplyOutcome::Gone | macos::ApplyOutcome::Unavailable
-                )
-            });
-        let unavailable = results
-            .iter()
-            .filter(|result| result.outcome == macos::ApplyOutcome::Unavailable)
-            .map(|result| result.window.clone())
-            .collect();
-        (
-            LayoutStatus {
-                failed,
-                blocked,
-                unavailable,
-            },
-            results,
-        )
+        (LayoutStatus::from_results(&results, expected), results)
     }
 
     pub(super) fn forget_window(
