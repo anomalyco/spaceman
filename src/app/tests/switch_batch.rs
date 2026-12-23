@@ -371,8 +371,8 @@ fn leaving_a_workspace_with_an_unreachable_parked_float_keeps_it_there() {
     }
 }
 
-/// #844: an unreachable parked *tile* still has to be laid out, so the switch
-/// to its workspace rolls back as before; it keeps its recovery frame and its
+/// #844: an unreachable parked *tile* that is its workspace's only tile still
+/// rolls the switch to it back; it keeps its recovery frame and its
 /// workspace, and the workspace that was showing stays.
 #[test]
 fn an_unreachable_parked_tile_still_rolls_its_switch_back() {
@@ -406,6 +406,134 @@ fn an_unreachable_parked_tile_still_rolls_its_switch_back() {
     assert_eq!(runtime.workspaces.workspace_of(&stuck), Some(target()));
     assert_eq!(runtime.parked.get(&stuck), Some(&normal));
     assert_eq!(runtime.backend.persisted.get(&stuck), Some(&normal));
+}
+
+/// #1025: workspace 2 holds a parked tile that comes back and a parked tile of
+/// another app that closed it while macOS still lists it: Accessibility
+/// reports it gone, to restores and layout alike. Returns the stuck tile and
+/// its recovery frame.
+fn stuck_tile_beside_a_restored_tile(
+    runtime: &mut WorkspaceRuntime<FakeBackend>,
+) -> (crate::PhysicalWindowId, crate::Rect) {
+    let stuck = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: 2,
+            launched_at: 1,
+        },
+        window_id: 70,
+    };
+    let normal = frame(200);
+    runtime
+        .backend
+        .server_frames
+        .insert(stuck.clone(), main_parked_frame(normal));
+    runtime.backend.ordered_out.insert(stuck.window_id);
+    assert!(runtime.mark_parked(stuck.clone(), normal));
+    bind(runtime, target(), &stuck);
+    runtime.backend.managed_gone.insert(stuck.clone());
+    (stuck, normal)
+}
+
+fn assert_stuck_tile_kept(
+    runtime: &WorkspaceRuntime<FakeBackend>,
+    stuck: &crate::PhysicalWindowId,
+    normal: crate::Rect,
+) {
+    assert_eq!(runtime.workspaces.workspace_of(stuck), Some(target()));
+    assert_eq!(runtime.parked.get(stuck), Some(&normal));
+    assert_eq!(runtime.backend.persisted.get(stuck), Some(&normal));
+}
+
+/// #1025: an unreachable parked tile no longer locks a workspace whose other
+/// tiles came back. The switch goes ahead with a gap; the stuck tile keeps its
+/// place and recovery frame, and the workspace can be left and reached again.
+/// Reported by @austeane.
+#[test]
+fn an_unreachable_parked_tile_beside_a_restored_tile_lets_its_switch_go_ahead() {
+    let Switch {
+        mut runtime,
+        outgoing,
+        incoming,
+    } = fixture(1, 1);
+    let (stuck, normal) = stuck_tile_beside_a_restored_tile(&mut runtime);
+    let cancelled = AtomicBool::new(false);
+
+    runtime.switch(target(), outputs(), &cancelled).unwrap();
+
+    assert_eq!(
+        runtime.workspaces.active_for(&DisplaySelector::Main),
+        Some(target())
+    );
+    assert!(!runtime.parked.contains_key(&incoming[0]));
+    assert!(runtime.parked.contains_key(&outgoing[0]));
+    assert_stuck_tile_kept(&runtime, &stuck, normal);
+
+    runtime
+        .switch(WorkspaceId::ONE, outputs(), &cancelled)
+        .unwrap();
+    runtime.switch(target(), outputs(), &cancelled).unwrap();
+    assert_eq!(
+        runtime.workspaces.active_for(&DisplaySelector::Main),
+        Some(target())
+    );
+    assert_stuck_tile_kept(&runtime, &stuck, normal);
+}
+
+/// #1025: once that switch goes ahead, the active workspace holds a parked tile
+/// Accessibility cannot reach. Refresh cycles keep working while its app reports
+/// no windows, the tile keeps its place and recovery frame, and the workspace
+/// can still be left and reached again.
+#[test]
+fn refresh_cycles_keep_working_beside_an_unreachable_parked_tile() {
+    let Switch {
+        mut runtime,
+        outgoing,
+        incoming,
+    } = fixture(1, 1);
+    let (stuck, normal) = stuck_tile_beside_a_restored_tile(&mut runtime);
+    let cancelled = AtomicBool::new(false);
+    runtime.switch(target(), outputs(), &cancelled).unwrap();
+    // The live tiles' app lists both windows (the fake drops off-screen ones);
+    // the stuck tile's app answers completely, with no windows.
+    let live: Vec<_> = [&outgoing[0], &incoming[0]]
+        .into_iter()
+        .map(|window| (window.clone(), runtime.backend.frames[window]))
+        .collect();
+    let mut observation = observation_for_windows("com.example.Test", &incoming[0], &live);
+    observation
+        .applications
+        .push(crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: stuck.app.clone(),
+                bundle_id: "com.example.Stuck".into(),
+            },
+            focused: None,
+            windows: Vec::new(),
+        });
+    runtime.backend.observation = Some(observation);
+
+    for round in 0..8 {
+        if let Err(error) = runtime.cycle(outputs(), &cancelled) {
+            panic!("cycle {round}: {error}");
+        }
+        assert_eq!(
+            runtime.workspaces.active_for(&DisplaySelector::Main),
+            Some(target())
+        );
+        assert_stuck_tile_kept(&runtime, &stuck, normal);
+        runtime.backend.advance(Duration::from_secs(1));
+    }
+
+    runtime
+        .switch(WorkspaceId::ONE, outputs(), &cancelled)
+        .unwrap();
+    runtime.cycle(outputs(), &cancelled).unwrap();
+    runtime.switch(target(), outputs(), &cancelled).unwrap();
+    assert_eq!(
+        runtime.workspaces.active_for(&DisplaySelector::Main),
+        Some(target())
+    );
+    assert_stuck_tile_kept(&runtime, &stuck, normal);
 }
 
 #[test]

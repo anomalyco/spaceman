@@ -32,7 +32,11 @@ size-clamping apps still finish restoring. Parked windows that Accessibility can
 until the window server drops the window or its app quits (sleep/lid-close and the lock screen also
 preserve workspace slots until a display has been awake and unlocked for 30 seconds of continuous
 checks, so a brief wake on the lock screen never counts toward it). A floating window like that, or
-one whose app is too slow to answer, does not roll back a switch to or from its workspace.
+one whose app is too slow to answer, does not roll back a switch to or from its workspace. A tiled
+window like that does not roll back a switch to its workspace either when another of that
+workspace's tiles came back: the switch goes ahead with a gap where it was, and the tile keeps its
+slot and recovery entry until it is reachable again or the window server drops it. If it is the
+workspace's only tile, the switch still rolls back.
 
 ## After A Crash
 

@@ -22,8 +22,9 @@ pub(in crate::app) enum BatchStop {
 /// ones that closed meanwhile, `unreachable` the parked windows a restore
 /// skipped because Accessibility cannot reach them while the window server
 /// still lists them (#844), or floats whose app did not answer the restore
-/// in time (#1023). Only floats get past the switch's layout that way; a tile
-/// among them still blocks it. A slow float is also in `done`: its restore
+/// in time (#1023). Floats get past the switch's layout that way; an
+/// unreachable tile only when another of its workspace's tiles came back
+/// (#1025), and a slow tile never does. A slow float is also in `done`: its restore
 /// may still land, so a rollback must park it again.
 #[derive(Debug, Default)]
 pub(in crate::app) struct Batch {
@@ -42,8 +43,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// window server still lists it keeps its recovery frame (#328) and is not
     /// a reason to stop (#844). Neither is a float whose app does not answer
     /// in time (#1023): it keeps its recovery frame too. Such a float no
-    /// longer blocks its workspace and restores once it is reachable; a tile
-    /// still stops the batch, or fails the switch's layout.
+    /// longer blocks its workspace and restores once it is reachable; a slow
+    /// tile still stops the batch, and an unreachable one fails the switch's
+    /// layout unless another tile of its workspace came back (#1025).
     pub(in crate::app) fn restore_incoming(
         &mut self,
         incoming: &[crate::PhysicalWindowId],

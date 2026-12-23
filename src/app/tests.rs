@@ -145,6 +145,8 @@ struct FakeBackend {
     fail_persist: bool,
     frame_outcome: Option<macos::WindowAccessError>,
     managed_outcome: Option<macos::ApplyOutcome>,
+    /// Windows managed writes report gone (Accessibility cannot find them).
+    managed_gone: HashSet<crate::PhysicalWindowId>,
     /// Fails position writes with this outcome (an app briefly inaccessible).
     position_outcome: Option<macos::ApplyOutcome>,
     /// Apps not answering Accessibility (a hung main thread). Like the real adapter, their
@@ -744,6 +746,9 @@ impl WorkspaceBackend for FakeBackend {
                 self.calls
                     .push(BackendCall::Apply(window.clone(), placement.frame));
                 let mut outcome = self.managed_outcome.unwrap_or(macos::ApplyOutcome::Applied);
+                if self.managed_gone.contains(&window) {
+                    outcome = macos::ApplyOutcome::Gone;
+                }
                 if let Some(&width) = self.minimum_widths.get(&window)
                     && self.managed_outcome.is_none()
                     && placement.frame.width < width
