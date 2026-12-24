@@ -254,9 +254,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         // A tile the restore skipped because Accessibility cannot reach it while
         // the window server still lists it (#844) no longer locks its workspace
-        // once another of its tiles came back (#1025). It keeps its place and its
-        // recovery frame (it may be on another macOS desktop), leaving a gap
-        // until the window server drops it. Alone, it still rolls the switch back.
+        // once another of its tiles came back (#1025). The switch keeps its place
+        // and recovery frame (it may be on another macOS desktop); a later
+        // complete observation without the ordered-out window retires the slot to
+        // close the gap while keeping the recovery frame until it is reachable
+        // again or the window server drops it. Alone, it still rolls back.
         let only_unreachable_tiles_missing = !layout.cut_short
             && layout.unavailable.is_empty()
             && layout.gone.iter().all(|w| reveal.unreachable.contains(w))
@@ -266,7 +268,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if layout.blocked && only_unreachable_tiles_missing {
             log_event!("switch: workspace {workspace} goes ahead without unreachable tiles");
         } else if layout.blocked {
-            log_event!("switch rollback: workspace {workspace} layout blocked");
+            log_event!(
+                "switch rollback: workspace {workspace} layout blocked (cut_short={}, gone={:?}, unavailable={:?})",
+                layout.cut_short,
+                layout.gone,
+                layout.unavailable,
+            );
             let exclude: Vec<_> = reveal
                 .gone
                 .iter()

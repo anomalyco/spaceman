@@ -480,8 +480,9 @@ fn an_unreachable_parked_tile_beside_a_restored_tile_lets_its_switch_go_ahead() 
 }
 
 /// #1025: once that switch goes ahead, the active workspace holds a parked tile
-/// Accessibility cannot reach. Refresh cycles keep working while its app reports
-/// no windows, the tile keeps its place and recovery frame, and the workspace
+/// Accessibility cannot reach. When its app reports no windows on a refresh
+/// cycle, the slot retires so the gap closes, the recovery frame stays saved
+/// as an inaccessible parked entry without halting cycles, and the workspace
 /// can still be left and reached again.
 #[test]
 fn refresh_cycles_keep_working_beside_an_unreachable_parked_tile() {
@@ -520,7 +521,10 @@ fn refresh_cycles_keep_working_beside_an_unreachable_parked_tile() {
             runtime.workspaces.active_for(&DisplaySelector::Main),
             Some(target())
         );
-        assert_stuck_tile_kept(&runtime, &stuck, normal);
+        assert_eq!(runtime.workspaces.workspace_of(&stuck), None);
+        assert_eq!(runtime.parked.get(&stuck), Some(&normal));
+        assert_eq!(runtime.backend.persisted.get(&stuck), Some(&normal));
+        assert!(runtime.inaccessible_since.contains_key(&stuck));
         runtime.backend.advance(Duration::from_secs(1));
     }
 
@@ -533,7 +537,9 @@ fn refresh_cycles_keep_working_beside_an_unreachable_parked_tile() {
         runtime.workspaces.active_for(&DisplaySelector::Main),
         Some(target())
     );
-    assert_stuck_tile_kept(&runtime, &stuck, normal);
+    assert_eq!(runtime.workspaces.workspace_of(&stuck), None);
+    assert_eq!(runtime.parked.get(&stuck), Some(&normal));
+    assert_eq!(runtime.backend.persisted.get(&stuck), Some(&normal));
 }
 
 #[test]

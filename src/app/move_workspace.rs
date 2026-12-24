@@ -237,6 +237,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if let Some(replacement) = source_replacement {
             let source_layout = self.layout_workspace(replacement, source_output, cancelled);
             if cancelled.load(Ordering::Acquire) || source_layout.blocked {
+                if !cancelled.load(Ordering::Acquire) {
+                    log_event!(
+                        "move-workspace rollback: replacement workspace {replacement} layout blocked (cut_short={}, gone={:?}, unavailable={:?})",
+                        source_layout.cut_short,
+                        source_layout.gone,
+                        source_layout.unavailable,
+                    );
+                }
                 self.rollback_move_workspace(MoveRollback {
                     moved_ws,
                     moved_relocated: false,
@@ -271,6 +279,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // displaced workspace) and relocate its on-screen floating windows.
         let moved_layout = self.layout_workspace(moved_ws, target_output, cancelled);
         if cancelled.load(Ordering::Acquire) || moved_layout.blocked {
+            if !cancelled.load(Ordering::Acquire) {
+                log_event!(
+                    "move-workspace rollback: workspace {moved_ws} layout blocked (cut_short={}, gone={:?}, unavailable={:?})",
+                    moved_layout.cut_short,
+                    moved_layout.gone,
+                    moved_layout.unavailable,
+                );
+            }
             self.rollback_move_workspace(MoveRollback {
                 moved_ws,
                 moved_relocated: true,
