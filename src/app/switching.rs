@@ -259,14 +259,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // complete observation without the ordered-out window retires the slot to
         // close the gap while keeping the recovery frame until it is reachable
         // again or the window server drops it. Alone, it still rolls back.
-        let only_unreachable_tiles_missing = !layout.cut_short
+        // A tile can also restore and then drop out of Accessibility before
+        // layout, when a window opening beside it takes it as a background
+        // native tab (#1031) or it closes. It keeps its slot until a later
+        // refresh rebinds it to the replacing tab or retires it, so what lets
+        // the switch go ahead is a tile that was laid out.
+        let a_tile_was_laid_out = !layout.cut_short
             && layout.unavailable.is_empty()
-            && layout.gone.iter().all(|w| reveal.unreachable.contains(w))
-            && incoming
-                .iter()
-                .any(|w| self.workspaces.workspace_of(w) == Some(workspace));
-        if layout.blocked && only_unreachable_tiles_missing {
-            log_event!("switch: workspace {workspace} goes ahead without unreachable tiles");
+            && incoming.iter().any(|w| {
+                self.workspaces.workspace_of(w) == Some(workspace) && !layout.gone.contains(w)
+            });
+        if layout.blocked && a_tile_was_laid_out {
+            log_event!("switch: workspace {workspace} goes ahead without missing tiles");
         } else if layout.blocked {
             log_event!(
                 "switch rollback: workspace {workspace} layout blocked (cut_short={}, gone={:?}, unavailable={:?})",
@@ -339,6 +343,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         live_incoming.retain(|w| {
             !set_aside_floats.contains(w)
                 && !reveal.unreachable.contains(w)
+                && !layout.gone.contains(w)
                 && !late_floats.contains(w)
         });
         self.record_parked_app_dialogs(departing_dialogs, &parks.done);
