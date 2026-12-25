@@ -479,6 +479,69 @@ fn an_unreachable_parked_tile_beside_a_restored_tile_lets_its_switch_go_ahead() 
     assert_stuck_tile_kept(&runtime, &stuck, normal);
 }
 
+/// #1031: a tile that restores and then drops out of Accessibility before
+/// layout (a window opening beside it took it as a background native tab) no
+/// longer rolls back a switch whose other tile was laid out. Reported by
+/// @austeane.
+#[test]
+fn a_tile_lost_between_restore_and_layout_beside_a_laid_out_tile_lets_its_switch_go_ahead() {
+    let Switch {
+        mut runtime,
+        outgoing,
+        incoming,
+    } = fixture(1, 2);
+    runtime.backend.managed_gone.insert(incoming[1].clone());
+    // The window that just became a background tab is the one last focused there.
+    runtime.workspaces.remember_focus(target(), &incoming[1]);
+    let cancelled = AtomicBool::new(false);
+
+    runtime.switch(target(), outputs(), &cancelled).unwrap();
+
+    assert_eq!(
+        runtime.workspaces.active_for(&DisplaySelector::Main),
+        Some(target())
+    );
+    assert!(!runtime.parked.contains_key(&incoming[0]));
+    assert!(runtime.parked.contains_key(&outgoing[0]));
+    // The slot stays until a later refresh rebinds or retires it.
+    assert_eq!(
+        runtime.workspaces.workspace_of(&incoming[1]),
+        Some(target())
+    );
+    // Focus skips the lost tile and lands on the one that was laid out.
+    assert!(
+        !runtime
+            .backend
+            .calls
+            .contains(&BackendCall::Focus(incoming[1].clone()))
+    );
+    assert_eq!(runtime.backend.focused.as_ref(), Some(&incoming[0]));
+}
+
+/// #1031: when the workspace's only tile is lost that way, nothing would show,
+/// so the switch still rolls back and the outgoing window stays put.
+#[test]
+fn a_lone_tile_lost_between_restore_and_layout_rolls_its_switch_back() {
+    let Switch {
+        mut runtime,
+        outgoing,
+        incoming,
+    } = fixture(1, 1);
+    runtime.backend.managed_gone.insert(incoming[0].clone());
+
+    assert!(
+        runtime
+            .switch(target(), outputs(), &AtomicBool::new(false))
+            .is_err()
+    );
+
+    assert_eq!(
+        runtime.workspaces.active_for(&DisplaySelector::Main),
+        Some(WorkspaceId::ONE)
+    );
+    assert!(!runtime.parked.contains_key(&outgoing[0]));
+}
+
 /// #1025: once that switch goes ahead, the active workspace holds a parked tile
 /// Accessibility cannot reach. When its app reports no windows on a refresh
 /// cycle, the slot retires so the gap closes, the recovery frame stays saved

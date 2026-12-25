@@ -116,7 +116,11 @@ does not answer still rolls the switch back; so does a parked tile Accessibility
 the window server still lists it, unless another of the workspace's tiles came back, in which case
 the switch goes ahead with a gap and keeps the tile's recovery entry (a later complete refresh
 without the off-screen window retires its slot to close the gap while recovery stays saved and
-retries until the window is reachable or dropped by the window server). When switching to a workspace configured with `[[workspaces]] launch` (single bundle
+retries until the window is reachable or dropped by the window server). A tile that restores and
+then drops out of Accessibility before layout (a window opening beside it took it as a background
+native tab) does not roll the switch back either while another of the workspace's tiles was laid
+out (the same holds if it closed); it keeps its slot until a later refresh rebinds it to the
+replacing tab or retires it, and the switch does not focus it. When switching to a workspace configured with `[[workspaces]] launch` (single bundle
 ID or ordered array), closed tiled apps reserve in-memory layout slots and show non-activating
 click-through Ghost Slots on that display until each window binds (or the 15 s launch timeout
 reclaims the space), so faster apps land directly in their final split frames without shifting as
