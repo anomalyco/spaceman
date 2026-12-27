@@ -6,8 +6,16 @@
 //! `Config::trackpad_swipe_suppress_scroll` are enabled; otherwise it runs
 //! `ListenOnly` (without `ScrollWheel` in its event mask) so Space-slide layout
 //! holds still work with zero scroll interception.
+//!
+//! macOS can invalidate or disable the tap without telling it (seen across
+//! long sessions with sleep and unlock), so a running session checks the tap
+//! every [`SWIPE_HEALTH_INTERVAL`] and replaces an unhealthy one, also retrying
+//! a failed install (#1033).
 
 use super::*;
+
+/// How often a running tiling session checks the trackpad tap (#1033).
+pub(super) const SWIPE_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SwipeMonitorMode {
@@ -35,7 +43,30 @@ pub(super) const fn desired_swipe_monitor_mode(
     }
 }
 
+/// Whether an installed monitor (`Some((suppresses_scroll, healthy))`) can stay
+/// as it is; otherwise it is replaced or, when missing, installed again.
+#[must_use]
+pub(super) const fn keeps_swipe_monitor(
+    installed: Option<(bool, bool)>,
+    want_suppress: bool,
+) -> bool {
+    match installed {
+        Some((suppresses, healthy)) => healthy && suppresses == want_suppress,
+        None => false,
+    }
+}
+
 impl MainThreadAgent {
+    /// While tiling: periodically replaces a trackpad tap macOS stopped
+    /// delivering to and retries an install that failed (#1033).
+    pub(super) fn tick_swipe_health(&mut self, now: Instant) {
+        if now < self.swipe_health_at {
+            return;
+        }
+        self.swipe_health_at = now + SWIPE_HEALTH_INTERVAL;
+        self.sync_swipe_monitor();
+    }
+
     pub(super) fn sync_swipe_monitor(&mut self) {
         let mode = desired_swipe_monitor_mode(
             self.automatic,
@@ -56,13 +87,20 @@ impl MainThreadAgent {
         if !want_scrub {
             self.cancel_active_scrub();
         }
-        if let Some(monitor) = &self.swipes
-            && monitor.suppresses_scroll() == want_suppress
+        let installed = self
+            .swipes
+            .as_ref()
+            .map(|monitor| (monitor.suppresses_scroll(), monitor.is_healthy()));
+        if keeps_swipe_monitor(installed, want_suppress)
+            && let Some(monitor) = &self.swipes
         {
             monitor.set_fingers(self.swipe_fingers);
             monitor.set_threshold(self.swipe_threshold);
             monitor.set_scrub_mode(want_scrub);
             return;
+        }
+        if installed.is_some_and(|(suppresses, healthy)| suppresses == want_suppress && !healthy) {
+            log_event!("trackpad swipe listener stopped; reinstalling");
         }
         // Drop any previous tap before creating the replacement so WindowServer
         // never holds two Spaceman trackpad taps at once.
@@ -77,8 +115,17 @@ impl MainThreadAgent {
             want_suppress,
             move |event| dispatch_swipe_event(event, &sender, &*wake),
         ) {
-            Ok(monitor) => self.swipes = Some(monitor),
-            Err(error) => log_event!("trackpad swipes unavailable: {error}"),
+            Ok(monitor) => {
+                self.swipes = Some(monitor);
+                self.swipe_install_failed = false;
+            }
+            Err(error) => {
+                // Retried every health check; log only the first failure in a row.
+                if !self.swipe_install_failed {
+                    log_event!("trackpad swipes unavailable: {error}");
+                }
+                self.swipe_install_failed = true;
+            }
         }
     }
 
@@ -143,6 +190,28 @@ mod tests {
             desired_swipe_monitor_mode(true, false, false, false),
             SwipeMonitorMode::ListenOnly
         );
+    }
+
+    #[test]
+    fn an_unhealthy_or_missing_monitor_is_replaced_even_when_the_mode_is_unchanged() {
+        for want_suppress in [false, true] {
+            assert!(keeps_swipe_monitor(
+                Some((want_suppress, true)),
+                want_suppress
+            ));
+            assert!(
+                !keeps_swipe_monitor(Some((want_suppress, false)), want_suppress),
+                "a tap macOS disabled or invalidated must be replaced (#1033)"
+            );
+            assert!(
+                !keeps_swipe_monitor(None, want_suppress),
+                "a failed install must be retried"
+            );
+            assert!(!keeps_swipe_monitor(
+                Some((!want_suppress, true)),
+                want_suppress
+            ));
+        }
     }
 
     #[test]

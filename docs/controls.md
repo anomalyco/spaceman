@@ -32,6 +32,8 @@ With `[labs] swipe_scrub = true` (`Interactive swipe picker` in Settings › Lab
 Workspace HUD on that display and glides its marker continuously with your fingers (using your swipe
 threshold as half a step, or stepping discretely under Reduce Motion): reversing moves back,
 returning to the starting workspace cancels, and lifting elsewhere switches straight there.
+While tiling runs, Spaceman checks its trackpad listener every 5 s and reinstalls it if macOS has
+disabled or dropped it (for example across sleep), so swipes recover without relaunching.
 
 Every shortcut can be rebound, unbound (`"none"`), or moved to another base modifier (`⌥`, `⌃⌥`, or
 `⌃⌥⌘`) in Settings › Shortcuts or `[shortcuts]` in `config.toml`; `[shortcuts.bindings]` claims

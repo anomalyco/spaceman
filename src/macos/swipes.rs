@@ -562,6 +562,17 @@ impl SwipeMonitor {
         Ok(())
     }
 
+    /// Whether every tap port and run-loop source is still valid and every tap enabled. macOS can
+    /// invalidate or disable a tap without delivering a disabled event, or
+    /// ignore the callback's one re-enable, which would otherwise leave swipes
+    /// dead until relaunch (#1033).
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.taps.iter().all(|(tap, source)| {
+            tap.is_valid() && source.is_valid() && CGEvent::tap_is_enabled(tap)
+        })
+    }
+
     /// Whether this monitor filters workspace-swipe `ScrollWheel` events.
     #[must_use]
     pub const fn suppresses_scroll(&self) -> bool {

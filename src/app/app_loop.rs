@@ -149,6 +149,10 @@ pub struct MainThreadAgent {
     activation_refresh_at: Option<Instant>,
     /// Active only while automatic tiling runs; dropped whenever paused or exiting.
     swipes: Option<macos::SwipeMonitor>,
+    /// Next trackpad tap health check while tiling (#1033).
+    swipe_health_at: Instant,
+    /// The last tap install failed; retries stay quiet in the log until one succeeds.
+    swipe_install_failed: bool,
     /// Active event tap keeping the current app visible on cross-app Option-clicks.
     option_click_guard: Option<macos::OptionClickGuard>,
     updater: crate::updater::Updater,
@@ -290,6 +294,8 @@ impl MainThreadAgent {
             frontmost_application: macos::frontmost_application(),
             activation_refresh_at: None,
             swipes: None,
+            swipe_health_at: Instant::now(),
+            swipe_install_failed: false,
             option_click_guard: None,
             updater: crate::updater::Updater::start(),
             update_revision: 0,
@@ -846,6 +852,8 @@ mod tests {
             frontmost_application: None,
             activation_refresh_at: None,
             swipes: None,
+            swipe_health_at: Instant::now(),
+            swipe_install_failed: false,
             option_click_guard: None,
             updater: crate::updater::Updater::start(),
             update_revision: 0,

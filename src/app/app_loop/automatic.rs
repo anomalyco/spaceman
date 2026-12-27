@@ -7,6 +7,7 @@ impl MainThreadAgent {
             // Hotkey failure may have paused inside this iteration.
             return;
         }
+        self.tick_swipe_health(Instant::now());
         // `NSWorkspace` flags activations; asking LaunchServices for the
         // frontmost app on every tick cost a synchronous XPC 40 times a second.
         let check_frontmost = self.events.take_frontmost_changed()
