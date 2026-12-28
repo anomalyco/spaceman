@@ -132,6 +132,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// all their recovery frames durable in one persist, and only then move
     /// them off screen. `done` lists the windows parked (or already off
     /// screen); a stop leaves no record behind for a window it did not move.
+    /// A float whose app does not answer in time does not stop the batch, as
+    /// a slow tile does: it keeps its recovery frame and is parked later.
     pub(in crate::app) fn park_outgoing(
         &mut self,
         outgoing: &[crate::PhysicalWindowId],
@@ -192,7 +194,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 return batch;
             }
             let window = plan.window.clone();
-            match self.write_park(plan) {
+            let outcome = self.send_park(&plan);
+            // A float whose app does not answer the park keeps its durable
+            // recovery frame and workspace instead of keeping this workspace
+            // (#1036). The write may still land; if not, the cycles re-park
+            // it once it settles, as for a window that drifted back.
+            if matches!(outcome, macos::ApplyOutcome::Unavailable)
+                && self.workspaces.floating_workspace_of(&window).is_some()
+            {
+                log_event!(
+                    "switch: leaving {:?} to park later; its app is not answering",
+                    window
+                );
+                self.parked.park_issued(&window, self.backend.now());
+                batch.done.push(window);
+                continue;
+            }
+            if !matches!(outcome, macos::ApplyOutcome::Applied) {
+                self.undo_park(&plan);
+            }
+            match outcome {
                 macos::ApplyOutcome::Applied => batch.done.push(window),
                 macos::ApplyOutcome::Gone => batch.gone.push(window),
                 outcome => {
