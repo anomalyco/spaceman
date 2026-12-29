@@ -191,10 +191,7 @@ priv fn agent_drain_controls(
                 }
             }
             .Quit => app_loop_queue_action(.Ui { action: .Quit }, "quit queued")
-            .RestoreCommandTab => match try LoopHost.restore_command_tab() {
-                .Ok(message) => .Ok(move message)
-                .Err(error) => .Err(move error.message)
-            }
+            .RestoreCommandTab => agent_restore_command_tab(mut agent)
         }
         LoopHost.respond_control(id, response)
     }

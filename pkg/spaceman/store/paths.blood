@@ -593,10 +593,30 @@ pub fn onboarding_launch_step_at(
     }
 }
 
+/// Path to `command-tab.json` inside `directory`.
+pub fn command_tab_marker_path_at(directory: str) -> str {
+    std.path.join(directory, COMMAND_TAB_MARKER_FILE)
+}
+
 /// Path to `command-tab.json` inside Application Support. Fails with `Error.Kind.Invalid` if a
 /// consulted environment variable is not valid UTF-8.
 pub fn command_tab_marker_path() -> Option<str> needs { std.sys.Env } fails { Error } {
     application_support_path(COMMAND_TAB_MARKER_FILE)?
+}
+
+/// Atomically writes `marker` as owner-only (`0600`) JSON to `path`, matching
+/// `read_command_tab_marker_at`'s exact `{"agent_pid":...,"watchdog_pid":...}` schema.
+pub fn write_command_tab_marker_at(
+    path: str,
+    marker: spaceman.CommandTabMarker,
+) needs { std.sys.Fs } fails { Error } {
+    let json = "{\"agent_pid\":${marker.agent_pid},\"watchdog_pid\":${marker.watchdog_pid}}"
+    let bytes = std.bytes.of_str(json)
+    try {
+        write_atomic_owner_only(path, bytes)?
+    } catch {
+        error => fail Error { kind: .Write, message: format_os_error(error) }
+    }
 }
 
 priv fn decode_command_tab_pid(cursor: std.json.Cursor, key: str) -> Option<u32> {

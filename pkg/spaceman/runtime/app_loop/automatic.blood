@@ -52,6 +52,7 @@ priv fn agent_timer_tolerance_input(agent: AppLoop) -> TimerToleranceInput {
             || gesture_tracker_is_active(agent.gesture_tracker)
             || agent.worker_gesture_in_flight
             || agent.active_scrub.is_some()
+            || agent.command_tab.switcher.is_active()
             || overlay.is_armed()
             || overlay.is_shown()
             || agent.activation_refresh_at.is_some()
@@ -499,6 +500,10 @@ priv fn agent_dispatch_pending_input_with(
                 .Action { action } => .Action { action: move action, outputs: move outputs }
                 .Gesture { gesture } =>
                     .Gesture { gesture, phase: .Commit, outputs: move outputs }
+                .SwitcherBring { workspace, target, to } =>
+                    .SwitcherBring { workspace, target, to, outputs: move outputs }
+                .SwitcherPlace { place } =>
+                    .SwitcherPlace { place, outputs: move outputs }
             }
             if worker_dispatch_send(mut agent.worker, move command) {
                 agent.worker_gesture_in_flight = is_gesture

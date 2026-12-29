@@ -43,6 +43,7 @@ priv const SM_WIRE_SETTINGS: u16 = 14u16
 priv const SM_WIRE_GHOST_OVERLAY: u16 = 15u16
 priv const SM_WIRE_FOCUS_CUES: u16 = 16u16
 priv const SM_WIRE_ONBOARDING: u16 = 17u16
+priv const SM_WIRE_SWITCHER: u16 = 18u16
 
 // Observation per-app tags.
 priv const SM_APP_OBS_COMPLETE: u8 = 0u8
@@ -150,6 +151,7 @@ priv const SM_PREVIEW_GHOST_SLOTS: u32 = 8u32
 priv const SM_PREVIEW_FOCUS_BORDER: u32 = 9u32
 priv const SM_PREVIEW_FOCUS_DIM: u32 = 10u32
 priv const SM_PREVIEW_ONBOARDING: u32 = 11u32
+priv const SM_PREVIEW_SWITCHER: u32 = 12u32
 
 // Sticky atomic bitmask.
 priv const SM_STICKY_TERMINATE: u32 = 1u32 << 0
@@ -174,6 +176,8 @@ priv const SM_EVENT_HUD: u16 = 6u16
 priv const SM_EVENT_OVERLAY_ACTION: u16 = 7u16
 priv const SM_EVENT_SETTINGS_ACTION: u16 = 8u16
 priv const SM_EVENT_ONBOARDING_ACTION: u16 = 9u16
+priv const SM_EVENT_SWITCHER_ACTION: u16 = 10u16
+priv const SM_EVENT_COMMAND_TAB: u16 = 11u16
 
 // Key event sub-kinds.
 priv const SM_KEY_SUB_OPTION_CHORD: u8 = 0u8
@@ -651,6 +655,28 @@ pub extern service MainNative {
     priv fn swipes_configure(config: SmSwipeConfig) -> i32 = "spaceman_mac_swipes_configure"
     priv fn swipes_is_healthy() -> u8 = "spaceman_mac_swipes_is_healthy"
     priv fn swipes_note(kind: u8, at_sec: f64) = "spaceman_mac_swipes_note"
+    priv fn command_tab_arm(
+        marker_path: [u8],
+        mut out_watchdog_pid: u32,
+        mut out_tap_ready: u8,
+    ) -> i32 = "spaceman_mac_command_tab_arm"
+    priv fn command_tab_disarm() -> i32 = "spaceman_mac_command_tab_disarm"
+    priv fn command_tab_watchdog_alive() -> u8 = "spaceman_mac_command_tab_watchdog_alive"
+    priv fn command_tab_tap_set_enabled(enabled: u8) -> i32 = "spaceman_mac_command_tab_tap_set_enabled"
+    priv fn command_tab_recover(
+        marker_path: [u8],
+        mut out_had_marker: u8,
+        mut out_readable: u8,
+        mut out_agent_pid: u32,
+        mut out_hotkey: u32,
+        mut out_cg_error: i32,
+    ) -> i32 = "spaceman_mac_command_tab_recover"
+    priv fn run_symbolic_hotkey_watchdog(
+        marker_path: [u8],
+        dry_run_record: [u8],
+    ) -> i32 = "spaceman_mac_run_symbolic_hotkey_watchdog"
+    priv fn quit_application(bundle_id: [u8]) -> i32 = "spaceman_mac_quit_application"
+    priv fn hide_application(bundle_id: [u8]) -> i32 = "spaceman_mac_hide_application"
 
     // 4. UI surfaces and offscreen preview
     priv fn status_item_apply(payload: [u8]) -> i32 = "spaceman_mac_status_item_apply"
@@ -658,6 +684,7 @@ pub extern service MainNative {
     priv fn window_overlay_apply(payload: [u8]) -> i32 = "spaceman_mac_window_overlay_apply"
     priv fn settings_apply(payload: [u8]) -> i32 = "spaceman_mac_settings_apply"
     priv fn onboarding_apply(payload: [u8]) -> i32 = "spaceman_mac_onboarding_apply"
+    priv fn switcher_apply(payload: [u8]) -> i32 = "spaceman_mac_switcher_apply"
     priv fn onboarding_is_key() -> u8 = "spaceman_mac_onboarding_is_key"
     priv fn onboarding_read_conflicts(
         mut out: [u8],

@@ -1,0 +1,922 @@
+/// Ported from frozen oracle `src/app/app_loop/command_tab.rs` unit tests plus `AppLoop`
+/// integration tests for `[labs] command_tab`: guard lifecycle, quick tap, hold/reveal, stepping,
+/// keyboard navigation and actions, pointer hover/click/drop, cancellation, every disarm gate,
+/// `restore-command-tab`, and watchdog startup timeout.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct CommandTabSuite {
+}
+
+priv fn CommandTabSuite.window(workspace: u8, slot: u64, bundle: str) -> UiSwitcherWindow {
+    UiSwitcherWindow {
+        workspace: test_ws(workspace)
+        target: .Slot(spaceman.SlotId.new(slot))
+        bundle: .Some(bundle.clone())
+        window: slot.to_u32()
+    }
+}
+
+priv fn CommandTabSuite.plain_window(workspace: u8, slot: u64) -> UiSwitcherWindow {
+    UiSwitcherWindow {
+        workspace: test_ws(workspace)
+        target: .Slot(spaceman.SlotId.new(slot))
+        bundle: .None
+        window: slot.to_u32()
+    }
+}
+
+priv fn CommandTabSuite.display(id: str, visible: u8, listed: [u8]) -> UiSwitcherDisplay {
+    let workspaces: Vec<UiSwitcherWorkspace> = []
+    for number in listed {
+        workspaces.push(UiSwitcherWorkspace {
+            workspace: test_ws(number)
+            fullscreen: false
+            front_tile: .None
+            tiles: []
+            floating: []
+            rank: .None
+        })
+    }
+    UiSwitcherDisplay {
+        id: id.clone()
+        visible: .Some(test_ws(visible))
+        portrait: false
+        order: []
+        workspaces: move workspaces
+    }
+}
+
+priv fn CommandTabSuite.float_chip(window_id: u32, rank: Option<u64>) -> UiSwitcherFloat {
+    UiSwitcherFloat {
+        window_id
+        bundle: .None
+        rank
+        active: false
+    }
+}
+
+priv fn CommandTabSuite.card(move floating: Vec<UiSwitcherFloat>) -> UiSwitcherSnapshot {
+    UiSwitcherSnapshot {
+        displays: [UiSwitcherDisplay {
+            id: "display"
+            visible: .Some(spaceman.WorkspaceId.one())
+            portrait: false
+            order: []
+            workspaces: [UiSwitcherWorkspace {
+                workspace: spaceman.WorkspaceId.one()
+                fullscreen: false
+                front_tile: .None
+                tiles: []
+                floating: move floating
+                rank: .None
+            }]
+        }]
+    }
+}
+
+priv fn CommandTabSuite.chips(snapshot: UiSwitcherSnapshot) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for chip in snapshot.displays[0].workspaces[0].floating {
+        out.push(chip.window_id)
+    }
+    out
+}
+
+/// Sample snapshot: 10 (focused, ws1), 20 (ws2), 30 (ws1), 40 (ws3). ws1 and ws2 are visible;
+/// ws4 is empty.
+priv fn CommandTabSuite.sample_snapshot() -> UiSwitcherSnapshot {
+    let w10 = CommandTabSuite.window(1, 10, "app.10")
+    let w20 = CommandTabSuite.window(2, 20, "app.20")
+    let w30 = CommandTabSuite.window(1, 30, "app.30")
+    let w40 = CommandTabSuite.window(3, 40, "app.40")
+    UiSwitcherSnapshot {
+        active: .Some(w10.clone())
+        focused_visible_workspace: .Some(test_ws(1))
+        recent: [move w10, move w20, move w30, move w40]
+        unvisited: []
+        displays: [
+            CommandTabSuite.display("main-id", 1, [1, 3, 4]),
+            CommandTabSuite.display("secondary-id", 2, [2]),
+        ]
+    }
+}
+
+priv fn CommandTabSuite.set_command(
+    key: spaceman.Switcher.CommandKey,
+) needs { AppLoopInputPort.TestControl } {
+    let modifiers = spaceman.Modifiers {
+        command: key is .Held
+        control: false
+        option: false
+        shift: false
+    }
+    AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
+        modifiers
+        mouse: .Up
+    })
+}
+
+priv fn CommandTabSuite.boot_armed(
+) -> AppLoop needs { LoopHost, LoopHost.TestControl, spaceman.InputPort } {
+    let init = app_loop_test_init()
+    init.settings.labs.command_tab = true
+    let agent = AppLoop.new(move init)
+    app_loop_test_settle_boot(mut agent)
+    // Seed a worker-published switcher snapshot.
+    let status = test_empty_status()
+    status.active = [test_ws(1), test_ws(2)]
+    LoopHost.TestControl.push_worker_result(.Status {
+        result: .Ok(move status)
+        focus_cues: UiFocusCues.default()
+        scrub_displays: .None
+        switcher: .Some(CommandTabSuite.sample_snapshot())
+    })
+    assert agent.tick() == .Continue
+    let _ = LoopHost.TestControl.take_worker_commands()
+    assert agent.command_tab.guard is .Armed
+    agent
+}
+
+priv fn CommandTabSuite.open_switcher(
+    mut agent: AppLoop,
+) needs { LoopHost, LoopHost.TestControl, spaceman.InputPort, AppLoopInputPort.TestControl } {
+    CommandTabSuite.set_command(.Held)
+    LoopHost.TestControl.push_action(.CommandTab { direction: .Forward })
+    assert agent.tick() == .Continue
+    assert !agent_command_tab_open(agent)
+    LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(125))
+    assert agent.tick() == .Continue
+    assert agent_command_tab_open(agent)
+}
+
+priv fn CommandTabSuite.last_switcher_state() -> Option<UiSwitcherState> needs { LoopHost.TestControl } {
+    let host = LoopHost.TestControl.snapshot_host()
+    if host.switcher_states.is_empty() {
+        .None
+    } else {
+        .Some(host.switcher_states[host.switcher_states.len() - 1].clone())
+    }
+}
+
+priv fn CommandTabSuite.last_guard_call() -> Option<CommandTabArm> needs { LoopHost.TestControl } {
+    let host = LoopHost.TestControl.snapshot_host()
+    if host.command_tab_guard_calls.is_empty() {
+        .None
+    } else {
+        .Some(host.command_tab_guard_calls[host.command_tab_guard_calls.len() - 1])
+    }
+}
+
+priv fn CommandTabSuite.last_tap_state() -> Option<SwitcherTapState> needs { LoopHost.TestControl } {
+    let host = LoopHost.TestControl.snapshot_host()
+    if host.switcher_tap_states.is_empty() {
+        .None
+    } else {
+        .Some(host.switcher_tap_states[host.switcher_tap_states.len() - 1])
+    }
+}
+
+priv fn CommandTabSuite.assert_released(agent: AppLoop) needs { LoopHost.TestControl } {
+    assert !agent_command_tab_open(agent)
+    assert !agent.command_tab.switcher.is_active()
+    assert agent.command_tab.guard is .Disarmed
+    assert CommandTabSuite.last_tap_state() == .Some(.Disabled)
+    assert CommandTabSuite.last_guard_call() == .Some(.Disarmed)
+    match CommandTabSuite.last_switcher_state() {
+        .Some(state) => assert !state.open
+        .None => assert false
+    }
+}
+
+test "command_tab: a snapshot becomes the session's choices" {
+    assert command_tab_choices(.None) == spaceman.Switcher.Choices.default()
+    let snapshot = UiSwitcherSnapshot {
+        active: .Some(CommandTabSuite.plain_window(2, 20))
+        focused_visible_workspace: .Some(test_ws(2))
+        recent: [CommandTabSuite.plain_window(1, 10), CommandTabSuite.plain_window(2, 20)]
+        unvisited: [CommandTabSuite.plain_window(3, 30)]
+        displays: [
+            CommandTabSuite.display("display", 2, [1, 2]),
+            CommandTabSuite.display("display", 3, [2, 3]),
+        ]
+    }
+    let read = command_tab_choices(.Some(snapshot.clone()))
+    assert read.windows.len() == 3
+    assert read.windows[2].window == 30
+    assert read.active == .Some(1)
+    assert read.current == .Some(test_ws(2))
+    let listed: Vec<u8> = []
+    for workspace in read.workspaces {
+        if workspace.number() is .Some(number) {
+            listed.push(number)
+        }
+    }
+    let expected_listed: Vec<u8> = [1, 2, 3]
+    assert listed == expected_listed
+
+    // An unmanaged window has focus on the second display.
+    let elsewhere = snapshot.clone()
+    elsewhere.active = .None
+    elsewhere.focused_visible_workspace = .Some(test_ws(3))
+    let read_elsewhere = command_tab_choices(.Some(move elsewhere))
+    assert read_elsewhere.current == .Some(test_ws(3))
+    assert read_elsewhere.active == .None
+
+    // Knowing neither, the first display's visible workspace is current.
+    let idle = snapshot.clone()
+    idle.active = .None
+    idle.focused_visible_workspace = .None
+    assert command_tab_choices(.Some(move idle)).current == .Some(test_ws(2))
+}
+
+test "command_tab: a selected float past the chip limit is drawn" {
+    let floating: Vec<UiSwitcherFloat> = []
+    for index in 0..HUD_MAX_FLOATING {
+        floating.push(CommandTabSuite.float_chip(100u32 + index.to_u32(), .Some(index + 1)))
+    }
+    floating[0].active = true
+    floating[1].rank = .None
+    let full = CommandTabSuite.card(move floating)
+    let ws1 = spaceman.WorkspaceId.one()
+    let selected: Option<(spaceman.WorkspaceId, Option<spaceman.SwitchWindowTarget>)> =
+        .Some((ws1, .Some(.Window(900))))
+    let windows: Vec<spaceman.Switcher.Choice> = [spaceman.Switcher.Choice {
+        workspace: ws1
+        target: .Window(900)
+        bundle: .Some("com.example.Notes")
+        window: 900
+    }]
+    let shown = command_tab_drawn(full.clone(), selected, windows.view_of())
+    let ids = CommandTabSuite.chips(shown)
+    assert ids.len() == HUD_MAX_FLOATING
+    assert ids.contains(900)
+    assert ids.contains(100)
+    assert !ids.contains(101)
+    assert shown.displays[0].workspaces[0].floating[1].bundle == .Some("com.example.Notes")
+
+    assert command_tab_drawn(full.clone(), .Some((ws1, .Some(.Window(102)))), windows.view_of())
+        == full
+    assert command_tab_drawn(
+        full.clone(),
+        .Some((ws1, .Some(.Slot(spaceman.SlotId.new(3))))),
+        windows.view_of(),
+    ) == full
+    assert command_tab_drawn(full.clone(), .None, windows.view_of()) == full
+
+    let room = command_tab_drawn(
+        CommandTabSuite.card([CommandTabSuite.float_chip(1, .Some(0))]),
+        selected,
+        windows.view_of(),
+    )
+    let expected_room: Vec<u32> = [1, 900]
+    assert CommandTabSuite.chips(room) == expected_room
+}
+
+test "command_tab: disabled when labs.command_tab is false" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = AppLoop.new(app_loop_test_init())
+        app_loop_test_settle_boot(mut agent)
+        CommandTabSuite.set_command(.Held)
+        LoopHost.TestControl.push_action(.CommandTab { direction: .Forward })
+        assert agent.tick() == .Continue
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.command_tab_guard_calls.is_empty()
+        assert host.switcher_tap_states.is_empty()
+        assert host.switcher_states.is_empty()
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+    }
+}
+
+test "command_tab: quick tap switches without revealing or enabling tap" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.set_command(.Held)
+        LoopHost.TestControl.push_action(.CommandTab { direction: .Forward })
+        assert agent.drain_fast_actions() == .Continue
+        assert agent.command_tab.switcher.is_active()
+        assert !agent_command_tab_open(agent)
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(40))
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.drain_fast_actions() == .Continue
+
+        let host = LoopHost.TestControl.snapshot_host()
+        assert host.switcher_states.is_empty()
+        assert host.switcher_tap_states.is_empty()
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        match commands[0] {
+            .Action { action: .SwitchTarget { workspace, target, origin }, .. } => {
+                assert workspace == test_ws(2)
+                assert target == .Some(.Slot(spaceman.SlotId.new(20)))
+                assert origin == .Direct
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "command_tab: hold reveals, steps, navigates, runs actions, and commits on release" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        assert CommandTabSuite.last_tap_state() == .Some(.Enabled)
+        assert agent.timer_tolerance() == spaceman.duration_from_ms(0)
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => {
+                assert state.open
+                assert state.selected == .Some(UiSwitcherSelection {
+                    workspace: test_ws(2)
+                    target: .Some(.Slot(spaceman.SlotId.new(20)))
+                })
+                assert !state.in_desks
+            }
+            .None => assert false
+        }
+
+        // Step forward (30) then backward (20).
+        LoopHost.TestControl.push_action(.SwitcherTap {
+            event: .Key { key: .Tab { direction: .Forward } }
+        })
+        assert agent.tick() == .Continue
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert state.selected == .Some(UiSwitcherSelection {
+                workspace: test_ws(1)
+                target: .Some(.Slot(spaceman.SlotId.new(30)))
+            })
+            .None => assert false
+        }
+        LoopHost.TestControl.push_action(.SwitcherTap {
+            event: .Key { key: .Tab { direction: .Backward } }
+        })
+        assert agent.tick() == .Continue
+
+        // Q and Shift+H act on the selected app (app.20) while staying open.
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Hide } })
+        assert agent.tick() == .Continue
+        let expected_app_actions: Vec<(SwitcherAppAction, str)> = [
+            (.Quit, "app.20"),
+            (.Hide, "app.20"),
+        ]
+        assert LoopHost.TestControl.snapshot_host().switcher_app_actions == expected_app_actions
+        assert agent_command_tab_open(agent)
+
+        // D filters to current workspace (ws1 -> 30), then toggles off.
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .ThisDesk } })
+        assert agent.tick() == .Continue
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert state.current_only
+            .None => assert false
+        }
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .ThisDesk } })
+        assert agent.tick() == .Continue
+
+        // Digit jump to workspace 3 (40), then arrow Right to empty workspace 4.
+        LoopHost.TestControl.push_action(.SwitcherTap {
+            event: .Key { key: .Workspace { number: 3 } }
+        })
+        assert agent.tick() == .Continue
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => {
+                assert state.in_desks
+                assert state.selected == .Some(UiSwitcherSelection {
+                    workspace: test_ws(3)
+                    target: .Some(.Slot(spaceman.SlotId.new(40)))
+                })
+            }
+            .None => assert false
+        }
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Right } })
+        assert agent.tick() == .Continue
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert state.selected == .Some(UiSwitcherSelection {
+                workspace: test_ws(4)
+                target: .None
+            })
+            .None => assert false
+        }
+
+        // Missed CommandUp is caught by tick and commits workspace 4.
+        CommandTabSuite.set_command(.Up)
+        assert agent.tick() == .Continue
+        assert !agent_command_tab_open(agent)
+        assert CommandTabSuite.last_tap_state() == .Some(.Disabled)
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        match commands[0] {
+            .Action { action: .SwitchTarget { workspace, target, origin }, .. } => {
+                assert workspace == test_ws(4)
+                assert target == .None
+                assert origin == .Direct
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "command_tab: escape and tap-disabled cancel without switching; bring dispatches SwitcherBring" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Escape } })
+        assert agent.tick() == .Continue
+        assert !agent_command_tab_open(agent)
+        assert CommandTabSuite.last_tap_state() == .Some(.Disabled)
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Disabled })
+        assert agent.tick() == .Continue
+        assert !agent_command_tab_open(agent)
+        assert CommandTabSuite.last_tap_state() == .Some(.Disabled)
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // M brings selected window 20 (ws2) to current workspace (ws1) and closes.
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Bring } })
+        assert agent.tick() == .Continue
+        assert !agent_command_tab_open(agent)
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        match commands[0] {
+            .SwitcherBring { workspace, target, to, .. } => {
+                assert workspace == test_ws(2)
+                assert target == .Slot(spaceman.SlotId.new(20))
+                assert to == test_ws(1)
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "command_tab: hover, drag-drop, cancel, and click UI actions" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+
+        let sel40 = UiSwitcherSelection {
+            workspace: test_ws(3)
+            target: .Some(.Slot(spaceman.SlotId.new(40)))
+        }
+        LoopHost.TestControl.push_action(.Ui { action: .SwitcherHover { selection: sel40 } })
+        assert agent.tick() == .Continue
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert state.selected == .Some(sel40)
+            .None => assert false
+        }
+
+        // Drag-drop moves window 40 to workspace 4 and keeps the switcher open.
+        let drop = UiSwitcherDrop {
+            workspace: test_ws(3)
+            target: .Slot(spaceman.SlotId.new(40))
+            to: test_ws(4)
+            float: .Some(false)
+        }
+        LoopHost.TestControl.push_action(.Ui { action: .SwitcherDrop { drop } })
+        assert agent.tick() == .Continue
+        assert agent_command_tab_open(agent)
+        let dropped_cmds = LoopHost.TestControl.take_worker_commands()
+        assert dropped_cmds.len() == 1
+        match dropped_cmds[0] {
+            .SwitcherPlace { place, .. } => assert place == drop
+            _ => assert false
+        }
+        // Finish the in-flight SwitcherPlace so the next command dispatches.
+        LoopHost.TestControl.push_worker_result(app_loop_test_ok_status([test_ws(1), test_ws(2)]))
+        assert agent.tick() == .Continue
+
+        // Click commits directly and closes.
+        let sel30 = UiSwitcherSelection {
+            workspace: test_ws(1)
+            target: .Some(.Slot(spaceman.SlotId.new(30)))
+        }
+        LoopHost.TestControl.push_action(.Ui { action: .SwitcherCommit { selection: sel30 } })
+        assert agent.tick() == .Continue
+        assert !agent_command_tab_open(agent)
+        let clicked_cmds = LoopHost.TestControl.take_worker_commands()
+        assert clicked_cmds.len() == 1
+        match clicked_cmds[0] {
+            .Action { action: .SwitchTarget { workspace, target, .. }, .. } => {
+                assert workspace == test_ws(1)
+                assert target == .Some(.Slot(spaceman.SlotId.new(30)))
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "command_tab: releases immediately on recording, practicing, and setup-tour hold" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        // Setup tour open at launch: never arms.
+        let tour_init = app_loop_test_init()
+        tour_init.settings.labs.command_tab = true
+        tour_init.setup_tour_open = true
+        let tour_agent = AppLoop.new(move tour_init)
+        assert tour_agent.command_tab.guard is .Disarmed
+        assert LoopHost.TestControl.snapshot_host().command_tab_guard_calls.is_empty()
+    }
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest { recording: true })
+        CommandTabSuite.assert_released(agent)
+
+        // Releasing the recording hold re-arms the guard.
+        agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {})
+        assert agent.command_tab.guard is .Armed
+
+        // Practicing in Try-it also releases immediately.
+        CommandTabSuite.open_switcher(mut agent)
+        agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest { practicing: true })
+        CommandTabSuite.assert_released(agent)
+    }
+}
+
+test "command_tab: releases immediately on pause, untrusted, session lock, and exit" {
+    // Pause
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        CommandTabSuite.assert_released(agent)
+    }
+    // Untrusted Accessibility
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.set_trusted(.Off)
+        let _ = agent_refresh_accessibility(mut agent)
+        CommandTabSuite.assert_released(agent)
+    }
+    // Session lock (screen_locked)
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        let host = LoopHost.TestControl.snapshot_host()
+        host.locked = true
+        LoopHost.TestControl.replace_host(move host)
+        assert agent.tick() == .Continue
+        CommandTabSuite.assert_released(agent)
+    }
+    // Session lock edge (take_session_locked)
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        let host = LoopHost.TestControl.snapshot_host()
+        host.session_locked = true
+        LoopHost.TestControl.replace_host(move host)
+        assert agent.tick() == .Continue
+        CommandTabSuite.assert_released(agent)
+    }
+    // Exit (Quit)
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_action(.Ui { action: .Quit })
+        assert agent.tick() == .Continue
+        CommandTabSuite.assert_released(agent)
+    }
+}
+
+test "command_tab: restore-command-tab suspends until the lab is toggled again" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_control(77, .RestoreCommandTab)
+        assert agent.tick() == .Continue
+        CommandTabSuite.assert_released(agent)
+        assert LoopHost.TestControl.control_response(77) == .Some(.Ok(
+            "native Command-Tab restored; the \u{2318}Tab switcher stays off until its Lab is switched again",
+        ))
+
+        // Subsequent ticks keep it disarmed while suspended.
+        assert agent.tick() == .Continue
+        assert agent.command_tab.guard is .Disarmed
+
+        // Toggling the Lab off and back on clears suspension and re-arms.
+        let off = SettingsSnapshot.from_config(spaceman.config.Config.default())
+        agent_apply_settings(mut agent, move off)
+        assert agent.switcher_snapshot.is_none()
+        let on = SettingsSnapshot.from_config(
+            test_parse_config("version = 1\n[labs]\ncommand_tab = true\n"),
+        )
+        agent_apply_settings(mut agent, move on)
+        assert agent.command_tab.guard is .Armed
+    }
+}
+
+test "command_tab: async watchdog starting succeeds or times out after 5 seconds" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let host = LoopHost.TestControl.snapshot_host()
+        host.command_tab_guard_result = .Ok(.Starting)
+        LoopHost.TestControl.replace_host(move host)
+
+        let init = app_loop_test_init()
+        init.settings.labs.command_tab = true
+        let agent = AppLoop.new(move init)
+        assert agent.command_tab.guard is .Starting
+
+        // Still starting after 5 s + 1 ms: disarms and stops retrying until conditions change.
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(5_001))
+        assert agent.tick() == .Continue
+        assert agent.command_tab.guard is .Disarmed
+        assert agent.command_tab.failed
+        assert CommandTabSuite.last_guard_call() == .Some(.Disarmed)
+
+        let calls_before = LoopHost.TestControl.snapshot_host().command_tab_guard_calls.len()
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.snapshot_host().command_tab_guard_calls.len() == calls_before
+    }
+}
+
+test "command_tab: tap-enable failure rolls back without showing panel or committing" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        let host = LoopHost.TestControl.snapshot_host()
+        host.switcher_tap_enable_error = .Some("tap denied")
+        LoopHost.TestControl.replace_host(move host)
+
+        CommandTabSuite.set_command(.Held)
+        LoopHost.TestControl.push_action(.CommandTab { direction: .Forward })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(125))
+        assert agent.tick() == .Continue
+
+        assert !agent_command_tab_open(agent)
+        assert !agent.command_tab.switcher.is_active()
+        assert agent.command_tab.tap_state == .Disabled
+        let after = LoopHost.TestControl.snapshot_host()
+        let expected_taps: Vec<SwitcherTapState> = [.Enabled, .Disabled]
+        assert after.switcher_tap_states == expected_taps
+        assert !(after.switcher_states.any { state => state.open })
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert !state.open
+            .None => assert false
+        }
+        assert after.logs.any { line => std.text.contains(line, "tap denied") }
+
+        // Subsequent Q and CommandUp are ignored because the session was cancelled.
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.drain_fast_actions() == .Continue
+        assert LoopHost.TestControl.snapshot_host().switcher_app_actions.is_empty()
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // Once the tap recovers, a new session calls set_switcher_tap(.Enabled) again and opens.
+        let recovered = LoopHost.TestControl.snapshot_host()
+        recovered.switcher_tap_enable_error = .None
+        LoopHost.TestControl.replace_host(move recovered)
+        CommandTabSuite.open_switcher(mut agent)
+        assert agent.command_tab.tap_state == .Enabled
+        assert CommandTabSuite.last_tap_state() == .Some(.Enabled)
+    }
+}
+
+test "command_tab: panel-present failure on show or update rolls back and disables tap" {
+    // Failure on initial Show.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        let host = LoopHost.TestControl.snapshot_host()
+        host.switcher_present_error = .Some("panel failed")
+        LoopHost.TestControl.replace_host(move host)
+
+        CommandTabSuite.set_command(.Held)
+        LoopHost.TestControl.push_action(.CommandTab { direction: .Forward })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(125))
+        assert agent.tick() == .Continue
+
+        assert !agent_command_tab_open(agent)
+        assert !agent.command_tab.switcher.is_active()
+        assert agent.command_tab.tap_state == .Disabled
+        let after = LoopHost.TestControl.snapshot_host()
+        let expected_taps: Vec<SwitcherTapState> = [.Enabled, .Disabled]
+        assert after.switcher_tap_states == expected_taps
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert !state.open
+            .None => assert false
+        }
+        assert after.logs.any { line => std.text.contains(line, "panel failed") }
+
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.drain_fast_actions() == .Continue
+        assert LoopHost.TestControl.snapshot_host().switcher_app_actions.is_empty()
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+    }
+
+    // Failure on Update while already open.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        let host = LoopHost.TestControl.snapshot_host()
+        host.switcher_present_error = .Some("update failed")
+        LoopHost.TestControl.replace_host(move host)
+
+        LoopHost.TestControl.push_action(.SwitcherTap {
+            event: .Key { key: .Tab { direction: .Forward } }
+        })
+        assert agent.drain_fast_actions() == .Continue
+
+        assert !agent_command_tab_open(agent)
+        assert !agent.command_tab.switcher.is_active()
+        assert agent.command_tab.tap_state == .Disabled
+        assert CommandTabSuite.last_tap_state() == .Some(.Disabled)
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert !state.open
+            .None => assert false
+        }
+        let after = LoopHost.TestControl.snapshot_host()
+        assert after.logs.any { line => std.text.contains(line, "update failed") }
+
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.drain_fast_actions() == .Continue
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+    }
+}
+
+test "command_tab: new session always re-enables tap after terminal events" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+
+        // End on CommandUp.
+        CommandTabSuite.open_switcher(mut agent)
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.drain_fast_actions() == .Continue
+        assert agent.command_tab.tap_state == .Disabled
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        // End on Escape.
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Escape } })
+        assert agent.drain_fast_actions() == .Continue
+        assert agent.command_tab.tap_state == .Disabled
+
+        // End on Bring.
+        CommandTabSuite.open_switcher(mut agent)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Bring } })
+        assert agent.drain_fast_actions() == .Continue
+        assert agent.command_tab.tap_state == .Disabled
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        // Open once more after Bring.
+        CommandTabSuite.open_switcher(mut agent)
+        let expected_taps: Vec<SwitcherTapState> = [
+            .Enabled,
+            .Disabled,
+            .Enabled,
+            .Disabled,
+            .Enabled,
+            .Disabled,
+            .Enabled,
+        ]
+        assert LoopHost.TestControl.snapshot_host().switcher_tap_states == expected_taps
+    }
+}
+
+test "command_tab: session lock edge cancels and disarms before queued Q, H, and CommandUp" {
+    // Fast-action path.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        let lock_at = LoopHost.now()
+        let host = LoopHost.TestControl.snapshot_host()
+        host.session_locked = true
+        LoopHost.TestControl.replace_host(move host)
+
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Hide } })
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.drain_fast_actions() == .Continue
+
+        CommandTabSuite.assert_released(agent)
+        assert LoopHost.TestControl.snapshot_host().switcher_app_actions.is_empty()
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        assert commands[0] == .NoteSessionLocked { at: lock_at }
+        assert input_queue_is_empty(agent.pending_inputs)
+    }
+
+    // Regular tick path.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        let lock_at = LoopHost.now()
+        let host = LoopHost.TestControl.snapshot_host()
+        host.session_locked = true
+        LoopHost.TestControl.replace_host(move host)
+
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Hide } })
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.tick() == .Continue
+
+        CommandTabSuite.assert_released(agent)
+        assert LoopHost.TestControl.snapshot_host().switcher_app_actions.is_empty()
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        assert commands[0] == .NoteSessionLocked { at: lock_at }
+        assert input_queue_is_empty(agent.pending_inputs)
+    }
+}
+
+test "command_tab: disarm failure logs error instead of success" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        let host = LoopHost.TestControl.snapshot_host()
+        host.command_tab_disarm_error = .Some("readback off")
+        LoopHost.TestControl.replace_host(move host)
+
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+
+        assert agent.command_tab.guard is .Disarmed
+        let logs = LoopHost.TestControl.snapshot_host().logs
+        assert logs.any { line =>
+            std.text.contains(line, "could not restore native \u{2318}Tab: readback off")
+        }
+        assert !(logs.any { line => std.text.contains(line, "native \u{2318}Tab is back") })
+    }
+}
+
+test "command_tab: watchdog guard loss clears guard, drops stale actions, and waits for transition" {
+    // Fast-action path.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        let host = LoopHost.TestControl.snapshot_host()
+        host.command_tab_guard_lost = true
+        LoopHost.TestControl.replace_host(move host)
+
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Hide } })
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        LoopHost.TestControl.push_action(.CommandTab { direction: .Forward })
+        assert agent.drain_fast_actions() == .Continue
+
+        assert !agent_command_tab_open(agent)
+        assert !agent.command_tab.switcher.is_active()
+        assert agent.command_tab.guard is .Disarmed
+        assert agent.command_tab.failed
+        assert agent.command_tab.tap_state == .Disabled
+        assert CommandTabSuite.last_tap_state() == .Some(.Disabled)
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert !state.open
+            .None => assert false
+        }
+        assert LoopHost.TestControl.snapshot_host().switcher_app_actions.is_empty()
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+        assert input_queue_is_empty(agent.pending_inputs)
+
+        // Subsequent ticks do not re-arm while conditions are unchanged.
+        let calls_before = LoopHost.TestControl.snapshot_host().command_tab_guard_calls.len()
+        assert agent.tick() == .Continue
+        assert agent.command_tab.guard is .Disarmed
+        assert LoopHost.TestControl.snapshot_host().command_tab_guard_calls.len() == calls_before
+
+        // An eligible condition transition (hold then release) clears failure and re-arms.
+        agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest { recording: true })
+        assert !agent.command_tab.failed
+        agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {})
+        assert agent.command_tab.guard is .Armed
+    }
+
+    // Regular tick path.
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let agent = CommandTabSuite.boot_armed()
+        CommandTabSuite.open_switcher(mut agent)
+        let host = LoopHost.TestControl.snapshot_host()
+        host.command_tab_guard_lost = true
+        LoopHost.TestControl.replace_host(move host)
+
+        CommandTabSuite.set_command(.Up)
+        LoopHost.TestControl.push_action(.SwitcherTap { event: .Key { key: .Quit } })
+        LoopHost.TestControl.push_action(.Key { event: .CommandUp })
+        assert agent.tick() == .Continue
+
+        assert !agent_command_tab_open(agent)
+        assert !agent.command_tab.switcher.is_active()
+        assert agent.command_tab.guard is .Disarmed
+        assert agent.command_tab.failed
+        assert agent.command_tab.tap_state == .Disabled
+        assert CommandTabSuite.last_tap_state() == .Some(.Disabled)
+        match CommandTabSuite.last_switcher_state() {
+            .Some(state) => assert !state.open
+            .None => assert false
+        }
+        assert LoopHost.TestControl.snapshot_host().switcher_app_actions.is_empty()
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+        assert input_queue_is_empty(agent.pending_inputs)
+    }
+}

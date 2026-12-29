@@ -137,32 +137,55 @@ priv fn workspace_preview(
     }
 }
 
-/// What a worker command publishes: its result plus live focus cues (only when a focus Lab is
-/// enabled, avoiding extra Accessibility IPC otherwise).
+/// Whether `published_status` may attach a fresh Desk Switcher snapshot (skipped mid-drag-preview).
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum SwitcherSnapshotPolicy {
+    Skip
+    Include
+}
+
+/// What a worker command publishes: its result, plus the Desk Switcher snapshot (only when
+/// `[labs] command_tab` or `[labs] swipe_scrub` is enabled and not mid-drag-preview) and live
+/// focus cues (only when a focus Lab is enabled). When neither needs focus, avoids extra
+/// Accessibility IPC.
 priv fn published_status(
     mut runtime: WorkspaceRuntime,
     move result: std.Result<CycleStatus, Error>,
     outputs: DisplayOutputs,
+    switcher_policy: SwitcherSnapshotPolicy,
 ) -> WorkerResult needs { Backend } {
     let cues_cache = runtime.cycle_cues_cache.take()
     let labs = runtime.config.labs()
+    let want_switcher = (switcher_policy is .Include) && (labs.command_tab || labs.swipe_scrub)
     let want_focus_cues = labs.focus_border || labs.dim_inactive_displays
-    let focus_cues = if want_focus_cues {
-        let reported = Backend.focused_window()
-        let effective = effective_focus(runtime, reported)
-        let focused: Option<spaceman.PhysicalWindowId> = if empty_choice_stands(runtime, reported) {
-            .None
+    let (switcher, focus_cues): (Option<UiSwitcherSnapshot>, UiFocusCues) =
+        if want_switcher || want_focus_cues {
+            let reported = Backend.focused_window()
+            let effective = effective_focus(runtime, reported)
+            let focused: Option<spaceman.PhysicalWindowId> =
+                if empty_choice_stands(runtime, reported) {
+                    .None
+                } else {
+                    effective
+                }
+            let cues = if want_focus_cues {
+                let cache_view: Option<view CycleCuesCache> = match cues_cache {
+                    .Some(cache) => .Some(cache)
+                    .None => .None
+                }
+                focus_cues_with(mut runtime, outputs, reported, focused, cache_view)
+            } else {
+                UiFocusCues.default()
+            }
+            let snapshot: Option<UiSwitcherSnapshot> = if want_switcher {
+                .Some(switcher_snapshot(mut runtime, outputs, focused))
+            } else {
+                .None
+            }
+            (move snapshot, move cues)
         } else {
-            effective
+            (.None, UiFocusCues.default())
         }
-        let cache_view: Option<view CycleCuesCache> = match cues_cache {
-            .Some(cache) => .Some(cache)
-            .None => .None
-        }
-        focus_cues_with(mut runtime, outputs, reported, focused, cache_view)
-    } else {
-        UiFocusCues.default()
-    }
     let scrub_displays: Option<Vec<UiHudEvent.Display>> =
         if labs.swipe_scrub && runtime.gesture.is_none() {
             let snapshot = hud_for(runtime, spaceman.WorkspaceId.one(), .Workspace, .None, outputs)
@@ -174,5 +197,6 @@ priv fn published_status(
         result: move result
         focus_cues: move focus_cues
         scrub_displays: move scrub_displays
+        switcher: move switcher
     }
 }

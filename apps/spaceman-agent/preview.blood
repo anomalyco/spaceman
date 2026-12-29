@@ -5,7 +5,7 @@
 /// referencing user files, titles, or `AXDocument` values.
 namespace spaceman_agent
 
-priv const PREVIEW_SCENE_NAMES: [str; 45] = [
+priv const PREVIEW_SCENE_NAMES: [str; 49] = [
     "status-full",
     "status-compact",
     "status-paused",
@@ -51,6 +51,10 @@ priv const PREVIEW_SCENE_NAMES: [str; 45] = [
     "onboarding-arrange",
     "onboarding-try-it",
     "onboarding-try-it-done",
+    "switcher",
+    "switcher-light",
+    "switcher-multi",
+    "switcher-drag",
 ]
 
 priv const SETTINGS_PREVIEW_WIDTH_PT: u32 = 860u32
@@ -1216,6 +1220,292 @@ priv fn build_onboarding_preview_spec(name: str) -> Option<PreviewSpec> {
         .Some(preview_onboarding_spec(preview_onboarding_snapshot(.TryIt, .Dark, .Off)))
     } else if name == "onboarding-try-it-done" {
         .Some(preview_onboarding_spec(preview_onboarding_snapshot(.TryIt, .Dark, .On)))
+    } else {
+        build_switcher_preview_spec(name)
+    }
+}
+
+priv const SWITCHER_PREVIEW_WIDTH_PT: u32 = 1280u32
+priv const SWITCHER_PREVIEW_HEIGHT_PT: u32 = 760u32
+
+priv fn preview_switcher_selection(
+    workspace: spaceman.WorkspaceId,
+    slot_key: u64,
+) -> spaceman.macos.SwitcherWindow.Selection {
+    spaceman.macos.SwitcherWindow.Selection {
+        workspace
+        target: .Some(.Slot { slot: spaceman.SlotId.new(slot_key) })
+    }
+}
+
+priv fn preview_switcher_window_selection(
+    workspace: spaceman.WorkspaceId,
+    window_id: u32,
+) -> spaceman.macos.SwitcherWindow.Selection {
+    spaceman.macos.SwitcherWindow.Selection {
+        workspace
+        target: .Some(.Window { window_id })
+    }
+}
+
+priv fn preview_switcher_tile(
+    slot_key: u64,
+    rect: spaceman.Rect,
+    window_id: u32,
+    bundle: str,
+    active: spaceman.ToggleState,
+) -> spaceman.macos.SwitcherWindow.Tile {
+    spaceman.macos.SwitcherWindow.Tile {
+        slot: spaceman.SlotId.new(slot_key)
+        rect
+        window_id: .Some(window_id)
+        bundle_id: .Some(bundle.clone())
+        active: active.is_on()
+    }
+}
+
+priv fn preview_switcher_primary_display() -> spaceman.macos.SwitcherWindow.Display {
+    spaceman.macos.SwitcherWindow.Display {
+        id: "preview-main"
+        visible: .Some(preview_ws(1u8))
+        portrait: false
+        workspaces: [
+            spaceman.macos.SwitcherWindow.Workspace {
+                workspace: preview_ws(1u8)
+                fullscreen: false
+                front_slot: .None
+                tiles: [
+                    preview_switcher_tile(1u64, preview_rect(0, 0, 860, 1100), 101u32, BUNDLE_TERMINAL, .On),
+                    preview_switcher_tile(2u64, preview_rect(880, 0, 620, 1100), 102u32, BUNDLE_SAFARI, .Off),
+                ]
+                floating: [
+                    spaceman.macos.SwitcherWindow.Float {
+                        window_id: 109u32
+                        bundle_id: .Some(BUNDLE_CALCULATOR)
+                        active: false
+                    },
+                ]
+            },
+            spaceman.macos.SwitcherWindow.Workspace {
+                workspace: preview_ws(2u8)
+                fullscreen: false
+                front_slot: .None
+                tiles: [
+                    preview_switcher_tile(3u64, preview_rect(0, 0, 820, 1100), 201u32, BUNDLE_SAFARI, .Off),
+                    preview_switcher_tile(4u64, preview_rect(840, 0, 660, 540), 202u32, BUNDLE_NOTES, .Off),
+                    preview_switcher_tile(5u64, preview_rect(840, 560, 660, 540), 203u32, BUNDLE_FINDER, .Off),
+                ]
+                floating: [
+                    spaceman.macos.SwitcherWindow.Float {
+                        window_id: 209u32
+                        bundle_id: .Some(BUNDLE_MESSAGES)
+                        active: false
+                    },
+                ]
+            },
+            spaceman.macos.SwitcherWindow.Workspace {
+                workspace: preview_ws(3u8)
+                fullscreen: true
+                front_slot: .Some(spaceman.SlotId.new(6u64))
+                tiles: [
+                    preview_switcher_tile(6u64, preview_rect(0, 0, 1500, 1100), 301u32, BUNDLE_MAIL, .Off),
+                    preview_switcher_tile(7u64, preview_rect(0, 0, 1500, 1100), 302u32, BUNDLE_CALENDAR, .Off),
+                ]
+                floating: []
+            },
+            spaceman.macos.SwitcherWindow.Workspace {
+                workspace: preview_ws(4u8)
+                fullscreen: false
+                front_slot: .None
+                tiles: [
+                    preview_switcher_tile(8u64, preview_rect(0, 0, 740, 1100), 401u32, BUNDLE_FINDER, .Off),
+                    preview_switcher_tile(9u64, preview_rect(760, 0, 740, 1100), 402u32, BUNDLE_PREVIEW, .Off),
+                ]
+                floating: []
+            },
+        ]
+    }
+}
+
+priv fn preview_switcher_apps() -> Vec<spaceman.macos.SwitcherWindow.App> {
+    [
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_TERMINAL)
+            windows: [preview_switcher_selection(preview_ws(1u8), 1u64)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_SAFARI)
+            windows: [
+                preview_switcher_selection(preview_ws(2u8), 3u64),
+                preview_switcher_selection(preview_ws(1u8), 2u64),
+            ]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_MAIL)
+            windows: [preview_switcher_selection(preview_ws(3u8), 6u64)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_NOTES)
+            windows: [preview_switcher_selection(preview_ws(2u8), 4u64)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_FINDER)
+            windows: [
+                preview_switcher_selection(preview_ws(2u8), 5u64),
+                preview_switcher_selection(preview_ws(4u8), 8u64),
+            ]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_CALENDAR)
+            windows: [preview_switcher_selection(preview_ws(3u8), 7u64)]
+        },
+    ]
+}
+
+priv fn preview_switcher_snapshot(
+    appearance: spaceman.macos.SettingsWindow.Appearance,
+) -> spaceman.macos.SwitcherWindow.Snapshot {
+    spaceman.macos.SwitcherWindow.Snapshot {
+        appearance
+        reduce_motion: true
+        current_only: false
+        in_desks: false
+        active_workspace: .Some(preview_ws(1u8))
+        focused_visible_workspace: .Some(preview_ws(1u8))
+        selected: .Some(preview_switcher_selection(preview_ws(2u8), 3u64))
+        apps: preview_switcher_apps()
+        displays: [preview_switcher_primary_display()]
+        preview_drag: .None
+    }
+}
+
+priv fn preview_switcher_multi_apps() -> Vec<spaceman.macos.SwitcherWindow.App> {
+    [
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_TERMINAL)
+            windows: [preview_switcher_selection(preview_ws(1u8), 1u64)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_SAFARI)
+            windows: [
+                preview_switcher_selection(preview_ws(2u8), 3u64),
+                preview_switcher_selection(preview_ws(1u8), 2u64),
+            ]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_MAIL)
+            windows: [
+                preview_switcher_selection(preview_ws(5u8), 10u64),
+                preview_switcher_selection(preview_ws(3u8), 6u64),
+            ]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_NOTES)
+            windows: [preview_switcher_selection(preview_ws(2u8), 4u64)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_FINDER)
+            windows: [
+                preview_switcher_selection(preview_ws(2u8), 5u64),
+                preview_switcher_selection(preview_ws(4u8), 8u64),
+            ]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_CALENDAR)
+            windows: [
+                preview_switcher_selection(preview_ws(3u8), 7u64),
+                preview_switcher_selection(preview_ws(5u8), 11u64),
+            ]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_PREVIEW)
+            windows: [preview_switcher_selection(preview_ws(4u8), 9u64)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_CALCULATOR)
+            windows: [preview_switcher_window_selection(preview_ws(1u8), 109u32)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_MESSAGES)
+            windows: [preview_switcher_window_selection(preview_ws(2u8), 209u32)]
+        },
+        spaceman.macos.SwitcherWindow.App {
+            bundle_id: .Some(BUNDLE_MUSIC)
+            windows: [preview_switcher_window_selection(preview_ws(5u8), 509u32)]
+        },
+    ]
+}
+
+priv fn preview_switcher_multi_snapshot() -> spaceman.macos.SwitcherWindow.Snapshot {
+    let snapshot = preview_switcher_snapshot(.Dark)
+    snapshot.in_desks = true
+    snapshot.selected = .Some(preview_switcher_selection(preview_ws(5u8), 10u64))
+    snapshot.apps = preview_switcher_multi_apps()
+    snapshot.displays.push(spaceman.macos.SwitcherWindow.Display {
+        id: "preview-side"
+        visible: .Some(preview_ws(5u8))
+        portrait: true
+        workspaces: [
+            spaceman.macos.SwitcherWindow.Workspace {
+                workspace: preview_ws(5u8)
+                fullscreen: false
+                front_slot: .None
+                tiles: [
+                    preview_switcher_tile(10u64, preview_rect(0, 0, 1100, 740), 501u32, BUNDLE_MAIL, .Off),
+                    preview_switcher_tile(11u64, preview_rect(0, 760, 1100, 740), 502u32, BUNDLE_CALENDAR, .Off),
+                ]
+                floating: [
+                    spaceman.macos.SwitcherWindow.Float {
+                        window_id: 509u32
+                        bundle_id: .Some(BUNDLE_MUSIC)
+                        active: false
+                    },
+                ]
+            },
+            spaceman.macos.SwitcherWindow.Workspace {
+                workspace: preview_ws(6u8)
+                fullscreen: false
+                front_slot: .None
+                tiles: []
+                floating: []
+            },
+        ]
+    })
+    snapshot
+}
+
+priv fn preview_switcher_drag_snapshot() -> spaceman.macos.SwitcherWindow.Snapshot {
+    let snapshot = preview_switcher_snapshot(.Dark)
+    let dragged = preview_switcher_selection(preview_ws(2u8), 3u64)
+    snapshot.in_desks = true
+    snapshot.selected = .Some(dragged)
+    snapshot.preview_drag = .Some(spaceman.macos.SwitcherWindow.PreviewDrag {
+        selection: dragged
+        bundle_id: .Some(BUNDLE_SAFARI)
+        target: .Some(.Desk { workspace: preview_ws(4u8) })
+    })
+    snapshot
+}
+
+priv fn preview_switcher_spec(
+    move snapshot: spaceman.macos.SwitcherWindow.Snapshot,
+) -> PreviewSpec {
+    PreviewSpec {
+        scene: .Switcher { snapshot: move snapshot }
+        width_pt: SWITCHER_PREVIEW_WIDTH_PT
+        height_pt: SWITCHER_PREVIEW_HEIGHT_PT
+    }
+}
+
+priv fn build_switcher_preview_spec(name: str) -> Option<PreviewSpec> {
+    if name == "switcher" {
+        .Some(preview_switcher_spec(preview_switcher_snapshot(.Dark)))
+    } else if name == "switcher-light" {
+        .Some(preview_switcher_spec(preview_switcher_snapshot(.Light)))
+    } else if name == "switcher-multi" {
+        .Some(preview_switcher_spec(preview_switcher_multi_snapshot()))
+    } else if name == "switcher-drag" {
+        .Some(preview_switcher_spec(preview_switcher_drag_snapshot()))
     } else {
         .None
     }

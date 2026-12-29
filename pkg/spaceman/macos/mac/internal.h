@@ -208,6 +208,7 @@ NSView *sm_preview_build_drag_outline(const uint8_t *payload, size_t len, CGSize
 NSView *sm_preview_build_permission_guide(bool protected_mode, CGSize size);
 NSView *sm_preview_build_settings(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_onboarding(const uint8_t *payload, size_t len, CGSize size);
+NSView *sm_preview_build_switcher(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_ghost_slots(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_focus_border(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_focus_dim(const uint8_t *payload, size_t len, CGSize size);

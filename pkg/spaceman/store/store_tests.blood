@@ -564,6 +564,29 @@ test "command_tab_marker_reads_valid_rejects_invalid_and_removes_idempotently" {
     }
 }
 
+test "write_command_tab_marker_at_round_trips_exact_json_and_overwrites" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-command-tab-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let nested = std.path.join(tmp.path(), "nested")
+        let marker_path = command_tab_marker_path_at(nested)
+        assert marker_path == std.path.join(nested, COMMAND_TAB_MARKER_FILE)
+
+        let first = spaceman.CommandTabMarker { agent_pid: 4100u32, watchdog_pid: 9102u32 }
+        write_command_tab_marker_at(marker_path, first)?
+        assert std.sys.Fs.read_text(marker_path)? == "{\"agent_pid\":4100,\"watchdog_pid\":9102}"
+        assert read_command_tab_marker_at(marker_path) == .Some(first)
+
+        let second = spaceman.CommandTabMarker { agent_pid: 7u32, watchdog_pid: 4294967295u32 }
+        write_command_tab_marker_at(marker_path, second)?
+        assert std.sys.Fs.read_text(marker_path)? == "{\"agent_pid\":7,\"watchdog_pid\":4294967295}"
+        assert read_command_tab_marker_at(marker_path) == .Some(second)
+
+        remove_command_tab_marker_at(marker_path)
+        assert read_command_tab_marker_at(marker_path).is_none()
+    }
+}
+
 // --- paths.blood Env.Test & Clock.Test ---
 
 test "paths_env_resolution_and_strict_managed_display" {

@@ -279,13 +279,13 @@ priv fn settings_lab_is_supported(feature: spaceman.LabFeature) -> bool {
         | .FocusFollowsMouse
         | .FocusBorder
         | .DimInactiveDisplays
+        | .CommandTab
         | .SwipeScrub
         | .Activity => true
-        .CommandTab => false
     }
 }
 
-/// Maps a `SetLab` key to a supported `LabFeature`, refusing the deferred `CommandTab` lab.
+/// Maps a `SetLab` key to a supported `LabFeature`, returning `.None` for unknown keys.
 priv fn settings_supported_lab(key: str) -> Option<spaceman.LabFeature> {
     let .Some(feature) = spaceman.LabFeature.parse(key) else {
         return .None
@@ -364,18 +364,18 @@ priv fn settings_build_labs(
             subtitle: "Dims displays you are not typing on"
         }),
         settings_lab_row(labs, SettingsLabSpec {
+            feature: .CommandTab
+            slug: "command-tab"
+            group: "Switching"
+            title: "⌘Tab switcher"
+            subtitle: "Cycles windows across every workspace, most recent first"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
             feature: .SwipeScrub
             slug: "swipe-scrub"
             group: "Switching"
             title: "Interactive swipe picker"
             subtitle: "Glides across workspaces in the HUD while swiping"
-        }),
-        settings_lab_row(labs, SettingsLabSpec {
-            feature: .CommandTab
-            slug: "command-tab"
-            group: "Not in this build"
-            title: "Command-Tab switcher"
-            subtitle: "Cycles windows across every workspace, most recent first"
         }),
     ]
 }

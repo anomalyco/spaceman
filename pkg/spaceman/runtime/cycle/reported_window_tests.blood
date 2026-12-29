@@ -1339,10 +1339,16 @@ test "reported: closed_floating_window_of_resident_app_schedules_recheck_and_ret
         restored.restore(move saved)
         assert restored.floating_entries().is_empty()
 
-        // Switching back to Workspace 1 leaves Workspace 2 absent from the HUD.
-        // Note: `WorkerResult.Status.switcher` (Desk Switcher snapshot for `[labs] command_tab`)
-        // is deferred and not yet present on `WorkerResult.Status`.
-        ReportedWindowSuite.act(mut runtime, .SwitchWorkspace { workspace: ws1 })
+        // Switching back to Workspace 1 leaves Workspace 2 absent from the HUD and switcher.
+        let .Some(.Status { result: .Ok(_), switcher: .Some(switcher_after), .. }) =
+            runtime.execute(.Action {
+                action: .SwitchWorkspace { workspace: ws1 }
+                outputs: test_outputs()
+            })
+        else {
+            assert false
+            return
+        }
         let hud_after = hud_for(runtime, ws1, .Workspace, .None, test_outputs())
         let has_ghost = for entry in hud_after.displays[0].workspaces {
             if entry.workspace == ws2 || !entry.floating.is_empty() {
@@ -1352,6 +1358,14 @@ test "reported: closed_floating_window_of_resident_app_schedules_recheck_and_ret
             false
         }
         assert !has_ghost
+        let switcher_has_ghost = for entry in switcher_after.displays[0].workspaces {
+            if entry.workspace == ws2 || !entry.floating.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        assert !switcher_has_ghost
 
         // Reopening a new window on Workspace 1 fires its first-window route to Workspace 2 again
         // because no ghost window keeps `app_owns_windows` true.

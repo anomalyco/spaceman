@@ -4,8 +4,9 @@
 /// `AppLoop` <-> `WorkspaceRuntime` pump tests (privacy, `[labs] window_overlay`, and app-hide
 /// reflow / 50 ms activation refresh).
 ///
-/// Deferred `command_tab.rs` and `swipes.rs`'s host-side `dispatch_swipe_event` test (run-loop
-/// waking) are intentionally omitted; `scrub.rs` tests live in `scrub_tests.blood`.
+/// `swipes.rs`'s host-side `dispatch_swipe_event` test (run-loop waking) is intentionally omitted;
+/// `command_tab.rs` tests live in `command_tab_tests.blood` and `scrub.rs` tests live in
+/// `scrub_tests.blood`.
 /// Zero capabilities, zero FFI, zero unsafe.
 namespace spaceman.runtime
 
@@ -409,6 +410,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
             result: .Ok(AppLoopSuite.empty_status(two))
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         let _ = agent_drain_results(mut agent)
         assert AppLoopSuite.take_ghost_updates().is_empty()
@@ -423,6 +425,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
             result: .Ok(move launching)
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         let _ = agent_drain_results(mut agent)
         assert AppLoopSuite.take_ghost_updates() == [sample.clone()]
@@ -436,6 +439,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
             result: .Ok(move repeat)
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         let _ = agent_drain_results(mut agent)
         assert AppLoopSuite.take_ghost_updates().is_empty()
@@ -445,6 +449,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
             result: .Err(.Cancelled)
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         let _ = agent_drain_results(mut agent)
         assert AppLoopSuite.take_ghost_updates().is_empty()
@@ -464,6 +469,7 @@ test "app_loop: ghost displays deduplicate steady state schedule expiry and clea
             result: .Err(.Message { message: "transient ax failure" })
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         let _ = agent_drain_results(mut agent)
         assert AppLoopSuite.take_ghost_updates() == [empty.clone()]
@@ -2892,6 +2898,7 @@ test "app_loop: cancelled retile_before_input re-arms before releasing held inpu
             result: .Err(.Cancelled)
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         assert agent.tick() == .Continue
         let retry = LoopHost.TestControl.take_worker_commands()
@@ -3018,6 +3025,7 @@ test "app_loop: RestartKeepParked refuses mid-drag and hides a shown window over
             result: .Ok(move status)
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         assert agent.tick() == .Continue
         LoopHost.TestControl.advance_clock(spaceman.duration_from_ms(90))
@@ -3076,6 +3084,7 @@ test "app_loop: window overlay ignores stale snapshot from prior hold and keeps 
             result: .Ok(move stale)
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         assert agent_drain_results(mut agent) == .None
         assert agent.window_overlay.warm.is_none()

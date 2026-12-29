@@ -1,0 +1,469 @@
+/// Native `Cmd+Tab` Desk Switcher overlay data model, `SM_WIRE_SWITCHER` (kind 18) encoder,
+/// offscreen preview encoder, and `SM_EVENT_SWITCHER_ACTION` (kind 10) decoder.
+///
+/// Completely independent of `spaceman.runtime`: depends only on `spaceman` and `std`.
+///
+/// Privacy invariant: zero observed window titles, `AXDocument` paths, or `window-memory.json`
+/// entries ever enter any `SwitcherWindow.*` type or wire payload. Tiles, floating orbs, and app
+/// row entries carry workspace IDs, slot keys, window numbers, normalized preview rects, and
+/// bundle identifiers only; workspace labels are derived strictly from `WorkspaceId.to_str()`.
+namespace spaceman.macos
+
+/// Maximum number of displays encoded or decoded in one switcher snapshot.
+pub const SWITCHER_MAX_DISPLAYS: u64 = 8u64
+/// Maximum number of workspace cards encoded or decoded per display.
+pub const SWITCHER_MAX_WORKSPACES: u64 = 36u64
+/// Maximum number of tiled windows encoded or decoded per workspace card.
+pub const SWITCHER_MAX_TILES: u64 = 32u64
+/// Maximum number of floating windows encoded or decoded per workspace card.
+pub const SWITCHER_MAX_FLOATING: u64 = 16u64
+/// Maximum number of app cells encoded or decoded in the top `Cmd+Tab` pill.
+pub const SWITCHER_MAX_APPS: u64 = 32u64
+/// Maximum number of window selections encoded or decoded per app cell.
+pub const SWITCHER_MAX_APP_WINDOWS: u64 = 32u64
+/// Maximum UTF-8 byte length for a display UUID or bundle identifier on the wire.
+pub const SWITCHER_MAX_STRING_BYTES: u64 = 256u64
+/// Maximum UTF-8 byte length for a workspace badge label on the wire.
+pub const SWITCHER_MAX_LABEL_BYTES: u64 = 16u64
+/// Normalized landscape preview width shared with the Workspace HUD (`1500 x 1100`).
+pub const SWITCHER_PREVIEW_WIDTH: i32 = 1500i32
+/// Normalized landscape preview height shared with the Workspace HUD (`1500 x 1100`).
+pub const SWITCHER_PREVIEW_HEIGHT: i32 = 1100i32
+
+// `SM_WIRE_SWITCHER` (kind 18) operation tags.
+priv const SWITCHER_OP_SHOW: u8 = 0u8
+priv const SWITCHER_OP_UPDATE: u8 = 1u8
+priv const SWITCHER_OP_HIDE: u8 = 2u8
+
+// `SM_WIRE_SWITCHER` snapshot flags bitmask.
+priv const SWITCHER_FLAG_REDUCE_MOTION: u8 = 1u8
+priv const SWITCHER_FLAG_CURRENT_ONLY: u8 = 2u8
+priv const SWITCHER_FLAG_IN_DESKS: u8 = 4u8
+priv const SWITCHER_FLAG_ALL: u8 = 7u8
+
+// `SwitchWindowTarget` wire tags (shared by `SM_WIRE_SWITCHER` and `SM_EVENT_SWITCHER_ACTION`).
+priv const SWITCHER_TARGET_NONE: u8 = 0u8
+priv const SWITCHER_TARGET_SLOT: u8 = 1u8
+priv const SWITCHER_TARGET_WINDOW: u8 = 2u8
+
+// `SwitcherWindow.DropTarget` wire tags (used by `preview_drag`).
+priv const SWITCHER_DROP_TARGET_NONE: u8 = 0u8
+priv const SWITCHER_DROP_TARGET_DESK: u8 = 1u8
+priv const SWITCHER_DROP_TARGET_FLOAT: u8 = 2u8
+
+// `SwitcherWindow.DropPlacement` wire tags.
+priv const SWITCHER_PLACEMENT_TILED: u8 = 0u8
+priv const SWITCHER_PLACEMENT_FLOATING: u8 = 1u8
+
+// `SM_EVENT_SWITCHER_ACTION` (kind 10) command tags.
+priv const SWITCHER_ACTION_HOVER: u8 = 1u8
+priv const SWITCHER_ACTION_COMMIT: u8 = 2u8
+priv const SWITCHER_ACTION_DROP: u8 = 3u8
+priv const SWITCHER_ACTION_DISMISS: u8 = 4u8
+
+/// A workspace and, unless selecting an empty desk or whole workspace, the window on it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SwitcherWindow.Selection {
+    pub workspace: spaceman.WorkspaceId
+    pub target: Option<spaceman.SwitchWindowTarget> = .None
+}
+
+/// Resulting placement for a window dropped inside the open Desk Switcher.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitcherWindow.DropPlacement {
+    Tiled
+    Floating
+}
+
+pub fn SwitcherWindow.DropPlacement.to_wire(placement: SwitcherWindow.DropPlacement) -> u8 {
+    match placement {
+        .Tiled => SWITCHER_PLACEMENT_TILED
+        .Floating => SWITCHER_PLACEMENT_FLOATING
+    }
+}
+
+/// A window dragged and dropped onto a workspace desk (tiled) or the float orbs (floating).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SwitcherWindow.Drop {
+    pub workspace: spaceman.WorkspaceId
+    pub target: spaceman.SwitchWindowTarget
+    pub to: spaceman.WorkspaceId
+    pub placement: SwitcherWindow.DropPlacement
+}
+
+/// Drop destination highlighted during a preview drag still.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitcherWindow.DropTarget {
+    Desk { workspace: spaceman.WorkspaceId }
+    Float
+}
+
+/// Synthetic in-flight drag rendered only by offscreen previews (live always sends `.None`).
+@derive(Eq, Show)
+pub struct SwitcherWindow.PreviewDrag {
+    pub selection: SwitcherWindow.Selection
+    pub bundle_id: Option<str> = .None
+    pub target: Option<SwitcherWindow.DropTarget> = .None
+}
+
+/// One app cell in the top `Cmd+Tab` pill, with its windows in most-recent-first order.
+@derive(Eq, Show)
+pub struct SwitcherWindow.App {
+    pub bundle_id: Option<str> = .None
+    pub windows: Vec<SwitcherWindow.Selection> = []
+}
+
+/// One miniature tiled window on a workspace desk (in `1500 x 1100` or `1100 x 1500` space).
+@derive(Eq, Show)
+pub struct SwitcherWindow.Tile {
+    pub slot: spaceman.SlotId
+    pub rect: spaceman.Rect
+    pub window_id: Option<u32> = .None
+    pub bundle_id: Option<str> = .None
+    pub active: bool = false
+}
+
+/// One floating or summoned Scratchpad window drawn as a round orb beside the desk row.
+@derive(Eq, Show)
+pub struct SwitcherWindow.Float {
+    pub window_id: u32
+    pub bundle_id: Option<str> = .None
+    pub active: bool = false
+}
+
+/// One workspace desk capsule inside a display group (title-free; label comes from `workspace`).
+@derive(Eq, Show)
+pub struct SwitcherWindow.Workspace {
+    pub workspace: spaceman.WorkspaceId
+    pub fullscreen: bool = false
+    pub front_slot: Option<spaceman.SlotId> = .None
+    pub tiles: Vec<SwitcherWindow.Tile> = []
+    pub floating: Vec<SwitcherWindow.Float> = []
+}
+
+/// One display's group of workspace desk capsules.
+@derive(Eq, Show)
+pub struct SwitcherWindow.Display {
+    pub id: str
+    pub visible: Option<spaceman.WorkspaceId> = .None
+    pub portrait: bool = false
+    pub workspaces: Vec<SwitcherWindow.Workspace> = []
+}
+
+/// Full immutable Desk Switcher state pushed to `spaceman_mac_switcher_apply` or preview.
+@derive(Eq, Show)
+pub struct SwitcherWindow.Snapshot {
+    pub appearance: SettingsWindow.Appearance = .System
+    pub reduce_motion: bool = false
+    pub current_only: bool = false
+    pub in_desks: bool = false
+    pub active_workspace: Option<spaceman.WorkspaceId> = .None
+    pub focused_visible_workspace: Option<spaceman.WorkspaceId> = .None
+    pub selected: Option<SwitcherWindow.Selection> = .None
+    pub apps: Vec<SwitcherWindow.App> = []
+    pub displays: Vec<SwitcherWindow.Display> = []
+    pub preview_drag: Option<SwitcherWindow.PreviewDrag> = .None
+}
+
+/// Command sent from Blood to `Host.apply_switcher`.
+@derive(Eq, Show)
+pub enum SwitcherWindow.Command {
+    Show { snapshot: SwitcherWindow.Snapshot }
+    Update { snapshot: SwitcherWindow.Snapshot }
+    Hide
+}
+
+/// Pointer or lifecycle action emitted by the native Desk Switcher (`SM_EVENT_SWITCHER_ACTION`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitcherWindow.Action {
+    Hover { selection: SwitcherWindow.Selection }
+    Commit { selection: SwitcherWindow.Selection }
+    Drop { drop: SwitcherWindow.Drop }
+    Dismiss
+}
+
+// ---------------------------------------------------------------------------
+// `SM_WIRE_SWITCHER` (kind 18) encoder
+// ---------------------------------------------------------------------------
+
+priv fn switcher_write_bounded_str(mut out: Vec<u8>, value: str, max_bytes: u64) {
+    let end: u64 = 0u64
+    if value.len() <= max_bytes {
+        end = value.len()
+    } else {
+        let limit = std.num.min(value.len(), max_bytes)
+        while end < limit {
+            let decoded = std.text.decode_char(value, end)
+            if decoded.len == 0u64 || end + decoded.len > max_bytes {
+                break
+            }
+            end += decoded.len
+        }
+    }
+    out.push_u32_le(end.to_u32())
+    if end > 0u64 {
+        out.push_str_range(value, 0u64, end)
+    }
+}
+
+priv fn switcher_write_optional_bounded_str(
+    mut out: Vec<u8>,
+    value: Option<str>,
+    max_bytes: u64,
+) {
+    match value {
+        .Some(text) => {
+            wire_write_u8(mut out, 1u8)
+            switcher_write_bounded_str(mut out, text, max_bytes)
+        }
+        .None => wire_write_u8(mut out, 0u8)
+    }
+}
+
+priv fn switcher_write_target(mut out: Vec<u8>, target: Option<spaceman.SwitchWindowTarget>) {
+    match target {
+        .None => wire_write_u8(mut out, SWITCHER_TARGET_NONE)
+        .Some(inner) => match inner {
+            .Slot(slot) => {
+                wire_write_u8(mut out, SWITCHER_TARGET_SLOT)
+                wire_write_u64(mut out, slot.raw)
+            }
+            .Window(window_id) => {
+                wire_write_u8(mut out, SWITCHER_TARGET_WINDOW)
+                wire_write_u32(mut out, window_id)
+            }
+        }
+    }
+}
+
+priv fn switcher_write_selection(mut out: Vec<u8>, selection: SwitcherWindow.Selection) {
+    wire_write_workspace(mut out, selection.workspace)
+    switcher_write_target(mut out, selection.target)
+}
+
+priv fn switcher_write_workspace_card(mut out: Vec<u8>, card: SwitcherWindow.Workspace) {
+    wire_write_workspace(mut out, card.workspace)
+    switcher_write_bounded_str(mut out, card.workspace.to_str(), SWITCHER_MAX_LABEL_BYTES)
+    wire_write_u8(mut out, if card.fullscreen { 1u8 } else { 0u8 })
+    match card.front_slot {
+        .Some(slot) => {
+            wire_write_u8(mut out, 1u8)
+            wire_write_u64(mut out, slot.raw)
+        }
+        .None => {
+            wire_write_u8(mut out, 0u8)
+            wire_write_u64(mut out, 0u64)
+        }
+    }
+
+    let tile_count = std.num.min(card.tiles.len(), SWITCHER_MAX_TILES)
+    wire_write_u16(mut out, tile_count.to_u16())
+    for i in 0..tile_count {
+        let tile = card.tiles[i]
+        wire_write_u64(mut out, tile.slot.raw)
+        let clamped = spaceman.Rect {
+            x: tile.rect.x
+            y: tile.rect.y
+            width: std.num.max(tile.rect.width, 0i32)
+            height: std.num.max(tile.rect.height, 0i32)
+        }
+        wire_write_rect(mut out, clamped)
+        match tile.window_id {
+            .Some(window_id) => {
+                wire_write_u8(mut out, 1u8)
+                wire_write_u32(mut out, window_id)
+            }
+            .None => {
+                wire_write_u8(mut out, 0u8)
+                wire_write_u32(mut out, 0u32)
+            }
+        }
+        switcher_write_optional_bounded_str(mut out, tile.bundle_id, SWITCHER_MAX_STRING_BYTES)
+        wire_write_u8(mut out, if tile.active { 1u8 } else { 0u8 })
+    }
+
+    let float_count = std.num.min(card.floating.len(), SWITCHER_MAX_FLOATING)
+    wire_write_u16(mut out, float_count.to_u16())
+    for i in 0..float_count {
+        let item = card.floating[i]
+        wire_write_u32(mut out, item.window_id)
+        switcher_write_optional_bounded_str(mut out, item.bundle_id, SWITCHER_MAX_STRING_BYTES)
+        wire_write_u8(mut out, if item.active { 1u8 } else { 0u8 })
+    }
+}
+
+priv fn switcher_write_snapshot(
+    mut out: Vec<u8>,
+    operation: u8,
+    snapshot: SwitcherWindow.Snapshot,
+) {
+    wire_write_u8(mut out, operation)
+    wire_write_u8(mut out, snapshot.appearance.to_wire())
+
+    let flags: u8 = 0u8
+    if snapshot.reduce_motion { flags = flags | SWITCHER_FLAG_REDUCE_MOTION }
+    if snapshot.current_only { flags = flags | SWITCHER_FLAG_CURRENT_ONLY }
+    if snapshot.in_desks { flags = flags | SWITCHER_FLAG_IN_DESKS }
+    wire_write_u8(mut out, flags)
+
+    wire_write_optional_workspace(mut out, snapshot.active_workspace)
+    wire_write_optional_workspace(mut out, snapshot.focused_visible_workspace)
+
+    match snapshot.selected {
+        .Some(selection) => {
+            wire_write_u8(mut out, 1u8)
+            switcher_write_selection(mut out, selection)
+        }
+        .None => wire_write_u8(mut out, 0u8)
+    }
+
+    let app_count = std.num.min(snapshot.apps.len(), SWITCHER_MAX_APPS)
+    wire_write_u16(mut out, app_count.to_u16())
+    for i in 0..app_count {
+        let app = snapshot.apps[i]
+        switcher_write_optional_bounded_str(mut out, app.bundle_id, SWITCHER_MAX_STRING_BYTES)
+        let window_count = std.num.min(app.windows.len(), SWITCHER_MAX_APP_WINDOWS)
+        wire_write_u16(mut out, window_count.to_u16())
+        for j in 0..window_count {
+            switcher_write_selection(mut out, app.windows[j])
+        }
+    }
+
+    let display_count = std.num.min(snapshot.displays.len(), SWITCHER_MAX_DISPLAYS)
+    wire_write_u16(mut out, display_count.to_u16())
+    for i in 0..display_count {
+        let display = snapshot.displays[i]
+        switcher_write_bounded_str(mut out, display.id, SWITCHER_MAX_STRING_BYTES)
+        wire_write_optional_workspace(mut out, display.visible)
+        wire_write_u8(mut out, if display.portrait { 1u8 } else { 0u8 })
+        let workspace_count = std.num.min(display.workspaces.len(), SWITCHER_MAX_WORKSPACES)
+        wire_write_u16(mut out, workspace_count.to_u16())
+        for j in 0..workspace_count {
+            switcher_write_workspace_card(mut out, display.workspaces[j])
+        }
+    }
+
+    match snapshot.preview_drag {
+        .Some(drag) => {
+            wire_write_u8(mut out, 1u8)
+            switcher_write_selection(mut out, drag.selection)
+            switcher_write_optional_bounded_str(mut out, drag.bundle_id, SWITCHER_MAX_STRING_BYTES)
+            match drag.target {
+                .None => {
+                    wire_write_u8(mut out, SWITCHER_DROP_TARGET_NONE)
+                    wire_write_u8(mut out, 0u8)
+                }
+                .Some(target) => match target {
+                    .Desk { workspace } => {
+                        wire_write_u8(mut out, SWITCHER_DROP_TARGET_DESK)
+                        wire_write_workspace(mut out, workspace)
+                    }
+                    .Float => {
+                        wire_write_u8(mut out, SWITCHER_DROP_TARGET_FLOAT)
+                        wire_write_u8(mut out, 0u8)
+                    }
+                }
+            }
+        }
+        .None => wire_write_u8(mut out, 0u8)
+    }
+}
+
+/// Encodes a `SwitcherWindow.Command` as `SM_WIRE_SWITCHER` (SMW1 v1, kind 18).
+priv fn switcher_encode(command: SwitcherWindow.Command) -> Vec<u8> {
+    match command {
+        .Hide => {
+            let out = wire_begin(SM_WIRE_SWITCHER, 16u64)
+            wire_write_u8(mut out, SWITCHER_OP_HIDE)
+            out
+        }
+        .Show { snapshot } => {
+            let out = wire_begin(SM_WIRE_SWITCHER, 512u64)
+            switcher_write_snapshot(mut out, SWITCHER_OP_SHOW, snapshot)
+            out
+        }
+        .Update { snapshot } => {
+            let out = wire_begin(SM_WIRE_SWITCHER, 512u64)
+            switcher_write_snapshot(mut out, SWITCHER_OP_UPDATE, snapshot)
+            out
+        }
+    }
+}
+
+/// Encodes a `SwitcherWindow.Snapshot` for `SM_PREVIEW_SWITCHER` (always as `.Show`).
+priv fn switcher_encode_preview(snapshot: SwitcherWindow.Snapshot) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_SWITCHER, 512u64)
+    switcher_write_snapshot(mut out, SWITCHER_OP_SHOW, snapshot)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `SM_EVENT_SWITCHER_ACTION` (kind 10) decoder
+// ---------------------------------------------------------------------------
+
+priv fn switcher_read_optional_target(
+    data: [u8],
+    mut cursor: WireCursor,
+) -> Option<spaceman.SwitchWindowTarget> fails { Error } {
+    let kind = wire_read_u8(data, mut cursor)?
+    if kind == SWITCHER_TARGET_NONE {
+        .None
+    } else if kind == SWITCHER_TARGET_SLOT {
+        let raw = wire_read_u64(data, mut cursor)?
+        .Some(.Slot(spaceman.SlotId.new(raw)))
+    } else if kind == SWITCHER_TARGET_WINDOW {
+        let window_id = wire_read_u32(data, mut cursor)?
+        .Some(.Window(window_id))
+    } else {
+        fail Error.wire("unknown switcher target kind $kind")
+    }
+}
+
+priv fn switcher_read_selection(
+    data: [u8],
+    mut cursor: WireCursor,
+) -> SwitcherWindow.Selection fails { Error } {
+    let workspace = wire_decode_workspace(wire_read_u8(data, mut cursor)?)?
+    let target = switcher_read_optional_target(data, mut cursor)?
+    SwitcherWindow.Selection { workspace, target }
+}
+
+/// Decodes one `SM_EVENT_SWITCHER_ACTION` payload (no SMW1 header, strictly `<= 4096` bytes).
+priv fn switcher_decode_action(payload: [u8]) -> SwitcherWindow.Action fails { Error } {
+    if payload.len() > SM_EVENT_MAX_PAYLOAD {
+        fail Error.wire("switcher action payload exceeds 4096 bytes")
+    }
+    let cursor = wire_cursor_new()
+    let command = wire_read_u8(payload, mut cursor)?
+    let action: SwitcherWindow.Action = if command == SWITCHER_ACTION_HOVER {
+        let selection = switcher_read_selection(payload, mut cursor)?
+        .Hover { selection }
+    } else if command == SWITCHER_ACTION_COMMIT {
+        let selection = switcher_read_selection(payload, mut cursor)?
+        .Commit { selection }
+    } else if command == SWITCHER_ACTION_DROP {
+        let workspace = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
+        let target = match switcher_read_optional_target(payload, mut cursor)? {
+            .Some(inner) => inner
+            .None => fail Error.wire("switcher drop action requires a window target")
+        }
+        let to = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
+        let raw_placement = wire_read_u8(payload, mut cursor)?
+        let placement: SwitcherWindow.DropPlacement = if raw_placement == SWITCHER_PLACEMENT_TILED {
+            .Tiled
+        } else if raw_placement == SWITCHER_PLACEMENT_FLOATING {
+            .Floating
+        } else {
+            fail Error.wire("unknown switcher drop placement $raw_placement")
+        }
+        .Drop {
+            drop: SwitcherWindow.Drop { workspace, target, to, placement }
+        }
+    } else if command == SWITCHER_ACTION_DISMISS {
+        .Dismiss
+    } else {
+        fail Error.wire("unknown switcher action command $command")
+    }
+    wire_expect_end(payload, cursor)?
+    action
+}

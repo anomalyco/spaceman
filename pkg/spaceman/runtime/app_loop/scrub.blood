@@ -175,7 +175,11 @@ priv fn agent_handle_swipe_scrub(
     event: spaceman.ScrubEvent,
     point: (i32, i32),
 ) needs { LoopHost } {
-    if !agent.automatic || !agent.trackpad_swipe || !agent.swipe_scrub {
+    if !agent.automatic
+        || !agent.trackpad_swipe
+        || !agent.swipe_scrub
+        || agent_command_tab_open(agent)
+    {
         match event {
             .Commit | .Cancel => {
                 agent.scrub_spent_at = .None

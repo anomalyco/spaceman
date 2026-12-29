@@ -1,0 +1,713 @@
+/// Ported from frozen oracle `src/app/tests/switcher.rs`: the Desk Switcher's worker side,
+/// cross-workspace MRU history, atomic `switch-target` commit, `switcher_bring`, `switcher_place`,
+/// and the title-free `UiSwitcherSnapshot` published after worker commands.
+namespace spaceman.runtime
+
+priv const SWITCHER_SUITE_BUNDLE: str = "com.example.Test"
+priv const SWITCHER_SUITE_TITLE: str = "Q3 layoffs draft"
+priv const SWITCHER_SUITE_DOCUMENT: str = "file:///example/Secret/plan.pages"
+
+@derive(Copy)
+priv struct RuntimeSwitcherSuite {
+}
+
+priv fn RuntimeSwitcherSuite.slot(window_id: u32) -> spaceman.SwitchWindowTarget {
+    .Slot(spaceman.SlotId.new(window_id.to_u64()))
+}
+
+priv fn RuntimeSwitcherSuite.tile(
+    workspace: spaceman.WorkspaceId,
+    window_id: u32,
+) -> spaceman.WindowIdentity {
+    .Tile {
+        workspace
+        slot: spaceman.SlotId.new(window_id.to_u64())
+    }
+}
+
+/// Workspace 1 shows tiles 10 and 20 on the main display; hidden workspace 2 holds tiles 30 and 31
+/// and the float 35, parked. Focus is on 10.
+priv fn RuntimeSwitcherSuite.desks_with(
+    move config: spaceman.config.Config,
+) -> WorkspaceRuntime needs { Backend.TestControl } {
+    Backend.TestControl.reset_state()
+    let w10 = test_window(10)
+    let w20 = test_window(20)
+    let w30 = test_window(30)
+    let w31 = test_window(31)
+    let w35 = test_window(35)
+    let shown = [(w10, test_frame(50)), (w20, test_frame(500))]
+    let hidden = [(w30, test_frame(100)), (w31, test_frame(300)), (w35, test_frame(200))]
+    Backend.TestControl.set_focused(.Some(w10))
+    Backend.TestControl.set_observation(.Some(test_observation_for_windows(
+        SWITCHER_SUITE_BUNDLE,
+        w10,
+        shown,
+    )))
+    for (window, rect) in shown {
+        Backend.TestControl.set_frame(window, rect)
+    }
+    let parked = std.BTreeMap.new<spaceman.PhysicalWindowId, spaceman.Rect>()
+    for (window, rect) in hidden {
+        Backend.TestControl.set_frame(window, test_main_parked_frame(rect))
+        parked.insert(window, rect)
+    }
+    Backend.TestControl.seed_parked(parked.clone())
+    let runtime = WorkspaceRuntime.new(.Both, move parked, move config, .None)
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws2 = test_ws(2)
+    test_bind(mut runtime, ws1, w10)
+    test_bind(mut runtime, ws1, w20)
+    test_bind(mut runtime, ws2, w30)
+    test_bind(mut runtime, ws2, w31)
+    runtime.workspaces.own_floating(w35, ws2)
+    runtime.workspaces.remember_focus(ws2, w30)
+    runtime
+}
+
+priv fn RuntimeSwitcherSuite.desks() -> WorkspaceRuntime needs { Backend.TestControl } {
+    RuntimeSwitcherSuite.desks_with(
+        test_parse_config("version = 1\n[labs]\ncommand_tab = true\n"),
+    )
+}
+
+priv fn RuntimeSwitcherSuite.run_command(
+    mut runtime: WorkspaceRuntime,
+    move command: WorkerCommand,
+) -> (std.Result<CycleStatus, Error>, UiSwitcherSnapshot) needs { Backend } {
+    match runtime.execute(move command) {
+        .Some(.Status { result, switcher: .Some(snapshot), .. }) => (move result, move snapshot)
+        _ => {
+            assert false
+            (.Err(.Message("expected status with switcher snapshot")), UiSwitcherSnapshot.default())
+        }
+    }
+}
+
+priv fn RuntimeSwitcherSuite.run(
+    mut runtime: WorkspaceRuntime,
+    move action: spaceman.WorkerAction,
+) -> (std.Result<CycleStatus, Error>, UiSwitcherSnapshot) needs { Backend } {
+    RuntimeSwitcherSuite.run_command(
+        mut runtime,
+        .Action { action: move action, outputs: test_outputs() },
+    )
+}
+
+priv fn RuntimeSwitcherSuite.report(
+    mut runtime: WorkspaceRuntime,
+    focused: u32,
+) -> UiSwitcherSnapshot needs { Backend, Backend.TestControl } {
+    let window = test_window(focused)
+    Backend.TestControl.set_focused(.Some(window))
+    Backend.TestControl.set_frontmost(.Some(window.app))
+    let (result, snapshot) = RuntimeSwitcherSuite.run(mut runtime, .Retile)
+    assert result.is_ok()
+    snapshot
+}
+
+priv fn RuntimeSwitcherSuite.history(runtime: WorkspaceRuntime) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for entry in runtime.focus.mru.entries() {
+        out.push(entry.window.window_id)
+    }
+    out
+}
+
+priv fn RuntimeSwitcherSuite.recent(
+    snapshot: UiSwitcherSnapshot,
+) -> Vec<(spaceman.WorkspaceId, spaceman.SwitchWindowTarget)> {
+    let out: Vec<(spaceman.WorkspaceId, spaceman.SwitchWindowTarget)> = []
+    for window in snapshot.recent {
+        out.push((window.workspace, window.target))
+    }
+    out
+}
+
+priv fn RuntimeSwitcherSuite.focus_calls() -> Vec<u32> needs { Backend.TestControl } {
+    let calls = Backend.TestControl.take_calls()
+    let out: Vec<u32> = []
+    for call in calls {
+        if call is .Focus { window } {
+            out.push(window.window_id)
+        }
+    }
+    out
+}
+
+priv fn RuntimeSwitcherSuite.main_workspace(
+    runtime: WorkspaceRuntime,
+) -> Option<spaceman.WorkspaceId> {
+    runtime.workspaces.active_for(.Main)
+}
+
+priv fn RuntimeSwitcherSuite.find_card(
+    snapshot: UiSwitcherSnapshot,
+    workspace: spaceman.WorkspaceId,
+) -> UiSwitcherWorkspace {
+    for display in snapshot.displays {
+        for card in display.workspaces {
+            if card.workspace == workspace {
+                return card.clone()
+            }
+        }
+    }
+    assert false
+    UiSwitcherWorkspace {
+        workspace
+        fullscreen: false
+        front_tile: .None
+        tiles: []
+        floating: []
+        rank: .None
+    }
+}
+
+test "runtime switcher: history orders windows across workspaces by accepted focus" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 20)
+        let expected_hist: Vec<u32> = [20, 10]
+        assert RuntimeSwitcherSuite.history(runtime) == expected_hist
+
+        let (result, snapshot) = RuntimeSwitcherSuite.run(
+            mut runtime,
+            .SwitchWorkspace { workspace: ws2 },
+        )
+        assert result.is_ok()
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws2)
+        let expected_recent: Vec<(spaceman.WorkspaceId, spaceman.SwitchWindowTarget)> = [
+            (ws2, RuntimeSwitcherSuite.slot(30)),
+            (ws1, RuntimeSwitcherSuite.slot(20)),
+            (ws1, RuntimeSwitcherSuite.slot(10)),
+        ]
+        assert RuntimeSwitcherSuite.recent(snapshot) == expected_recent
+        match snapshot.active {
+            .Some(active) => assert active.target == RuntimeSwitcherSuite.slot(30)
+            .None => assert false
+        }
+        match switcher_snapshot_previous_target(snapshot) {
+            .Some(previous) => {
+                assert previous.workspace == ws1
+                assert previous.target == RuntimeSwitcherSuite.slot(20)
+            }
+            .None => assert false
+        }
+        match runtime.focus.mru.previous_target(.Some(RuntimeSwitcherSuite.tile(ws2, 30))) {
+            .Some(entry) => assert entry.window.window_id == 20
+            .None => assert false
+        }
+        let one_ids: Vec<u32> = []
+        for entry in runtime.focus.mru.in_workspace(ws1) {
+            one_ids.push(entry.window.window_id)
+        }
+        assert one_ids == expected_hist
+    }
+}
+
+test "runtime switcher: a held-back focus report does not reorder the history" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws2 = test_ws(2)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 20)
+        let (result, _) = RuntimeSwitcherSuite.run(mut runtime, .SwitchWorkspace { workspace: ws2 })
+        assert result.is_ok()
+        let expected: Vec<u32> = [30, 20]
+        assert RuntimeSwitcherSuite.history(runtime) == expected
+
+        for _ in 0..2 {
+            let _ = RuntimeSwitcherSuite.report(mut runtime, 20)
+            assert RuntimeSwitcherSuite.history(runtime) == expected
+            assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws2)
+            Backend.TestControl.advance_ms(FOCUS_SETTLE_MS)
+        }
+    }
+}
+
+test "runtime switcher: a native-tab replacement keeps its slot's place" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 20)
+
+        let tab = test_window(11)
+        let rebound = runtime.workspaces.with_engine(ws1) { engine =>
+            engine.rebind_window(test_window(10), tab)
+        }
+        assert rebound
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(test_window(10))
+            s.frames.insert(tab, test_frame(50))
+            s.observation = .Some(test_observation_for_windows(
+                SWITCHER_SUITE_BUNDLE,
+                test_window(20),
+                [(tab, test_frame(50)), (test_window(20), test_frame(500))],
+            ))
+        }
+        let snapshot = RuntimeSwitcherSuite.report(mut runtime, 20)
+        let expected_first: Vec<(spaceman.WorkspaceId, spaceman.SwitchWindowTarget)> = [
+            (ws1, RuntimeSwitcherSuite.slot(20)),
+            (ws1, RuntimeSwitcherSuite.slot(10)),
+        ]
+        assert RuntimeSwitcherSuite.recent(snapshot) == expected_first
+        let expected_hist: Vec<u32> = [20, 11]
+        assert RuntimeSwitcherSuite.history(runtime) == expected_hist
+
+        let after = RuntimeSwitcherSuite.report(mut runtime, 11)
+        let expected_second: Vec<(spaceman.WorkspaceId, spaceman.SwitchWindowTarget)> = [
+            (ws1, RuntimeSwitcherSuite.slot(10)),
+            (ws1, RuntimeSwitcherSuite.slot(20)),
+        ]
+        assert RuntimeSwitcherSuite.recent(after) == expected_second
+    }
+}
+
+test "runtime switcher: snapshot is skipped when lab is off or mid-drag-preview" {
+    provide { Backend.Memory } {
+        let off = RuntimeSwitcherSuite.desks_with(spaceman.config.Config.default())
+        match off.execute(.Action { action: .Retile, outputs: test_outputs() }) {
+            .Some(.Status { switcher, .. }) => assert switcher.is_none()
+            _ => assert false
+        }
+
+        let on = RuntimeSwitcherSuite.desks()
+        match on.execute(.Gesture {
+            gesture: FinalGesture.drop(test_window(10), (500, 100))
+            phase: .Preview
+            outputs: test_outputs()
+        }) {
+            .Some(.Status { switcher, .. }) => assert switcher.is_none()
+            _ => assert false
+        }
+
+        let scrub_only = RuntimeSwitcherSuite.desks_with(
+            test_parse_config("version = 1\n[labs]\nswipe_scrub = true\n"),
+        )
+        match scrub_only.execute(.Action { action: .Retile, outputs: test_outputs() }) {
+            .Some(.Status { switcher, .. }) => assert switcher.is_some()
+            _ => assert false
+        }
+    }
+}
+
+test "runtime switcher: hidden scratchpad and retired windows leave the history" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[labs]\ncommand_tab = true\nscratchpad = true\n",
+        )
+        let runtime = RuntimeSwitcherSuite.desks_with(move config)
+        let ws1 = spaceman.WorkspaceId.one()
+        let note = test_window(40)
+        Backend.TestControl.set_frame(note, test_frame(700))
+        runtime.workspaces.own_floating(note, ws1)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 20)
+        let snapshot = RuntimeSwitcherSuite.report(mut runtime, 40)
+        let h1: Vec<u32> = [40, 20, 10]
+        assert RuntimeSwitcherSuite.history(runtime) == h1
+        assert snapshot.recent[0].target == .Window(40)
+
+        let (marked, _) = RuntimeSwitcherSuite.run(mut runtime, .Scratchpad { command: .Mark })
+        assert marked.is_ok()
+        assert runtime.workspaces.scratchpad().contains(note)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let h2: Vec<u32> = [10, 20]
+        assert RuntimeSwitcherSuite.history(runtime) == h2
+
+        let (toggled, _) = RuntimeSwitcherSuite.run(mut runtime, .Scratchpad { command: .Toggle })
+        assert toggled.is_ok()
+        assert runtime.workspaces.floating_workspace_of(note) == .Some(ws1)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 40)
+        let h3: Vec<u32> = [40, 10, 20]
+        assert RuntimeSwitcherSuite.history(runtime) == h3
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(test_window(20))
+            s.observation = .Some(test_observation_for_windows(
+                SWITCHER_SUITE_BUNDLE,
+                test_window(10),
+                [(test_window(10), test_frame(50)), (note, test_frame(700))],
+            ))
+        }
+        forget_window(mut runtime, ws1, test_window(20))
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 40)
+        let h4: Vec<u32> = [40, 10]
+        assert RuntimeSwitcherSuite.history(runtime) == h4
+    }
+}
+
+test "runtime switcher: switch-target reveals workspace and focuses the exact tile" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let _ = Backend.TestControl.take_calls()
+
+        let (result, snapshot) = RuntimeSwitcherSuite.run(
+            mut runtime,
+            .SwitchTarget {
+                workspace: ws2
+                target: .Some(RuntimeSwitcherSuite.slot(31))
+                origin: .Direct
+            },
+        )
+        let .Ok(status) = result else {
+            assert false
+            return
+        }
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws2)
+        let expected_focus: Vec<u32> = [31]
+        assert RuntimeSwitcherSuite.focus_calls() == expected_focus
+        assert test_focused() == .Some(test_window(31))
+        assert park_table_contains(runtime.parked, test_window(10))
+        assert park_table_contains(runtime.parked, test_window(20))
+        assert !park_table_contains(runtime.parked, test_window(31))
+        assert runtime.workspaces.preferred_focus(ws2) == .Some(test_window(31))
+        match status.hud {
+            .Some(hud) => assert hud.workspace == ws2
+            .None => assert false
+        }
+        let expected_recent: Vec<(spaceman.WorkspaceId, spaceman.SwitchWindowTarget)> = [
+            (ws2, RuntimeSwitcherSuite.slot(31)),
+            (ws1, RuntimeSwitcherSuite.slot(10)),
+        ]
+        assert RuntimeSwitcherSuite.recent(snapshot) == expected_recent
+
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws2)
+        let expected_hist: Vec<u32> = [31, 10]
+        assert RuntimeSwitcherSuite.history(runtime) == expected_hist
+    }
+}
+
+test "runtime switcher: switch-target focuses a float by its window" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws2 = test_ws(2)
+        let _ = Backend.TestControl.take_calls()
+
+        let (result, _) = RuntimeSwitcherSuite.run(
+            mut runtime,
+            .SwitchTarget { workspace: ws2, target: .Some(.Window(35)), origin: .Direct },
+        )
+        assert result.is_ok()
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws2)
+        let expected_focus: Vec<u32> = [35]
+        assert RuntimeSwitcherSuite.focus_calls() == expected_focus
+        assert RuntimeSwitcherSuite.history(runtime)[0] == 35
+    }
+}
+
+test "runtime switcher: switch-target on a shown workspace only moves focus" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let _ = Backend.TestControl.take_calls()
+
+        let (result, _) = RuntimeSwitcherSuite.run(
+            mut runtime,
+            .SwitchTarget {
+                workspace: ws1
+                target: .Some(RuntimeSwitcherSuite.slot(20))
+                origin: .Direct
+            },
+        )
+        assert result.is_ok()
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws1)
+        let expected_focus: Vec<u32> = [20]
+        assert RuntimeSwitcherSuite.focus_calls() == expected_focus
+        assert park_table_contains(runtime.parked, test_window(30))
+        let expected_hist: Vec<u32> = [20, 10]
+        assert RuntimeSwitcherSuite.history(runtime) == expected_hist
+    }
+}
+
+test "runtime switcher: a failed switch-target rolls back" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.insert(test_window(20))
+        }
+        let _ = Backend.TestControl.take_calls()
+        let frame_10_before = test_frame_of(test_window(10))
+
+        let (result, snapshot) = RuntimeSwitcherSuite.run(
+            mut runtime,
+            .SwitchTarget {
+                workspace: ws2
+                target: .Some(RuntimeSwitcherSuite.slot(31))
+                origin: .Direct
+            },
+        )
+        assert result.is_err()
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws1)
+        assert RuntimeSwitcherSuite.focus_calls().is_empty()
+        assert test_focused() == .Some(test_window(10))
+        assert runtime.workspaces.preferred_focus(ws2) == .Some(test_window(30))
+        let hidden: [u32; 3] = [30, 31, 35]
+        for id in hidden {
+            assert park_table_contains(runtime.parked, test_window(id))
+        }
+        assert test_frame_of(test_window(10)) == frame_10_before
+        let expected_recent: Vec<(spaceman.WorkspaceId, spaceman.SwitchWindowTarget)> = [
+            (ws1, RuntimeSwitcherSuite.slot(10)),
+        ]
+        assert RuntimeSwitcherSuite.recent(snapshot) == expected_recent
+    }
+}
+
+test "runtime switcher: switch-target rejects a window the workspace does not have" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let _ = Backend.TestControl.take_calls()
+
+        let (result, _) = RuntimeSwitcherSuite.run(
+            mut runtime,
+            .SwitchTarget {
+                workspace: ws2
+                target: .Some(RuntimeSwitcherSuite.slot(10))
+                origin: .Direct
+            },
+        )
+        assert result == .Err(.Message { message: "Workspace 2 has no slot 10" })
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws1)
+        assert Backend.TestControl.take_calls().is_empty()
+        assert runtime.workspaces.preferred_focus(ws2) == .Some(test_window(30))
+    }
+}
+
+test "runtime switcher: the snapshot is title-free and document-free" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let w10 = test_window(10)
+        let w20 = test_window(20)
+        let obs10 = test_observed(w10, test_frame(50))
+        obs10.title = .Some(SWITCHER_SUITE_TITLE.clone())
+        obs10.document = .Some(SWITCHER_SUITE_DOCUMENT.clone())
+        let obs20 = test_observed(w20, test_frame(500))
+        obs20.title = .Some(SWITCHER_SUITE_TITLE.clone())
+        obs20.document = .Some(SWITCHER_SUITE_DOCUMENT.clone())
+        Backend.TestControl.set_observation(.Some(spaceman.NativeObservation {
+            cycle: 0
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: w10.app
+                        bundle_id: SWITCHER_SUITE_BUNDLE.clone()
+                    }
+                    focused: .Some(w10)
+                    windows: [move obs10, move obs20]
+                },
+            ]
+        }))
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let snapshot = RuntimeSwitcherSuite.report(mut runtime, 20)
+
+        let printed = "$snapshot"
+        assert !std.text.contains(printed, SWITCHER_SUITE_TITLE)
+        assert !std.text.contains(printed, SWITCHER_SUITE_DOCUMENT)
+        assert std.text.contains(printed, SWITCHER_SUITE_BUNDLE)
+        test_assert_privacy(SWITCHER_SUITE_TITLE, .None)
+        test_assert_privacy(SWITCHER_SUITE_DOCUMENT, .None)
+
+        let ids: Vec<str> = []
+        for display in snapshot.displays {
+            ids.push(display.id.clone())
+        }
+        let expected_ids: Vec<str> = ["main-id", "secondary-id"]
+        assert ids == expected_ids
+        assert snapshot.displays[0].visible == .Some(ws1)
+        let one = RuntimeSwitcherSuite.find_card(snapshot, ws1)
+        assert one.rank == .Some(0)
+        let tiles: Vec<(u64, Option<u64>, bool)> = []
+        for tile in one.tiles {
+            tiles.push((tile.tile.key, tile.rank, tile.active))
+        }
+        let expected_tiles: Vec<(u64, Option<u64>, bool)> = [
+            (10, .Some(1), false),
+            (20, .Some(0), true),
+        ]
+        assert tiles == expected_tiles
+
+        let two = RuntimeSwitcherSuite.find_card(snapshot, ws2)
+        assert two.rank == .None
+        assert two.tiles.len() == 2
+        let chips: Vec<u32> = []
+        for chip in two.floating {
+            chips.push(chip.window_id)
+        }
+        let expected_chips: Vec<u32> = [35]
+        assert chips == expected_chips
+    }
+}
+
+test "runtime switcher: unmanaged focus leaves no active window so quick command-tab returns" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+        let first = RuntimeSwitcherSuite.report(mut runtime, 20)
+        match first.active {
+            .Some(window) => assert window.window == 20
+            .None => assert false
+        }
+        match switcher_snapshot_previous_target(first) {
+            .Some(window) => assert window.window == 10
+            .None => assert false
+        }
+        assert first.focused_visible_workspace == .Some(ws1)
+
+        let unmanaged = RuntimeSwitcherSuite.report(mut runtime, 99)
+        let expected_hist: Vec<u32> = [20, 10]
+        assert RuntimeSwitcherSuite.history(runtime) == expected_hist
+        assert unmanaged.active == .None
+        match switcher_snapshot_previous_target(unmanaged) {
+            .Some(window) => assert window.window == 20
+            .None => assert false
+        }
+        assert unmanaged.focused_visible_workspace == .Some(ws1)
+        let one = RuntimeSwitcherSuite.find_card(unmanaged, ws1)
+        for tile in one.tiles {
+            assert !tile.active
+        }
+
+        let returned = RuntimeSwitcherSuite.report(mut runtime, 20)
+        match returned.active {
+            .Some(window) => assert window.window == 20
+            .None => assert false
+        }
+    }
+}
+
+test "runtime switcher: a recent float keeps its chip past the chip limit" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws2 = test_ws(2)
+        for id in 50..60 {
+            runtime.workspaces.own_floating(test_window(id.to_u32()), ws2)
+        }
+        note_mru_focus(mut runtime, test_window(59))
+        let snapshot = switcher_snapshot(mut runtime, test_outputs(), .None)
+        let two = RuntimeSwitcherSuite.find_card(snapshot, ws2)
+        let chips: Vec<u32> = []
+        for chip in two.floating {
+            chips.push(chip.window_id)
+        }
+        assert chips.len() == HUD_MAX_FLOATING
+        assert chips.contains(59)
+        let sorted = chips.clone()
+        sorted.sort()
+        assert chips == sorted
+        let found = for chip in two.floating {
+            if chip.window_id == 59 {
+                assert chip.rank == .Some(0)
+                assert !chip.active
+                break true
+            }
+        } else {
+            false
+        }
+        assert found
+    }
+}
+
+test "runtime switcher: fullscreen unvisited orders front tile first while keeping layout order" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws2 = test_ws(2)
+        runtime.workspaces.set_deck(ws2, .Monocle)
+        runtime.workspaces.remember_focus(ws2, test_window(31))
+
+        let snapshot = switcher_snapshot(mut runtime, test_outputs(), .None)
+        let two = RuntimeSwitcherSuite.find_card(snapshot, ws2)
+        assert two.fullscreen
+        assert two.tiles.len() == 2
+        assert two.tiles[0].window == .Some(30)
+        assert two.tiles[1].window == .Some(31)
+        assert two.front_tile == .Some(two.tiles[1].tile.key)
+
+        let ws2_unvisited: Vec<u32> = []
+        for entry in snapshot.unvisited {
+            if entry.workspace == ws2 {
+                ws2_unvisited.push(entry.window)
+            }
+        }
+        assert !ws2_unvisited.is_empty()
+        assert ws2_unvisited[0] == 31
+        assert ws2_unvisited.contains(30)
+    }
+}
+
+test "runtime switcher: bring moves and focuses, place toggles/moves and refuses offscreen float" {
+    provide { Backend.Memory } {
+        let runtime = RuntimeSwitcherSuite.desks()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = test_ws(2)
+        let ws3 = test_ws(3)
+        let _ = RuntimeSwitcherSuite.report(mut runtime, 10)
+
+        // Neither ws2 nor ws3 is visible: toggling float across hidden workspaces fails cleanly.
+        let (refused, _) = RuntimeSwitcherSuite.run_command(
+            mut runtime,
+            .SwitcherPlace {
+                place: UiSwitcherDrop {
+                    workspace: ws2
+                    target: RuntimeSwitcherSuite.slot(30)
+                    to: ws3
+                    float: .Some(true)
+                }
+                outputs: test_outputs()
+            },
+        )
+        assert refused == .Err(.Message {
+            message: "Workspace 3 is not on screen, so its windows cannot float or tile from here"
+        })
+        assert runtime.workspaces.workspace_of(test_window(30)) == .Some(ws2)
+
+        // Float a visible tile in place without switching.
+        let (floated, _) = RuntimeSwitcherSuite.run_command(
+            mut runtime,
+            .SwitcherPlace {
+                place: UiSwitcherDrop {
+                    workspace: ws1
+                    target: RuntimeSwitcherSuite.slot(20)
+                    to: ws1
+                    float: .Some(true)
+                }
+                outputs: test_outputs()
+            },
+        )
+        assert floated.is_ok()
+        assert runtime.workspaces.floating_workspace_of(test_window(20)) == .Some(ws1)
+
+        // Bring hidden tile 30 onto visible workspace 1 and focus it there.
+        let (brought, _) = RuntimeSwitcherSuite.run_command(
+            mut runtime,
+            .SwitcherBring {
+                workspace: ws2
+                target: RuntimeSwitcherSuite.slot(30)
+                to: ws1
+                outputs: test_outputs()
+            },
+        )
+        assert brought.is_ok()
+        assert runtime.workspaces.workspace_of(test_window(30)) == .Some(ws1)
+        assert RuntimeSwitcherSuite.main_workspace(runtime) == .Some(ws1)
+        assert test_focused() == .Some(test_window(30))
+    }
+}

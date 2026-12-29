@@ -67,6 +67,13 @@ pub struct FakeLoopHostState {
     priv swipe_healthy: bool
     priv option_click_states: Vec<spaceman.ToggleState>
     priv option_click_error: Option<str>
+    priv command_tab_guard_calls: Vec<CommandTabArm>
+    priv command_tab_guard_result: std.Result<CommandTabGuardStatus, str>
+    priv command_tab_disarm_error: Option<str>
+    priv command_tab_guard_lost: bool
+    priv switcher_tap_states: Vec<SwitcherTapState>
+    priv switcher_tap_enable_error: Option<str>
+    priv switcher_app_actions: Vec<(SwitcherAppAction, str)>
     priv restore_command_tab_result: std.Result<str, str>
 
     // Permission guide
@@ -94,6 +101,8 @@ pub struct FakeLoopHostState {
     priv hud_scrubs: Vec<UiHudScrub>
     priv toasts: Vec<UiHudEvent.Toast>
     priv overlay_news: Vec<UiWindowOverlay.News>
+    priv switcher_states: Vec<UiSwitcherState>
+    priv switcher_present_error: Option<str>
     priv drag_outlines: Vec<Option<UiDragOutline>>
     priv ghost_updates: Vec<Vec<UiGhostDisplay>>
     priv focus_cue_updates: Vec<UiFocusCues>
@@ -166,6 +175,13 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         swipe_healthy: false
         option_click_states: []
         option_click_error: .None
+        command_tab_guard_calls: []
+        command_tab_guard_result: .Ok(.Armed { watchdog_pid: 4242 })
+        command_tab_disarm_error: .None
+        command_tab_guard_lost: false
+        switcher_tap_states: []
+        switcher_tap_enable_error: .None
+        switcher_app_actions: []
         restore_command_tab_result: .Ok("native Command-Tab restored")
         required_error: "Accessibility permission is required"
         paused_status: "Paused \u{00b7} Accessibility required"
@@ -187,6 +203,8 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         hud_scrubs: []
         toasts: []
         overlay_news: []
+        switcher_states: []
+        switcher_present_error: .None
         drag_outlines: []
         ghost_updates: []
         focus_cue_updates: []
@@ -471,6 +489,48 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
         }
     }
 
+    fn sync_command_tab_guard(
+        desired: CommandTabArm,
+    ) -> CommandTabGuardStatus fails { LoopHost.Error } {
+        let outcome = state.with_mutex { mut s =>
+            s.command_tab_guard_calls.push(desired)
+            let result: std.Result<CommandTabGuardStatus, str> = match desired {
+                .Disarmed => match s.command_tab_disarm_error {
+                    .Some(message) => .Err(message.clone())
+                    .None => .Ok(.Disarmed)
+                }
+                .Armed => s.command_tab_guard_result.clone()
+            }
+            result
+        }
+        match move outcome {
+            .Ok(status) => status
+            .Err(message) => fail LoopHost.Error { kind: .Input, message: move message }
+        }
+    }
+
+    fn take_command_tab_guard_lost() -> bool {
+        state.with_mutex { mut s => std.mem.replace(mut s.command_tab_guard_lost, false) }
+    }
+
+    fn set_switcher_tap(next: SwitcherTapState) fails { LoopHost.Error } {
+        let failure: Option<str> = state.with_mutex { mut s =>
+            s.switcher_tap_states.push(next)
+            let error: Option<str> = match next {
+                .Enabled => s.switcher_tap_enable_error.clone()
+                .Disabled => .None
+            }
+            error
+        }
+        if move failure is .Some(message) {
+            fail LoopHost.Error { kind: .Input, message: move message }
+        }
+    }
+
+    fn perform_switcher_app_action(action: SwitcherAppAction, bundle_id: str) {
+        state.with_mutex { mut s => s.switcher_app_actions.push((action, bundle_id.clone())) }
+    }
+
     fn restore_command_tab() -> str fails { LoopHost.Error } {
         let outcome = state.with_mutex { s => s.restore_command_tab_result.clone() }
         match move outcome {
@@ -595,6 +655,25 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
             if slot.take() is .Some(item) {
                 s.overlay_news.push(move item)
             }
+        }
+    }
+
+    fn publish_switcher(move next: UiSwitcherState) fails { LoopHost.Error } {
+        let opening = next.open
+        let slot: Option<UiSwitcherState> = .Some(move next)
+        let failure: Option<str> = state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.switcher_states.push(move item)
+            }
+            let error: Option<str> = if opening {
+                s.switcher_present_error.clone()
+            } else {
+                .None
+            }
+            error
+        }
+        if move failure is .Some(message) {
+            fail LoopHost.Error { kind: .Ui, message: move message }
         }
     }
 
@@ -1064,6 +1143,7 @@ priv fn app_loop_test_ok_status(move active: Vec<spaceman.WorkspaceId>) -> Worke
         result: .Ok(move status)
         focus_cues: UiFocusCues.default()
         scrub_displays: .None
+        switcher: .None
     }
 }
 
@@ -1424,6 +1504,7 @@ test "AppLoop warms, shows, and hides window overlay and auto-pauses on built-in
             result: .Ok(move status)
             focus_cues: UiFocusCues.default()
             scrub_displays: .None
+            switcher: .None
         })
         assert agent.tick() == .Continue
         assert LoopHost.TestControl.recorded_overlay_news().is_empty()

@@ -1,0 +1,407 @@
+/// Tests for `SM_EVENT_COMMAND_TAB` (kind 11) decoding, watchdog CLI parsing, marker-path
+/// validation, `CommandTab.LetterKeys` layout resolution, `SymbolicGuard` state transitions,
+/// and (on macOS only, strictly dry-run) `SIGKILL` watchdog recovery plus C/Blood parity.
+///
+/// Every test touching `CommandTabTestNative` guards directly with
+/// `if !(std.os.target() is .MacOs)` so Linux builds strip all `spaceman_mac_*` symbols.
+namespace spaceman.macos
+
+/// Test-only macOS C ABI bindings for the hidden hooks in `mac/command_tab.m`.
+@target(os: "macos")
+priv shareable extern service CommandTabTestNative {
+    priv fn test_command_tab_watchdog(
+        tmp_dir: [u8],
+    ) -> i32 = "spaceman_mac_test_command_tab_watchdog"
+    priv fn test_command_tab_key(
+        letters: [u16],
+        key_code: i64,
+        shift: u8,
+        mut out_sub: u8,
+        mut out_arg: u8,
+        mut out_repeats: u8,
+    ) -> i32 = "spaceman_mac_test_command_tab_key"
+    priv fn test_command_tab_marker(
+        json: [u8],
+        mut out_agent_pid: u32,
+        mut out_watchdog_pid: u32,
+    ) -> i32 = "spaceman_mac_test_command_tab_marker"
+}
+
+priv fn command_tab_test_layout(
+    move primary: Vec<spaceman.KeyboardLayout.KeyOutput>,
+) -> spaceman.KeyboardLayout {
+    let fingerprint = spaceman.KeyboardLayout.Fingerprint {
+        selected_source: "test.selected"
+        layout_source: "test.layout"
+        ascii_source: "test.ascii"
+        primary_layout_hash: 1u64
+        ascii_layout_hash: 2u64
+    }
+    spaceman.KeyboardLayout.new(move fingerprint, move primary, [], [])
+}
+
+priv fn command_tab_test_key(
+    key_code: u16,
+    scalar: u32,
+) -> spaceman.KeyboardLayout.KeyOutput {
+    spaceman.KeyboardLayout.KeyOutput {
+        key_code
+        character: std.text.Char(scalar)
+        shift: false
+        dead: false
+    }
+}
+
+priv fn command_tab_test_us_layout() -> spaceman.KeyboardLayout {
+    command_tab_test_layout([
+        command_tab_test_key(2u16, 'd'),
+        command_tab_test_key(3u16, 'f'),
+        command_tab_test_key(4u16, 'h'),
+        command_tab_test_key(38u16, 'j'),
+        command_tab_test_key(40u16, 'k'),
+        command_tab_test_key(37u16, 'l'),
+        command_tab_test_key(46u16, 'm'),
+        command_tab_test_key(12u16, 'q'),
+        command_tab_test_key(50u16, '`'),
+        spaceman.KeyboardLayout.KeyOutput {
+            key_code: 50u16
+            character: std.text.Char('~')
+            shift: true
+            dead: false
+        },
+    ])
+}
+
+priv fn command_tab_test_azerty_layout() -> spaceman.KeyboardLayout {
+    command_tab_test_layout([
+        command_tab_test_key(12u16, 'a'),
+        command_tab_test_key(0u16, 'q'),
+        command_tab_test_key(2u16, 'd'),
+        command_tab_test_key(3u16, 'f'),
+        command_tab_test_key(4u16, 'h'),
+        command_tab_test_key(38u16, 'j'),
+        command_tab_test_key(40u16, 'k'),
+        command_tab_test_key(37u16, 'l'),
+        command_tab_test_key(41u16, 'm'),
+        command_tab_test_key(46u16, ','),
+        command_tab_test_key(50u16, '<'),
+        spaceman.KeyboardLayout.KeyOutput {
+            key_code: 42u16
+            character: std.text.Char('`')
+            shift: false
+            dead: true
+        },
+    ])
+}
+
+test "CommandTab.decode_event decodes every valid sub-kind and key" {
+    assert CommandTab.decode_event([1u8, 0u8])? == .Forward
+    assert CommandTab.decode_event([2u8, 0u8])? == .Backward
+    assert command_tab_decode_event([5u8, 0u8])? == .CommandUp
+    assert CommandTab.decode_event([6u8, 0u8])? == .TapDisabled { reason: .Timeout }
+    assert CommandTab.decode_event([6u8, 1u8])? == .TapDisabled { reason: .UserInput }
+
+    let expected_keys: [(u8, CommandTab.Key); 14] = [
+        (1u8, .Tab { direction: .Forward }),
+        (2u8, .Tab { direction: .Backward }),
+        (3u8, .Escape),
+        (4u8, .Grave { direction: .Forward }),
+        (5u8, .Grave { direction: .Backward }),
+        (6u8, .ThisDesk),
+        (7u8, .Float),
+        (8u8, .Left),
+        (9u8, .Right),
+        (10u8, .Up),
+        (11u8, .Down),
+        (12u8, .Bring),
+        (13u8, .Quit),
+        (14u8, .Hide),
+    ]
+    for (tag, expected) in expected_keys {
+        assert CommandTab.decode_event([3u8, tag])? == .Key { key: expected }
+    }
+    for index in 1u64..=9u64 {
+        let number = index.to_u8()
+        assert CommandTab.decode_event([4u8, number])? == .Key { key: .Workspace { number } }
+    }
+}
+
+test "CommandTab.decode_event rejects truncated, trailing, oversized, and out-of-range payloads" {
+    assert (try CommandTab.decode_event([])).is_err()
+    assert (try CommandTab.decode_event([1u8])).is_err()
+    assert (try CommandTab.decode_event([1u8, 0u8, 0u8])).is_err()
+    assert (try CommandTab.decode_event([0u8, 0u8])).is_err()
+    assert (try CommandTab.decode_event([7u8, 0u8])).is_err()
+    assert (try CommandTab.decode_event([1u8, 1u8])).is_err()
+    assert (try CommandTab.decode_event([2u8, 1u8])).is_err()
+    assert (try CommandTab.decode_event([5u8, 1u8])).is_err()
+    assert (try CommandTab.decode_event([6u8, 2u8])).is_err()
+    assert (try CommandTab.decode_event([3u8, 0u8])).is_err()
+    assert (try CommandTab.decode_event([3u8, 15u8])).is_err()
+    assert (try CommandTab.decode_event([4u8, 0u8])).is_err()
+    assert (try CommandTab.decode_event([4u8, 10u8])).is_err()
+
+    let huge = Vec.filled<u8>(SM_EVENT_MAX_PAYLOAD + 1u64, 0u8)
+    assert (try CommandTab.decode_event(huge)).is_err()
+}
+
+test "CommandTab.validate_marker_path and parse_watchdog_args enforce strict paths" {
+    assert (try CommandTab.validate_marker_path("/private/tmp/command-tab.json")).is_ok()
+    assert (try CommandTab.validate_marker_path("")).is_err()
+    assert (try CommandTab.validate_marker_path("relative/command-tab.json")).is_err()
+    assert (try CommandTab.validate_marker_path("/private/tmp/")).is_err()
+    assert (try CommandTab.validate_marker_path("/private/tmp/\u{0000}x")).is_err()
+
+    let plain = CommandTab.parse_watchdog_args([
+        "--symbolic-hotkey-watchdog",
+        "/private/tmp/command-tab.json",
+    ])
+    assert plain == .Ok(CommandTab.WatchdogOptions {
+        marker_path: "/private/tmp/command-tab.json"
+        dry_run_record: .None
+    })
+
+    let dry = CommandTab.parse_watchdog_args([
+        "--symbolic-hotkey-watchdog",
+        "/private/tmp/command-tab.json",
+        "--dry-run-record",
+        "/private/tmp/restored.log",
+    ])
+    assert dry == .Ok(CommandTab.WatchdogOptions {
+        marker_path: "/private/tmp/command-tab.json"
+        dry_run_record: .Some("/private/tmp/restored.log")
+    })
+
+    assert CommandTab.parse_watchdog_args([]).is_err()
+    assert CommandTab.parse_watchdog_args(["--symbolic-hotkey-watchdog"]).is_err()
+    assert CommandTab.parse_watchdog_args(["--symbolic-hotkey-watchdog", "rel"]).is_err()
+    assert CommandTab.parse_watchdog_args([
+        "--symbolic-hotkey-watchdog",
+        "/private/tmp/command-tab.json",
+        "--dry-run-record",
+    ]).is_err()
+    assert CommandTab.parse_watchdog_args([
+        "--symbolic-hotkey-watchdog",
+        "/private/tmp/command-tab.json",
+        "--unknown",
+        "/private/tmp/restored.log",
+    ]).is_err()
+}
+
+test "CommandTab arm and recovery decoders match oracle wording and status codes" {
+    assert CommandTab.decode_arm_result(0i32, 4242u32, 1u8)?
+        == .Armed { watchdog_pid: 4242u32, tap: .Ready }
+    assert CommandTab.decode_arm_result(0i32, 4242u32, 0u8)?
+        == .Armed { watchdog_pid: 4242u32, tap: .Unavailable }
+    assert CommandTab.decode_arm_result(1i32, 0u32, 0u8)? == .AlreadyDisabled
+    assert CommandTab.decode_arm_result(SM_ERR_UNAVAILABLE, 0u32, 0u8)? == .Unavailable
+    assert (try CommandTab.decode_arm_result(0i32, 0u32, 1u8)).is_err()
+    assert (try CommandTab.decode_arm_result(SM_ERR_MAIN_THREAD, 0u32, 0u8)).is_err()
+
+    let none = CommandTab.decode_recovery_result(SM_OK, 0u8, 0u8, 0u32, 0u32, 0i32)?
+    assert none == .NoMarker
+    assert none.log_line().is_none()
+
+    let from_pid = CommandTab.decode_recovery_result(SM_OK, 1u8, 1u8, 41u32, 0u32, 0i32)?
+    assert from_pid.log_line()
+        == .Some("command tab: turned native \u{2318}Tab back on, left off by agent pid 41")
+
+    let unreadable = CommandTab.decode_recovery_result(
+        SM_OK, 1u8, 0u8, 0u32, 0u32, 0i32,
+    )?
+    assert unreadable.log_line()
+        == .Some("command tab: turned native \u{2318}Tab back on, left off by an unreadable record")
+
+    let readback_off = CommandTab.decode_recovery_result(
+        SM_RESTORE_READBACK_OFF, 1u8, 1u8, 41u32, 2u32, 0i32,
+    )?
+    assert readback_off == .Failed { message: COMMAND_TAB_READBACK_OFF_MESSAGE }
+    assert readback_off.log_line()
+        == .Some(
+            "command tab: could not turn native \u{2318}Tab back on: asked macOS to turn \u{2318}Tab back on, but it still reads as off",
+        )
+
+    let failed = CommandTab.decode_recovery_result(SM_ERR_FAILED, 1u8, 1u8, 41u32, 2u32, 1000i32)?
+    assert failed.log_line()
+        == .Some(
+            "command tab: could not turn native \u{2318}Tab back on: CGSSetSymbolicHotKeyEnabled(2, true) failed (1000)",
+        )
+}
+
+test "CommandTab.LetterKeys matches oracle US ANSI, AZERTY, and non-Latin layouts" {
+    let us = CommandTab.LetterKeys.from_layout(command_tab_test_us_layout())
+    assert us.resolve(48i64, .Shifted)
+        == .Some(CommandTab.ResolvedKey { key: .Tab { direction: .Backward }, repeats: true })
+    assert us.resolve(53i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Escape, repeats: false })
+    assert us.resolve(4i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Left, repeats: true })
+    assert us.resolve(4i64, .Shifted)
+        == .Some(CommandTab.ResolvedKey { key: .Hide, repeats: false })
+    // Shift+Left arrow stays Left and never hides.
+    assert us.resolve(123i64, .Shifted)
+        == .Some(CommandTab.ResolvedKey { key: .Left, repeats: true })
+    assert us.resolve(38i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Down, repeats: true })
+    assert us.resolve(25i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Workspace { number: 9u8 }, repeats: false })
+    assert us.resolve(46i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Bring, repeats: false })
+    assert us.resolve(12i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Quit, repeats: false })
+    assert us.resolve(50i64, .Shifted)
+        == .Some(CommandTab.ResolvedKey { key: .Grave { direction: .Backward }, repeats: true })
+    assert us.resolve(2i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .ThisDesk, repeats: false })
+    assert us.resolve(3i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Float, repeats: false })
+    assert us.resolve(0i64, .Plain).is_none()
+    assert us.resolve(29i64, .Plain).is_none()
+    assert us.resolve(-1i64, .Plain).is_none()
+    assert us.resolve(65535i64, .Plain).is_none()
+
+    // French AZERTY: virtual key 12 types A (never Quit), virtual key 0 types Q (Quit).
+    let azerty = CommandTab.LetterKeys.from_layout(command_tab_test_azerty_layout())
+    assert azerty.resolve(12i64, .Plain).is_none()
+    assert azerty.resolve(0i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Quit, repeats: false })
+    assert azerty.resolve(46i64, .Plain).is_none()
+    assert azerty.resolve(41i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Bring, repeats: false })
+    assert azerty.resolve(42i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Grave { direction: .Forward }, repeats: true })
+    assert azerty.resolve(50i64, .Plain).is_none()
+    assert azerty.resolve(18i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Workspace { number: 1u8 }, repeats: false })
+
+    // Non-Latin layout without ASCII fallback: only physical grave (50) remains.
+    let russian = CommandTab.LetterKeys.from_layout(
+        command_tab_test_layout([command_tab_test_key(12u16, 0x0439u32)]),
+    )
+    assert russian.grave_key() == .Some(50u16)
+    assert russian.quit_key().is_none()
+    assert russian.resolve(12i64, .Plain).is_none()
+
+    // Unread layout leaves no letter keys mapped; physical Tab still works.
+    let unread = CommandTab.LetterKeys.empty()
+    assert unread.resolve(12i64, .Plain).is_none()
+    assert unread.resolve(50i64, .Plain).is_none()
+    assert unread.resolve(48i64, .Plain)
+        == .Some(CommandTab.ResolvedKey { key: .Tab { direction: .Forward }, repeats: true })
+}
+
+test "SymbolicGuard respects AlreadyDisabled and flags a dead watchdog for disarm" {
+    let guard = SymbolicGuard.new()
+    assert !guard.is_armed()
+    assert !guard.owns_symbolic_hotkeys()
+    assert guard.watchdog_pid().is_none()
+    assert guard.check_watchdog(.Gone) == .Inactive
+
+    // Another app (e.g. AltTab) already turned native Command-Tab off.
+    guard.note_arm_outcome(.AlreadyDisabled)
+    assert !guard.is_armed()
+    assert !guard.owns_symbolic_hotkeys()
+    assert guard.check_watchdog(.Gone) == .Inactive
+    guard.note_tap(.On)
+    assert !guard.is_tap_enabled()
+
+    // Spaceman owns Command-Tab under a watchdog.
+    guard.note_arm_outcome(.Armed { watchdog_pid: 9102u32, tap: .Ready })
+    assert guard.is_armed()
+    assert guard.owns_symbolic_hotkeys()
+    assert guard.watchdog_pid() == .Some(9102u32)
+    assert !guard.is_tap_enabled()
+    assert guard.check_watchdog(.Alive) == .Healthy
+    assert guard.check_watchdog(.Gone) == .NeedsDisarm
+
+    guard.note_tap(.On)
+    assert guard.is_tap_enabled()
+    guard.note_tap(.Off)
+    assert !guard.is_tap_enabled()
+
+    guard.note_disarmed()
+    assert guard.state() == .Disarmed
+    assert !guard.owns_symbolic_hotkeys()
+}
+
+test "native command-tab watchdog dry-run SIGKILL recovery and disarm" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { CommandTabTestNative } {
+        // Strictly dry-run: never calls SkyLight or mutates the host Mac's Command-Tab.
+        let rc = CommandTabTestNative.test_command_tab_watchdog([])
+        assert rc == SM_OK
+    }
+}
+
+test "native command-tab key mapping and marker parser match Blood" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { CommandTabTestNative } {
+        let layouts: [CommandTab.LetterKeys; 3] = [
+            CommandTab.LetterKeys.from_layout(command_tab_test_us_layout()),
+            CommandTab.LetterKeys.from_layout(command_tab_test_azerty_layout()),
+            CommandTab.LetterKeys.empty(),
+        ]
+        for letters in layouts {
+            let raw = letters.to_raw()
+            let shifts: [u8; 2] = [0u8, 1u8]
+            let code: i64 = -1i64
+            while code <= 128i64 {
+                for shift_flag in shifts {
+                    let shift: CommandTab.ShiftState = if shift_flag == 1u8 {
+                        .Shifted
+                    } else {
+                        .Plain
+                    }
+                    let expected = letters.resolve(code, shift)
+                    let sub: u8 = 0u8
+                    let argument: u8 = 0u8
+                    let repeats: u8 = 0u8
+                    let rc = CommandTabTestNative.test_command_tab_key(
+                        raw, code, shift_flag, mut sub, mut argument, mut repeats,
+                    )
+                    match expected {
+                        .None => assert rc == SM_ERR_NOT_FOUND
+                        .Some(resolved) => {
+                            assert rc == SM_OK
+                            let decoded = CommandTab.decode_event([sub, argument])?
+                            assert decoded == .Key { key: resolved.key }
+                            assert (repeats != 0u8) == resolved.repeats
+                        }
+                    }
+                }
+                code = code + 1i64
+            }
+        }
+
+        let agent_pid: u32 = 0u32
+        let watchdog_pid: u32 = 0u32
+        assert CommandTabTestNative.test_command_tab_marker(
+            "{\"agent_pid\":41,\"watchdog_pid\":42}", mut agent_pid, mut watchdog_pid,
+        ) == SM_OK
+        assert agent_pid == 41u32 && watchdog_pid == 42u32
+
+        assert CommandTabTestNative.test_command_tab_marker(
+            " { \"watchdog_pid\" : 7 , \"agent_pid\" : 0 } \n", mut agent_pid, mut watchdog_pid,
+        ) == SM_OK
+        assert agent_pid == 0u32 && watchdog_pid == 7u32
+
+        // Reject duplicate keys, missing keys, negative/overflowing PIDs, leading zeros, trailing.
+        let invalid: [str; 6] = [
+            "{\"agent_pid\":1,\"agent_pid\":2}",
+            "{\"agent_pid\":1}",
+            "{\"agent_pid\":-1,\"watchdog_pid\":2}",
+            "{\"agent_pid\":4294967296,\"watchdog_pid\":2}",
+            "{\"agent_pid\":01,\"watchdog_pid\":2}",
+            "{\"agent_pid\":1,\"watchdog_pid\":2} trailing",
+        ]
+        for sample in invalid {
+            assert CommandTabTestNative.test_command_tab_marker(
+                sample, mut agent_pid, mut watchdog_pid,
+            ) == SM_ERR_INVALID
+        }
+    }
+}

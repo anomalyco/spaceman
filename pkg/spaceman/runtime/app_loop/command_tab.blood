@@ -1,0 +1,565 @@
+/// `[labs] command_tab`, the main thread's half. While the Lab is on, automatic tiling runs (not
+/// paused, restoring, exiting, or held by the setup tour), Accessibility is trusted, no hold is on
+/// the hotkeys, and the session is not locked, Spaceman owns Command-Tab through `LoopHost`. Any
+/// transition to false immediately cancels/hides any open switcher, disables the scoped HID tap,
+/// and disarms the guard (unregistering `'SPCT'` Carbon hotkeys and restoring native Command-Tab).
+///
+/// Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// How long the watchdog may take to start before the Lab gives up until conditions change.
+priv const COMMAND_TAB_WATCHDOG_START_SECS: u64 = 5
+
+@derive(Copy, Eq, Show)
+priv enum CommandTabGuardState {
+    Disarmed
+    Starting { since: std.time.Instant }
+    Armed
+}
+
+/// Main-thread Command-Tab ownership and active `spaceman.Switcher` session.
+priv struct CommandTab {
+    /// `[labs] command_tab`.
+    priv lab: bool
+    /// `spaceman ctl restore-command-tab` gave Command-Tab back until the Lab is switched again.
+    priv suspended: bool
+    /// Taking Command-Tab failed; tried again only once the conditions change.
+    priv failed: bool
+    priv guard: CommandTabGuardState
+    priv tap_state: SwitcherTapState
+    priv switcher: spaceman.Switcher
+}
+
+priv fn command_tab_new(lab: spaceman.ToggleState) -> CommandTab {
+    CommandTab {
+        lab: lab.is_on()
+        suspended: false
+        failed: false
+        guard: .Disarmed
+        tap_state: .Disabled
+        switcher: spaceman.Switcher.default()
+    }
+}
+
+/// What a session chooses from: the worker's latest snapshot, title-free.
+priv fn command_tab_choices(snapshot: Option<UiSwitcherSnapshot>) -> spaceman.Switcher.Choices {
+    let .Some(current_snapshot) = snapshot else {
+        return spaceman.Switcher.Choices.default()
+    }
+    let windows: Vec<spaceman.Switcher.Choice> = []
+    for window in current_snapshot.recent {
+        windows.push(spaceman.Switcher.Choice {
+            workspace: window.workspace
+            target: window.target
+            bundle: window.bundle.clone()
+            window: window.window
+        })
+    }
+    for window in current_snapshot.unvisited {
+        windows.push(spaceman.Switcher.Choice {
+            workspace: window.workspace
+            target: window.target
+            bundle: window.bundle.clone()
+            window: window.window
+        })
+    }
+    let workspaces: Vec<spaceman.WorkspaceId> = []
+    for display in current_snapshot.displays {
+        for layout in display.workspaces {
+            if !workspaces.contains(layout.workspace) {
+                workspaces.push(layout.workspace)
+            }
+        }
+    }
+    let active_index: Option<u64> = match current_snapshot.active {
+        .Some(active) => current_snapshot.recent.find_index { window => window == active }
+        .None => .None
+    }
+    // With no managed window focused, the focused display's workspace, not the first display's.
+    let current: Option<spaceman.WorkspaceId> = match current_snapshot.active {
+        .Some(window) => .Some(window.workspace)
+        .None => match current_snapshot.focused_visible_workspace {
+            .Some(workspace) => .Some(workspace)
+            .None => if current_snapshot.displays.is_empty() {
+                .None
+            } else {
+                current_snapshot.displays[0].visible
+            }
+        }
+    }
+    let shown: Vec<spaceman.WorkspaceId> = []
+    for display in current_snapshot.displays {
+        if display.visible is .Some(workspace) {
+            shown.push(workspace)
+        }
+    }
+    spaceman.Switcher.Choices {
+        windows: move windows
+        active: active_index
+        workspaces: move workspaces
+        current
+        shown: move shown
+    }
+}
+
+/// `snapshot` as the panel draws it: a selected float always has its chip, even past the chip
+/// limit.
+priv fn command_tab_drawn(
+    move snapshot: UiSwitcherSnapshot,
+    selected: Option<(spaceman.WorkspaceId, Option<spaceman.SwitchWindowTarget>)>,
+    windows: [spaceman.Switcher.Choice],
+) -> UiSwitcherSnapshot {
+    if selected is .Some((workspace, .Some(.Window(window_id)))) {
+        let bundle: Option<str> = for choice in windows {
+            if choice.window == window_id {
+                break choice.bundle.clone()
+            }
+        } else {
+            .None
+        }
+        switcher_snapshot_keep_float(mut snapshot, workspace, window_id, bundle)
+    }
+    snapshot
+}
+
+priv fn command_tab_read_key() -> spaceman.Switcher.CommandKey needs { spaceman.InputPort } {
+    if spaceman.InputPort.modifiers().modifiers.command { .Held } else { .Up }
+}
+
+/// Whether the Command-Tab guard may be armed right now.
+priv fn agent_command_tab_wanted(agent: AppLoop) -> bool needs { LoopHost } {
+    if !agent.command_tab.lab
+        || agent.command_tab.suspended
+        || !agent.automatic
+        || worker_dispatch_is_restoring_or_pending(agent.worker)
+        || tiling_startup_is_held(agent.startup_tiling)
+        || !agent.accessibility
+        || agent.exit_intent.is_some()
+        || agent.session_lock_noted
+    {
+        return false
+    }
+    let input_ready = match agent.input.state() {
+        .Normal | .SecureInput => true
+        _ => false
+    }
+    if !input_ready {
+        return false
+    }
+    !LoopHost.screen_locked()
+}
+
+priv fn agent_disable_switcher_tap_best_effort(mut agent: AppLoop) needs { LoopHost } {
+    agent.command_tab.tap_state = .Disabled
+    match try LoopHost.set_switcher_tap(.Disabled) {
+        .Ok(()) => {}
+        .Err(error) => LoopHost.log(
+            "command tab: could not disable switcher key tap: ${error.message}",
+        )
+    }
+}
+
+priv fn agent_hide_switcher_best_effort() needs { LoopHost } {
+    match try LoopHost.publish_switcher(UiSwitcherState.default()) {
+        .Ok(()) => {}
+        .Err(error) => LoopHost.log(
+            "command tab: could not hide switcher panel: ${error.message}",
+        )
+    }
+}
+
+/// Cancels an active switcher session after a tap or panel failure without committing any pending
+/// command, ensuring neither an invisible tap nor a tapless panel stays live.
+priv fn agent_abort_switcher(mut agent: AppLoop, reason: str) needs { LoopHost } {
+    LoopHost.log(reason)
+    let _ = agent.command_tab.switcher.cancel()
+    agent_disable_switcher_tap_best_effort(mut agent)
+    agent_hide_switcher_best_effort()
+    agent_sync_focus_cues(mut agent)
+    agent_sync_ghost_displays(mut agent)
+}
+
+priv fn agent_disarm_command_tab(mut agent: AppLoop) needs { LoopHost } {
+    let was_guarded = !(agent.command_tab.guard is .Disarmed)
+    if agent.command_tab.switcher.is_active() {
+        agent_cancel_switcher(mut agent)
+    }
+    if agent.command_tab.tap_state is .Enabled {
+        agent_disable_switcher_tap_best_effort(mut agent)
+    }
+    if was_guarded {
+        agent.command_tab.guard = .Disarmed
+        match try LoopHost.sync_command_tab_guard(.Disarmed) {
+            .Ok(_) => LoopHost.log("command tab: native \u{2318}Tab is back")
+            .Err(error) => LoopHost.log(
+                "command tab: could not restore native \u{2318}Tab: ${error.message}",
+            )
+        }
+    }
+}
+
+/// The host detected that the Command-Tab watchdog exited and disarmed the native guard. Marks the
+/// guard failed until conditions change (Lab toggle, pause/resume, hotkey hold, or lock/unlock),
+/// cancels any active switcher, disables the tap, and hides the panel without running any command.
+priv fn agent_note_command_tab_guard_lost(mut agent: AppLoop) needs { LoopHost } {
+    let was_guarded = !(agent.command_tab.guard is .Disarmed)
+    let was_active = agent.command_tab.switcher.is_active()
+    let was_tapped = agent.command_tab.tap_state is .Enabled
+    agent.command_tab.guard = .Disarmed
+    if was_guarded || agent.command_tab.lab {
+        agent.command_tab.failed = true
+    }
+    if was_active {
+        let _ = agent.command_tab.switcher.cancel()
+    }
+    if was_active || was_tapped {
+        agent_disable_switcher_tap_best_effort(mut agent)
+        agent_hide_switcher_best_effort()
+        agent_sync_focus_cues(mut agent)
+        agent_sync_ghost_displays(mut agent)
+    }
+    if was_guarded {
+        LoopHost.log("command tab: guard lost; native \u{2318}Tab stays until conditions change")
+    }
+}
+
+/// Takes Command-Tab or gives it back so it matches the Lab, tiling, holds, trust, session lock,
+/// and exits. Does nothing (and makes zero `LoopHost` calls) while the Lab is off and disarmed.
+priv fn agent_sync_command_tab(mut agent: AppLoop) needs { LoopHost } {
+    if !agent.command_tab.lab
+        && (agent.command_tab.guard is .Disarmed)
+        && !agent.command_tab.switcher.is_active()
+        && (agent.command_tab.tap_state is .Disabled)
+    {
+        agent.command_tab.failed = false
+        return
+    }
+    if !agent_command_tab_wanted(agent) {
+        agent.command_tab.failed = false
+        agent_disarm_command_tab(mut agent)
+        return
+    }
+    if agent.command_tab.failed || (agent.command_tab.guard is .Armed) {
+        return
+    }
+    let now = LoopHost.now()
+    let started_at: std.time.Instant = match agent.command_tab.guard {
+        .Starting { since } => since
+        _ => now
+    }
+    match try LoopHost.sync_command_tab_guard(.Armed) {
+        .Ok(.Armed { watchdog_pid }) => {
+            agent.command_tab.guard = .Armed
+            LoopHost.log("command tab: \u{2318}Tab opens the switcher (watchdog pid $watchdog_pid)")
+        }
+        .Ok(.Starting) => {
+            let elapsed = spaceman.elapsed_since(started_at, now)
+            let limit = spaceman.duration_from_secs(COMMAND_TAB_WATCHDOG_START_SECS)
+            if spaceman.duration_lt(limit, elapsed) {
+                agent.command_tab.guard = .Disarmed
+                agent.command_tab.failed = true
+                match try LoopHost.sync_command_tab_guard(.Disarmed) {
+                    .Ok(_) | .Err(_) => {}
+                }
+                LoopHost.log(
+                    "command tab: native \u{2318}Tab stays: the \u{2318}Tab watchdog did not start",
+                )
+            } else {
+                agent.command_tab.guard = .Starting { since: started_at }
+            }
+        }
+        .Ok(.Disarmed) => {
+            agent.command_tab.guard = .Disarmed
+            agent.command_tab.failed = true
+            LoopHost.log("command tab: native \u{2318}Tab stays: guard remained disarmed")
+        }
+        .Err(error) => {
+            if !(agent.command_tab.guard is .Disarmed) {
+                match try LoopHost.sync_command_tab_guard(.Disarmed) {
+                    .Ok(_) | .Err(_) => {}
+                }
+            }
+            agent.command_tab.guard = .Disarmed
+            agent.command_tab.failed = true
+            LoopHost.log("command tab: native \u{2318}Tab stays: ${error.message}")
+        }
+    }
+}
+
+/// The config probe read `[labs] command_tab`.
+priv fn agent_set_command_tab_lab(
+    mut agent: AppLoop,
+    state: spaceman.ToggleState,
+) needs { LoopHost } {
+    let on = state.is_on()
+    if agent.command_tab.lab != on {
+        agent.command_tab.lab = on
+        agent.command_tab.suspended = false
+        agent.command_tab.failed = false
+        if on {
+            LoopHost.invalidate_events()
+        }
+        agent_sync_command_tab(mut agent)
+    }
+}
+
+/// `spaceman ctl restore-command-tab`: gives Command-Tab back for this run of the Lab and turns
+/// the Dock's on, whoever turned it off.
+priv fn agent_restore_command_tab(mut agent: AppLoop) -> std.Result<str, str> needs { LoopHost } {
+    agent.command_tab.suspended = true
+    agent_sync_command_tab(mut agent)
+    let restored = match try LoopHost.restore_command_tab() {
+        .Ok(message) => move message
+        .Err(error) => return .Err(move error.message)
+    }
+    if agent.command_tab.lab {
+        .Ok("${restored}; the \u{2318}Tab switcher stays off until its Lab is switched again")
+    } else {
+        .Ok(move restored)
+    }
+}
+
+priv fn agent_command_tab_open(agent: AppLoop) -> bool {
+    agent.command_tab.switcher.is_open()
+}
+
+/// Carbon delivered Command-Tab or Command-Shift-Tab.
+priv fn agent_command_tab_pressed(
+    mut agent: AppLoop,
+    direction: spaceman.Switcher.Direction,
+) needs { LoopHost, spaceman.InputPort } {
+    agent_cancel_active_scrub(mut agent)
+    agent_sync_command_tab(mut agent)
+    if !(agent.command_tab.guard is .Armed) {
+        LoopHost.log("hotkey: \u{2318}Tab ignored: the switcher is off")
+        return
+    }
+    let command = command_tab_read_key()
+    let now = LoopHost.now()
+    let initial: spaceman.Switcher.Choices = if !agent.command_tab.switcher.is_active() {
+        command_tab_choices(agent.switcher_snapshot)
+    } else {
+        spaceman.Switcher.Choices.default()
+    }
+    let outcome = agent.command_tab.switcher.press(now, direction, command) {
+        initial.clone()
+    }
+    agent_switcher_outcome(mut agent, move outcome)
+}
+
+/// The passive key tap heard Command come up.
+priv fn agent_command_released(mut agent: AppLoop) needs { LoopHost } {
+    if !(agent.command_tab.guard is .Armed) {
+        return
+    }
+    let outcome = agent.command_tab.switcher.command_up()
+    agent_switcher_outcome(mut agent, move outcome)
+}
+
+/// Pointer hovered a tile, float chip, or workspace card in the Desk Switcher panel.
+priv fn agent_switcher_hover(
+    mut agent: AppLoop,
+    selection: UiSwitcherSelection,
+) needs { LoopHost } {
+    if !(agent.command_tab.guard is .Armed) {
+        return
+    }
+    let outcome = agent.command_tab.switcher.hover(selection.workspace, selection.target)
+    agent_switcher_outcome(mut agent, move outcome)
+}
+
+/// Pointer clicked a tile, float chip, or workspace card in the Desk Switcher panel.
+priv fn agent_switcher_commit(
+    mut agent: AppLoop,
+    selection: UiSwitcherSelection,
+) needs { LoopHost } {
+    if !(agent.command_tab.guard is .Armed) {
+        return
+    }
+    let outcome = agent.command_tab.switcher.click(selection.workspace, selection.target)
+    agent_switcher_outcome(mut agent, move outcome)
+}
+
+/// Pointer dropped a window on a workspace or its float shelf in the open switcher.
+priv fn agent_switcher_drop(mut agent: AppLoop, drop: UiSwitcherDrop) needs { LoopHost } {
+    if !(agent.command_tab.guard is .Armed) {
+        return
+    }
+    let outcome = agent.command_tab.switcher.place(
+        drop.workspace,
+        drop.target,
+        drop.to,
+        drop.float,
+    )
+    agent_switcher_outcome(mut agent, move outcome)
+}
+
+/// What the scoped HID tap heard while the switcher showed.
+priv fn agent_switcher_tap(mut agent: AppLoop, event: SwitcherTapEvent) needs { LoopHost } {
+    if !(agent.command_tab.guard is .Armed) || !agent.command_tab.switcher.is_active() {
+        return
+    }
+    let outcome = match event {
+        .Key { key } => agent.command_tab.switcher.key(LoopHost.now(), key)
+        .Disabled => {
+            LoopHost.log("command tab: macOS turned the switcher's key tap off; closing it")
+            agent.command_tab.switcher.cancel()
+        }
+    }
+    agent_switcher_outcome(mut agent, move outcome)
+}
+
+/// One tick: opens a held session, and ends one whose Command release the key tap missed.
+priv fn agent_tick_command_tab(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    if agent.command_tab.switcher.is_active() {
+        let command = command_tab_read_key()
+        let outcome = agent.command_tab.switcher.tick(LoopHost.now(), command)
+        agent_switcher_outcome(mut agent, move outcome)
+    }
+}
+
+/// A newer worker snapshot while a session runs.
+priv fn agent_refresh_switcher(mut agent: AppLoop) needs { LoopHost } {
+    if agent.command_tab.switcher.is_active() {
+        let next = command_tab_choices(agent.switcher_snapshot)
+        let outcome = agent.command_tab.switcher.refresh(move next)
+        agent_switcher_outcome(mut agent, move outcome)
+    }
+}
+
+priv fn agent_cancel_switcher(mut agent: AppLoop) needs { LoopHost } {
+    let outcome = agent.command_tab.switcher.cancel()
+    agent_switcher_outcome(mut agent, move outcome)
+}
+
+priv fn agent_switcher_outcome(
+    mut agent: AppLoop,
+    move outcome: spaceman.Switcher.Outcome,
+) needs { LoopHost } {
+    let open = agent.command_tab.switcher.is_open()
+    let desired_tap: SwitcherTapState =
+        if open && (agent.command_tab.guard is .Armed) { .Enabled } else { .Disabled }
+    if agent.command_tab.tap_state != desired_tap {
+        match desired_tap {
+            .Enabled => match try LoopHost.set_switcher_tap(.Enabled) {
+                .Ok(()) => {
+                    agent.command_tab.tap_state = .Enabled
+                }
+                .Err(error) => {
+                    agent_abort_switcher(
+                        mut agent,
+                        "command tab: closing switcher: could not enable key tap: ${error.message}",
+                    )
+                    return
+                }
+            }
+            .Disabled => {
+                agent_disable_switcher_tap_best_effort(mut agent)
+            }
+        }
+    }
+    let changed = outcome.changed
+    let command = move outcome.command
+    if changed {
+        match try agent_publish_switcher_state(agent) {
+            .Ok(()) => {}
+            .Err(error) => {
+                if open {
+                    agent_abort_switcher(
+                        mut agent,
+                        "command tab: closing switcher: could not show panel: ${error.message}",
+                    )
+                    return
+                }
+                LoopHost.log("command tab: could not hide switcher panel: ${error.message}")
+            }
+        }
+        agent_sync_focus_cues(mut agent)
+        agent_sync_ghost_displays(mut agent)
+    }
+    match move command {
+        .Some(.Switch { workspace, target }) => {
+            if agent.automatic {
+                agent_queue_worker_input(
+                    mut agent,
+                    .Action {
+                        action: .SwitchTarget { workspace, target, origin: .Direct }
+                    },
+                )
+            }
+        }
+        .Some(.Bring { workspace, target, to }) => {
+            if agent.automatic {
+                agent_queue_worker_input(mut agent, .SwitcherBring { workspace, target, to })
+            }
+        }
+        .Some(.Place { workspace, target, to, float }) => {
+            if agent.automatic {
+                let place = UiSwitcherDrop { workspace, target, to, float }
+                agent_queue_worker_input(mut agent, .SwitcherPlace { place })
+            }
+        }
+        // Paused, the switcher touches nothing, let alone quits or hides an app.
+        .Some(.Quit { bundle }) => {
+            if agent.automatic {
+                LoopHost.perform_switcher_app_action(.Quit, bundle)
+            } else {
+                LoopHost.log("command tab: quit and hide wait for tiling to resume")
+            }
+        }
+        .Some(.Hide { bundle }) => {
+            if agent.automatic {
+                LoopHost.perform_switcher_app_action(.Hide, bundle)
+            } else {
+                LoopHost.log("command tab: quit and hide wait for tiling to resume")
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn agent_publish_switcher_state(
+    agent: AppLoop,
+) needs { LoopHost } fails { LoopHost.Error } {
+    let state = if agent.command_tab.switcher.is_open() {
+        let choices = agent.command_tab.switcher.choices()
+        let groups = agent.command_tab.switcher.apps()
+        let apps: Vec<UiSwitcherApp> = []
+        for group in move groups {
+            let bundle = move group.bundle
+            let group_windows = move group.windows
+            let selections: Vec<UiSwitcherSelection> = []
+            for index in group_windows {
+                selections.push(UiSwitcherSelection {
+                    workspace: choices.windows[index].workspace
+                    target: .Some(choices.windows[index].target)
+                })
+            }
+            apps.push(UiSwitcherApp {
+                bundle: move bundle
+                windows: move selections
+            })
+        }
+        let selected = agent.command_tab.switcher.selected()
+        let ui_selected: Option<UiSwitcherSelection> = match selected {
+            .Some((workspace, target)) => .Some(UiSwitcherSelection { workspace, target })
+            .None => .None
+        }
+        let base_snapshot: UiSwitcherSnapshot = match agent.switcher_snapshot {
+            .Some(snapshot) => snapshot.clone()
+            .None => UiSwitcherSnapshot.default()
+        }
+        let drawn = command_tab_drawn(move base_snapshot, selected, choices.windows.view_of())
+        UiSwitcherState {
+            open: true
+            selected: ui_selected
+            current_only: agent.command_tab.switcher.current_only()
+            in_desks: agent.command_tab.switcher.zone() == .Desks
+            apps: move apps
+            snapshot: move drawn
+        }
+    } else {
+        UiSwitcherState.default()
+    }
+    LoopHost.publish_switcher(move state)?
+}

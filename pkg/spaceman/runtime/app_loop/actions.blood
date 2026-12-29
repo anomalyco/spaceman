@@ -74,6 +74,7 @@ priv fn agent_start_automatic(
     let _ = LoopHost.take_session_locked()
     agent_listen_for_input(mut agent)
     agent_sync_option_click_guard(mut agent)
+    agent_sync_command_tab(mut agent)
     // Dispatch clears cancellation before each non-stop send; never un-cancel a command still
     // running (for example after a restart deadline resumes automatic tiling while busy).
     if !worker_dispatch_is_busy(agent.worker) {
@@ -308,6 +309,10 @@ priv fn agent_handle_ui_action(
         .MarkWrong => agent_handle_worker_action(mut agent, .MarkWrong { moment: .None })
         .WindowOverlay { command } =>
             agent_handle_worker_action(mut agent, .WindowOverlay { command })
+        .SwitcherHover { selection } => agent_switcher_hover(mut agent, selection)
+        .SwitcherCommit { selection } => agent_switcher_commit(mut agent, selection)
+        .SwitcherCancel => agent_cancel_switcher(mut agent)
+        .SwitcherDrop { drop } => agent_switcher_drop(mut agent, drop)
     }
 }
 
@@ -391,6 +396,8 @@ priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.Input
                 agent_cancel_active_scrub(mut agent)
                 agent_hotkey_delivered(mut agent, id)
             }
+            .CommandTab { direction } => agent_command_tab_pressed(mut agent, direction)
+            .SwitcherTap { event } => agent_switcher_tap(mut agent, event)
             .Key { event } => agent_key_event(mut agent, event)
             .SwipeScrub { event, point } => agent_handle_swipe_scrub(mut agent, event, point)
             .Worker { action: worker_action } =>

@@ -92,6 +92,12 @@ priv fn admits_action(
 priv enum QueuedInput {
     Action { action: spaceman.WorkerAction }
     Gesture { gesture: FinalGesture }
+    SwitcherBring {
+        workspace: spaceman.WorkspaceId
+        target: spaceman.SwitchWindowTarget
+        to: spaceman.WorkspaceId
+    }
+    SwitcherPlace { place: UiSwitcherDrop }
 }
 
 /// Whether `input` operates on the focused window or its workspace and therefore waits for an

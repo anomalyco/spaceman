@@ -6,7 +6,7 @@ namespace spaceman.macos
 priv struct WireFuzz {
 }
 
-priv const WIRE_FUZZ_KINDS: [u16; 17] = [
+priv const WIRE_FUZZ_KINDS: [u16; 18] = [
     0u16,
     SM_WIRE_DISPLAYS,
     SM_WIRE_OBSERVATION,
@@ -24,9 +24,10 @@ priv const WIRE_FUZZ_KINDS: [u16; 17] = [
     SM_WIRE_GHOST_OVERLAY,
     SM_WIRE_FOCUS_CUES,
     SM_WIRE_ONBOARDING,
+    SM_WIRE_SWITCHER,
 ]
 
-priv const WIRE_FUZZ_EVENT_KINDS: [u16; 11] = [
+priv const WIRE_FUZZ_EVENT_KINDS: [u16; 13] = [
     0u16,
     SM_EVENT_HOTKEY,
     SM_EVENT_KEY,
@@ -37,6 +38,8 @@ priv const WIRE_FUZZ_EVENT_KINDS: [u16; 11] = [
     SM_EVENT_OVERLAY_ACTION,
     SM_EVENT_SETTINGS_ACTION,
     SM_EVENT_ONBOARDING_ACTION,
+    SM_EVENT_SWITCHER_ACTION,
+    SM_EVENT_COMMAND_TAB,
     0xFFFFu16,
 ]
 
@@ -586,6 +589,8 @@ priv fn WireFuzz.feed_all_blood_decoders(data: [u8]) {
     match try settings_decode_action(data) { .Ok(_) | .Err(_) => {} }
     match try onboarding_decode_conflicts(data) { .Ok(_) | .Err(_) => {} }
     match try onboarding_decode_action(data) { .Ok(_) | .Err(_) => {} }
+    match try switcher_decode_action(data) { .Ok(_) | .Err(_) => {} }
+    match try command_tab_decode_event(data) { .Ok(_) | .Err(_) => {} }
     for kind in WIRE_FUZZ_EVENT_KINDS {
         match try events_decode_record(kind, data) { .Ok(_) | .Err(_) => {} }
     }

@@ -27,7 +27,10 @@ priv fn agent_clear_ghost_displays(mut agent: AppLoop) needs { LoopHost } {
 }
 
 priv fn agent_sync_ghost_displays(mut agent: AppLoop) needs { LoopHost } {
-    let suppressed = !agent.automatic || !agent.accessibility || agent.exit_intent.is_some()
+    let suppressed = !agent.automatic
+        || !agent.accessibility
+        || agent.exit_intent.is_some()
+        || agent_command_tab_open(agent)
     let effective: Vec<UiGhostDisplay> = if suppressed {
         []
     } else {
@@ -48,6 +51,7 @@ priv fn agent_sync_focus_cues(mut agent: AppLoop) needs { LoopHost } {
     let suppressed = !agent.automatic
         || agent.exit_intent.is_some()
         || agent.input.overlay_hold().is_shown()
+        || agent_command_tab_open(agent)
     let effective = if suppressed {
         UiFocusCues.default()
     } else {
@@ -118,6 +122,10 @@ priv fn agent_apply_settings(
     hover_tracker_interrupt(mut agent.hover)
     let overlay_lab: spaceman.OverlayLab = if labs.window_overlay { .Enabled } else { .Disabled }
     agent.input.set_overlay_lab(overlay_lab)
+    agent_set_command_tab_lab(mut agent, if labs.command_tab { .On } else { .Off })
+    if !agent.command_tab.lab && !agent.swipe_scrub {
+        agent.switcher_snapshot = .None
+    }
     agent_set_pause_on_builtin_display(mut agent, if pause_on_builtin { .On } else { .Off })
 }
 
@@ -131,6 +139,7 @@ priv fn agent_refresh_accessibility(mut agent: AppLoop) -> bool needs { LoopHost
     if trusted != was_trusted {
         agent.ui_dirty = true
         agent_sync_ghost_displays(mut agent)
+        agent_sync_command_tab(mut agent)
     }
     LoopHost.set_status_accessibility(if trusted { .On } else { .Off })
     if trusted && !was_trusted {

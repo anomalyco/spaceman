@@ -826,6 +826,15 @@ pub fn FinalGesture.drop(window: spaceman.PhysicalWindowId, point: (i32, i32)) -
 pub enum WorkerCommand {
     Action { action: spaceman.WorkerAction, outputs: DisplayOutputs }
     Gesture { gesture: FinalGesture, phase: GesturePhase, outputs: DisplayOutputs }
+    /// Move `target` from `workspace` to `to` and focus it there (Desk Switcher `M`).
+    SwitcherBring {
+        workspace: spaceman.WorkspaceId
+        target: spaceman.SwitchWindowTarget
+        to: spaceman.WorkspaceId
+        outputs: DisplayOutputs
+    }
+    /// Move and/or float-toggle a window without switching (Desk Switcher drop or `F`).
+    SwitcherPlace { place: UiSwitcherDrop, outputs: DisplayOutputs }
     /// Restore every parked window, onto these displays when they are known.
     RestoreAll { outputs: Option<DisplayOutputs> }
     /// Restore every parked window, then put back the frames the last arrangement changed.
@@ -844,6 +853,8 @@ pub fn WorkerCommand.label(command: WorkerCommand) -> str {
         .Action { action: .Retile, .. } => "retile"
         .Action => "action"
         .Gesture => "gesture"
+        .SwitcherBring => "switcher bring"
+        .SwitcherPlace => "switcher place"
         .RestoreAll(_) => "restore all"
         .UndoArrangement(_) => "undo arrangement"
         .Inventory(_) => "inventory"
@@ -870,6 +881,9 @@ pub enum WorkerResult {
         /// Per-display HUD workspace rows when `[labs] swipe_scrub` is enabled and not
         /// mid-drag-preview; `.None` otherwise.
         scrub_displays: Option<Vec<UiHudEvent.Display>>
+        /// Title-free Desk Switcher snapshot when `[labs] command_tab` or `[labs] swipe_scrub` is
+        /// enabled and not mid-drag-preview; `.None` otherwise.
+        switcher: Option<UiSwitcherSnapshot>
     }
     Restored { failed: u64 }
     Inventory { inventory: spaceman.OnboardingPlan.Inventory }
@@ -1009,6 +1023,14 @@ pub fn ReturnFromSettings.poll(
     false
 }
 
+/// Event reported by the scoped HID key tap while the Desk Switcher is open.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitcherTapEvent {
+    Key { key: spaceman.Switcher.Key }
+    /// macOS disabled the scoped tap (timeout or user input); close the switcher.
+    Disabled
+}
+
 /// Actions delivered to the main-thread `AppLoop`.
 @derive(Eq, Show)
 pub enum Action {
@@ -1017,6 +1039,10 @@ pub enum Action {
     Ui { action: UiAction }
     /// Carbon delivered the hotkey with this ID.
     Hotkey { id: u32 }
+    /// Carbon `'SPCT'` delivered Command-Tab (`.Forward`) or Command-Shift-Tab (`.Backward`).
+    CommandTab { direction: spaceman.Switcher.Direction }
+    /// Event reported by the scoped HID key tap while the Desk Switcher is open.
+    SwitcherTap { event: SwitcherTapEvent }
     /// Event reported by the passive keyboard tap.
     Key { event: spaceman.KeyEvent }
     /// Interactive finger-tracked workspace scrub event (`[labs] swipe_scrub`, #831).

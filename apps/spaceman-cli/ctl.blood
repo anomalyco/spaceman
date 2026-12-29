@@ -42,7 +42,6 @@ priv fn restore_command_tab(
                 spaceman.macos.COMMAND_TAB_ENABLED_MESSAGE.clone()
             }
             .Ok(.ReadbackOff) => {
-                spaceman.store.remove_command_tab_marker()
                 fail Error { message: spaceman.macos.COMMAND_TAB_READBACK_OFF_MESSAGE.clone() }
             }
             .Err(error) => fail Error { message: error.to_str() }

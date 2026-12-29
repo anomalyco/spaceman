@@ -51,6 +51,10 @@ pub struct AppLoop {
     priv hover: HoverTracker
     /// What the worker read for the Window overlay Lab.
     priv window_overlay: OverlayLatch
+    /// The Command-Tab Desk Switcher Lab (`[labs] command_tab`) and its active session.
+    priv command_tab: CommandTab
+    /// Latest title-free Desk Switcher snapshot published by the worker.
+    priv switcher_snapshot: Option<UiSwitcherSnapshot>
     priv last_drag_outline: Option<UiDragOutline>
     priv latest_ghost_displays: Vec<UiGhostDisplay>
     priv last_ghost_displays: Vec<UiGhostDisplay>
@@ -237,6 +241,8 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         focus_follows_mouse: labs.focus_follows_mouse
         hover: hover_tracker_default()
         window_overlay: overlay_latch_default()
+        command_tab: command_tab_new(if labs.command_tab { .On } else { .Off })
+        switcher_snapshot: .None
         last_drag_outline: .None
         latest_ghost_displays: []
         last_ghost_displays: []
@@ -303,12 +309,27 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     if automatic {
         agent_listen_for_input(mut agent)
         agent_sync_option_click_guard(mut agent)
+        agent_sync_command_tab(mut agent)
     } else if start_auto_paused {
         LoopHost.log("auto-paused tiling at startup: built-in display only")
         LoopHost.publish_toast(UiHudEvent.Toast.paused(TOAST_PAUSED))
     }
     agent_publish_ui(agent, .Unchanged)
     agent
+}
+
+/// Consumes sticky Command-Tab guard-loss and session-lock edges before draining queued controls or
+/// actions so stale switcher keys or `CommandUp` in the same batch cannot quit, hide, or switch.
+priv fn agent_consume_pre_action_edges(mut agent: AppLoop) needs { LoopHost } {
+    if LoopHost.take_command_tab_guard_lost() {
+        agent_note_command_tab_guard_lost(mut agent)
+    }
+    if LoopHost.take_session_locked() {
+        if agent.automatic && agent.exit_intent.is_none() {
+            agent_record_session_locked(mut agent, LoopHost.now())
+        }
+        agent_disarm_command_tab(mut agent)
+    }
 }
 
 /// Fast path woken directly by the main run loop's `CFRunLoopSource` when a global hotkey fires:
@@ -324,6 +345,7 @@ pub fn AppLoop.drain_fast_actions(
     if agent_drain_results(mut agent) is .Some(outcome) {
         return outcome
     }
+    agent_consume_pre_action_edges(mut agent)
     agent_drain_actions(mut agent)
     if agent.automatic {
         agent_dispatch_pending_input(mut agent)
@@ -347,11 +369,14 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
         return outcome
     }
 
+    agent_consume_pre_action_edges(mut agent)
     if agent_drain_controls(mut agent) is .Some(outcome) {
         return outcome
     }
     agent_drain_actions(mut agent)
     agent_tick_input(mut agent)
+    agent_sync_command_tab(mut agent)
+    agent_tick_command_tab(mut agent)
     agent_tick_scrub(mut agent)
 
     let retry_due = match agent.next_restore_retry {
@@ -392,6 +417,7 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
         agent.ui_dirty = true
     }
     agent_maybe_publish_ui(mut agent)
+    agent_sync_command_tab(mut agent)
     agent.last_tick_now = LoopHost.now()
     .Continue
 }
@@ -471,12 +497,14 @@ priv fn agent_drain_results(
                 agent_clear_ghost_displays(mut agent)
                 agent_clear_focus_cues(mut agent)
                 agent.scrub_displays = .None
+                agent.switcher_snapshot = .None
                 builtin_display_clear_auto_pause(mut agent.builtin_display)
                 LoopHost.set_status_automatic(.Off)
                 agent.automatic = false
                 agent_cancel_active_scrub(mut agent)
                 agent_sync_swipe_monitor(mut agent)
                 agent_sync_option_click_guard(mut agent)
+                agent_sync_command_tab(mut agent)
                 worker_dispatch_reset_disconnected(mut agent.worker)
                 agent.pending_restart = .None
                 agent.pending_automatic_start = false
@@ -495,13 +523,14 @@ priv fn agent_drain_results(
             .Item { result } => move result
         }
         match move item {
-            .Status { result, focus_cues, scrub_displays } => {
+            .Status { result, focus_cues, scrub_displays, switcher } => {
                 if agent.automatic {
                     agent_handle_automatic_status(
                         mut agent,
                         move result,
                         move focus_cues,
                         move scrub_displays,
+                        move switcher,
                     )
                 } else {
                     worker_dispatch_finish_command(mut agent.worker)
@@ -602,6 +631,7 @@ priv fn agent_handle_automatic_status(
     move result: std.Result<CycleStatus, Error>,
     move focus_cues: UiFocusCues,
     move scrub_displays: Option<Vec<UiHudEvent.Display>>,
+    move switcher: Option<UiSwitcherSnapshot>,
 ) needs { LoopHost } {
     worker_dispatch_finish_command(mut agent.worker)
     if agent.session_lock_noted
@@ -624,6 +654,14 @@ priv fn agent_handle_automatic_status(
     if agent_sync_scrub_displays(mut agent, move scrub_displays) {
         agent_clear_settled_scrub_commit(mut agent)
     }
+    if agent.command_tab.lab || agent.swipe_scrub {
+        if move switcher is .Some(snapshot) {
+            agent.switcher_snapshot = .Some(move snapshot)
+        }
+    } else {
+        agent.switcher_snapshot = .None
+    }
+    agent_refresh_switcher(mut agent)
     // Newer input routinely cancels background work; only genuine failures are worth a log line.
     if result is .Err(.Message { message }) {
         let same_error = match agent.last_error {
@@ -765,6 +803,8 @@ priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
     builtin_display_clear_auto_pause(mut agent.builtin_display)
     LoopHost.set_cancelled(.On)
     agent_release_hotkeys(mut agent)
+    agent_sync_command_tab(mut agent)
+    agent.switcher_snapshot = .None
     input_queue_clear(mut agent.pending_inputs)
     agent.retile_before_input = false
     agent.retile_in_flight = .None
@@ -855,11 +895,18 @@ priv fn agent_admit_worker_input(
         }
         other => move other
     }
-    if prepared is .Action { action } {
-        hover_tracker_note_action(mut agent.hover, action)
-        if app_loop_action_changes_workspace(action) {
+    match prepared {
+        .Action { action } => {
+            hover_tracker_note_action(mut agent.hover, action)
+            if app_loop_action_changes_workspace(action) {
+                agent_cancel_active_scrub(mut agent)
+            }
+        }
+        .SwitcherBring => {
+            hover_tracker_interrupt(mut agent.hover)
             agent_cancel_active_scrub(mut agent)
         }
+        _ => {}
     }
     agent.last_activity = LoopHost.now()
     agent.ui_dirty = true

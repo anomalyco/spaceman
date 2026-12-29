@@ -71,6 +71,7 @@ extern "C" {
 #define SM_WIRE_GHOST_OVERLAY     15u
 #define SM_WIRE_FOCUS_CUES        16u
 #define SM_WIRE_ONBOARDING        17u
+#define SM_WIRE_SWITCHER          18u
 
 /* `WorkspaceId` wire encoding: `1..=106` (`WorkspaceId.unique_key()`); `0` = none. */
 #define SM_WORKSPACE_NONE         0u
@@ -190,6 +191,7 @@ extern "C" {
 #define SM_PREVIEW_FOCUS_BORDER    9u
 #define SM_PREVIEW_FOCUS_DIM       10u
 #define SM_PREVIEW_ONBOARDING      11u
+#define SM_PREVIEW_SWITCHER        12u
 
 /* ------------------------------------------------------------------------- */
 /* Sticky atomic bitmask & framed event-ring kinds                           */
@@ -220,6 +222,40 @@ extern "C" {
 #define SM_EVENT_OVERLAY_ACTION   7u  /* u8 cmd, win_id, u8 arg (ws_raw or SM_DIR_*) */
 #define SM_EVENT_SETTINGS_ACTION    8u  /* u8 cmd (SM_SETTINGS_CMD_*), cmd-specific LE fields */
 #define SM_EVENT_ONBOARDING_ACTION  9u  /* u8 cmd, cmd-specific LE fields */
+#define SM_EVENT_SWITCHER_ACTION    10u /* u8 cmd, cmd-specific LE fields */
+#define SM_EVENT_COMMAND_TAB        11u /* u8 sub, u8 arg (2 bytes, no SMW1 header) */
+
+/* Return codes for `spaceman_mac_command_tab_arm` (`< 0` is an `SM_ERR_*`). */
+#define SM_COMMAND_TAB_ARMED            0
+#define SM_COMMAND_TAB_ALREADY_DISABLED 1
+
+/* `SM_EVENT_COMMAND_TAB` sub-kinds. */
+#define SM_COMMAND_TAB_SUB_FORWARD      1u  /* arg = 0: Carbon 'SPCT' Cmd+Tab */
+#define SM_COMMAND_TAB_SUB_BACKWARD     2u  /* arg = 0: Carbon 'SPCT' Cmd+Shift+Tab */
+#define SM_COMMAND_TAB_SUB_KEY          3u  /* arg = SM_SWITCHER_KEY_* */
+#define SM_COMMAND_TAB_SUB_WORKSPACE    4u  /* arg = 1..=9 */
+#define SM_COMMAND_TAB_SUB_COMMAND_UP   5u  /* arg = 0: scoped tap saw Command released */
+#define SM_COMMAND_TAB_SUB_TAP_DISABLED 6u  /* arg = SM_COMMAND_TAB_DISABLE_* */
+
+/* `SM_COMMAND_TAB_SUB_KEY` arguments. */
+#define SM_SWITCHER_KEY_TAB_FORWARD     1u
+#define SM_SWITCHER_KEY_TAB_BACKWARD    2u
+#define SM_SWITCHER_KEY_ESCAPE          3u
+#define SM_SWITCHER_KEY_GRAVE_FORWARD   4u
+#define SM_SWITCHER_KEY_GRAVE_BACKWARD  5u
+#define SM_SWITCHER_KEY_THIS_DESK       6u
+#define SM_SWITCHER_KEY_FLOAT           7u
+#define SM_SWITCHER_KEY_LEFT            8u
+#define SM_SWITCHER_KEY_RIGHT           9u
+#define SM_SWITCHER_KEY_UP              10u
+#define SM_SWITCHER_KEY_DOWN            11u
+#define SM_SWITCHER_KEY_BRING           12u
+#define SM_SWITCHER_KEY_QUIT            13u
+#define SM_SWITCHER_KEY_HIDE            14u
+
+/* `SM_COMMAND_TAB_SUB_TAP_DISABLED` arguments. */
+#define SM_COMMAND_TAB_DISABLE_TIMEOUT  0u
+#define SM_COMMAND_TAB_DISABLE_USER     1u
 
 /* `SM_EVENT_KEY` sub-kinds. */
 #define SM_KEY_SUB_OPTION_CHORD         0u
@@ -655,6 +691,31 @@ int32_t spaceman_mac_option_click_set_enabled(uint8_t enabled);
 int32_t spaceman_mac_swipes_configure(const SmSwipeConfig *config);
 uint8_t spaceman_mac_swipes_is_healthy(void);
 void spaceman_mac_swipes_note(uint8_t kind, double at_sec);
+/* Command-Tab symbolic guard, `'SPCT'` Carbon hotkeys, scoped HID tap, and app actions. */
+int32_t spaceman_mac_command_tab_arm(
+    const uint8_t *marker_path, uint64_t marker_path_len,
+    uint32_t *out_watchdog_pid, uint8_t *out_tap_ready
+);
+/* Returns `SM_OK` once both symbolic hotkeys are confirmed back on, `SM_RESTORE_READBACK_OFF`
+ * (incomplete recovery; marker retained, watchdog left to retry on EOF), or negative `SM_ERR_*`. */
+int32_t spaceman_mac_command_tab_disarm(void);
+uint8_t spaceman_mac_command_tab_watchdog_alive(void);
+/* When enabling, verifies `CGEventTapIsEnabled` and returns non-`SM_OK` if the tap stays off. */
+int32_t spaceman_mac_command_tab_tap_set_enabled(uint8_t enabled);
+/* Unlinks the marker only on `SM_OK`; retains it on `SM_RESTORE_READBACK_OFF` or `SM_ERR_*`. */
+int32_t spaceman_mac_command_tab_recover(
+    const uint8_t *marker_path, uint64_t marker_path_len,
+    uint8_t *out_had_marker, uint8_t *out_readable,
+    uint32_t *out_agent_pid, uint32_t *out_hotkey, int32_t *out_cg_error
+);
+/* Blocking entry point for `spaceman-agent --symbolic-hotkey-watchdog`.
+ * Pass `dry_run_record_len == 0` in production; non-empty skips SkyLight and writes `restored\n`. */
+int32_t spaceman_mac_run_symbolic_hotkey_watchdog(
+    const uint8_t *marker_path, uint64_t marker_path_len,
+    const uint8_t *dry_run_record, uint64_t dry_run_record_len
+);
+int32_t spaceman_mac_quit_application(const uint8_t *bundle_id, uint64_t bundle_id_len);
+int32_t spaceman_mac_hide_application(const uint8_t *bundle_id, uint64_t bundle_id_len);
 
 /* ------------------------------------------------------------------------- */
 /* 4. UI surfaces & offscreen preview (`MainNative`, main thread only)       */
@@ -665,6 +726,7 @@ int32_t spaceman_mac_hud_apply(const uint8_t *payload, uint64_t payload_len);
 int32_t spaceman_mac_window_overlay_apply(const uint8_t *payload, uint64_t payload_len);
 int32_t spaceman_mac_settings_apply(const uint8_t *payload, uint64_t payload_len);
 int32_t spaceman_mac_onboarding_apply(const uint8_t *data, uint64_t len);
+int32_t spaceman_mac_switcher_apply(const uint8_t *data, uint64_t len);
 uint8_t spaceman_mac_onboarding_is_key(void);
 int32_t spaceman_mac_onboarding_read_conflicts(uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 int32_t spaceman_mac_onboarding_resolve_conflict(uint8_t kind, int32_t pid);

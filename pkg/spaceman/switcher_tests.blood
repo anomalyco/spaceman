@@ -1,0 +1,558 @@
+/// Ported from frozen oracle `src/switcher/tests.rs`: every transition of a Command-Tab session,
+/// including quick taps, holds, lost and early Command releases, auto-repeat, duplicate Carbon
+/// reports, app grouping, grave cycling, workspace navigation, float/bring/quit/hide, hover,
+/// click, drag-drop, and snapshot refresh.
+namespace spaceman
+
+@derive(Copy)
+priv struct SwitcherSuite {
+}
+
+priv fn SwitcherSuite.start() -> std.time.Instant {
+    std.time.Instant { ns: 1_000_000_000 }
+}
+
+priv fn SwitcherSuite.workspace(number: u8) -> WorkspaceId {
+    match try WorkspaceId.new(number) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            WorkspaceId.one()
+        }
+    }
+}
+
+priv fn SwitcherSuite.tile(on: u8, slot: u64) -> Switcher.Choice {
+    Switcher.Choice {
+        workspace: SwitcherSuite.workspace(on)
+        target: .Slot(SlotId.new(slot))
+        bundle: .Some("app.$slot")
+        window: slot.to_u32()
+    }
+}
+
+priv fn SwitcherSuite.with_bundle(bundle: str, move choice: Switcher.Choice) -> Switcher.Choice {
+    choice.bundle = .Some(bundle.clone())
+    choice
+}
+
+/// Windows most recent first: 10 (focused, on 1), 20 (on 2), 30 (on 1), 40 (on 3). Workspace 4
+/// is empty.
+priv fn SwitcherSuite.choices() -> Switcher.Choices {
+    Switcher.Choices {
+        windows: [
+            SwitcherSuite.tile(1, 10),
+            SwitcherSuite.tile(2, 20),
+            SwitcherSuite.tile(1, 30),
+            SwitcherSuite.tile(3, 40),
+        ]
+        active: .Some(0)
+        workspaces: [
+            SwitcherSuite.workspace(1),
+            SwitcherSuite.workspace(2),
+            SwitcherSuite.workspace(3),
+            SwitcherSuite.workspace(4),
+        ]
+        current: .Some(SwitcherSuite.workspace(1))
+        shown: [SwitcherSuite.workspace(1), SwitcherSuite.workspace(2)]
+    }
+}
+
+/// Terminal has two windows (10 focused on 1, 30 on 1) and a third (50 on 3); Mail has 20 on 2.
+priv fn SwitcherSuite.grouped() -> Switcher.Choices {
+    let base = SwitcherSuite.choices()
+    base.windows = [
+        SwitcherSuite.with_bundle("terminal", SwitcherSuite.tile(1, 10)),
+        SwitcherSuite.with_bundle("mail", SwitcherSuite.tile(2, 20)),
+        SwitcherSuite.with_bundle("terminal", SwitcherSuite.tile(1, 30)),
+        SwitcherSuite.tile(3, 40),
+        SwitcherSuite.with_bundle("terminal", SwitcherSuite.tile(3, 50)),
+    ]
+    base
+}
+
+priv fn SwitcherSuite.switch(on: u8, slot: u64) -> Option<Switcher.Command> {
+    .Some(.Switch {
+        workspace: SwitcherSuite.workspace(on)
+        target: .Some(.Slot(SlotId.new(slot)))
+    })
+}
+
+priv fn SwitcherSuite.ms(start: std.time.Instant, millis: u64) -> std.time.Instant {
+    instant_add(start, duration_from_ms(millis))
+}
+
+priv fn SwitcherSuite.opened(start: std.time.Instant) -> Switcher {
+    let switcher = Switcher.default()
+    let _ = switcher.press(start, .Forward, .Held) { SwitcherSuite.choices() }
+    assert switcher.tick(SwitcherSuite.ms(start, 130), .Held).changed
+    assert switcher.is_open()
+    switcher
+}
+
+priv fn SwitcherSuite.opened_grouped(start: std.time.Instant) -> Switcher {
+    let switcher = Switcher.default()
+    let _ = switcher.press(start, .Forward, .Held) { SwitcherSuite.grouped() }
+    let _ = switcher.tick(SwitcherSuite.ms(start, 130), .Held)
+    switcher
+}
+
+priv fn SwitcherSuite.selected_slot(switcher: Switcher) -> Option<u64> {
+    match switcher.selected() {
+        .Some((_, .Some(.Slot(slot)))) => .Some(slot.raw)
+        _ => .None
+    }
+}
+
+test "switcher: a quick tap switches to the previous window without ever showing" {
+    let start = SwitcherSuite.start()
+    let switcher = Switcher.default()
+    let pressed = switcher.press(start, .Forward, .Held) { SwitcherSuite.choices() }
+    assert pressed == Switcher.Outcome {}
+    assert switcher.is_active() && !switcher.is_open()
+    assert switcher.tick(SwitcherSuite.ms(start, 25), .Held) == Switcher.Outcome {}
+    let released = switcher.command_up()
+    assert released.command == SwitcherSuite.switch(2, 20)
+    assert !released.changed
+    assert !switcher.is_active()
+}
+
+test "switcher: a quick backward tap goes to the oldest window" {
+    let switcher = Switcher.default()
+    let _ = switcher.press(SwitcherSuite.start(), .Backward, .Held) { SwitcherSuite.choices() }
+    assert switcher.command_up().command == SwitcherSuite.switch(3, 40)
+}
+
+test "switcher: holding past the threshold opens and letting go commits" {
+    let start = SwitcherSuite.start()
+    let switcher = Switcher.default()
+    let _ = switcher.press(start, .Forward, .Held) { SwitcherSuite.choices() }
+    assert switcher.tick(SwitcherSuite.ms(start, 119), .Held) == Switcher.Outcome {}
+    assert !switcher.is_open()
+    assert switcher.tick(SwitcherSuite.ms(start, 120), .Held) == Switcher.Outcome { command: .None, changed: true }
+    assert switcher.is_open()
+    assert SwitcherSuite.selected_slot(switcher) == .Some(20)
+    let released = switcher.command_up()
+    assert released.command == SwitcherSuite.switch(2, 20)
+    assert released.changed
+}
+
+test "switcher: a second tab before the threshold opens and steps" {
+    let start = SwitcherSuite.start()
+    let switcher = Switcher.default()
+    let _ = switcher.press(start, .Forward, .Held) { SwitcherSuite.choices() }
+    let second = switcher.press(SwitcherSuite.ms(start, 40), .Forward, .Held) {
+        SwitcherSuite.choices()
+    }
+    assert second == Switcher.Outcome { command: .None, changed: true }
+    assert switcher.is_open()
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+}
+
+test "switcher: tab and shift-tab wrap through every window" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    let seen: Vec<Option<u64>> = [SwitcherSuite.selected_slot(switcher)]
+    for _ in 0..4 {
+        let _ = switcher.key(SwitcherSuite.ms(start, 200), .Tab { direction: .Forward })
+        seen.push(SwitcherSuite.selected_slot(switcher))
+    }
+    let expected: Vec<Option<u64>> = [.Some(20), .Some(30), .Some(40), .Some(10), .Some(20)]
+    assert seen == expected
+    let _ = switcher.key(SwitcherSuite.ms(start, 300), .Tab { direction: .Backward })
+    let _ = switcher.key(SwitcherSuite.ms(start, 330), .Tab { direction: .Backward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+}
+
+test "switcher: auto-repeated tabs from the tap keep stepping while open" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    let times: [u64; 3] = [200, 233, 266]
+    for at in times {
+        assert switcher.key(SwitcherSuite.ms(start, at), .Tab { direction: .Forward }).changed
+    }
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+}
+
+test "switcher: keys do nothing until the switcher shows" {
+    let start = SwitcherSuite.start()
+    let switcher = Switcher.default()
+    assert switcher.key(start, .Escape) == Switcher.Outcome {}
+    let _ = switcher.press(start, .Forward, .Held) { SwitcherSuite.choices() }
+    assert switcher.key(SwitcherSuite.ms(start, 10), .Tab { direction: .Forward })
+        == Switcher.Outcome {}
+    assert SwitcherSuite.selected_slot(switcher) == .Some(20)
+}
+
+test "switcher: carbon report of the tap's own tab is dropped" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    let _ = switcher.key(SwitcherSuite.ms(start, 200), .Tab { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    assert (switcher.press(SwitcherSuite.ms(start, 205), .Forward, .Held) {
+        SwitcherSuite.choices()
+    }) == Switcher.Outcome {}
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    // Under Secure Input the tap hears nothing and Carbon's presses step on their own.
+    assert (switcher.press(SwitcherSuite.ms(start, 400), .Forward, .Held) {
+        SwitcherSuite.choices()
+    }).changed
+    assert (switcher.press(SwitcherSuite.ms(start, 500), .Forward, .Held) {
+        SwitcherSuite.choices()
+    }).changed
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+}
+
+test "switcher: a command release heard before the press is a quick tap" {
+    let switcher = Switcher.default()
+    assert switcher.command_up() == Switcher.Outcome {}
+    let pressed = switcher.press(SwitcherSuite.start(), .Forward, .Up) { SwitcherSuite.choices() }
+    assert pressed.command == SwitcherSuite.switch(2, 20)
+    assert !pressed.changed
+    assert !switcher.is_active()
+}
+
+test "switcher: a lost command release is caught by the tick reading" {
+    let start = SwitcherSuite.start()
+    let armed = Switcher.default()
+    let _ = armed.press(start, .Forward, .Held) { SwitcherSuite.choices() }
+    assert armed.tick(SwitcherSuite.ms(start, 50), .Up).command == SwitcherSuite.switch(2, 20)
+    assert !armed.is_active()
+
+    let open = SwitcherSuite.opened(start)
+    let _ = open.key(SwitcherSuite.ms(start, 200), .Tab { direction: .Forward })
+    let caught = open.tick(SwitcherSuite.ms(start, 1_000), .Up)
+    assert caught.command == SwitcherSuite.switch(1, 30)
+    assert caught.changed
+}
+
+test "switcher: escape and holds cancel without switching" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    let escaped = switcher.key(SwitcherSuite.ms(start, 200), .Escape)
+    assert escaped == Switcher.Outcome { command: .None, changed: true }
+    assert !switcher.is_active()
+    assert switcher.command_up() == Switcher.Outcome {}
+
+    let armed = Switcher.default()
+    let _ = armed.press(start, .Forward, .Held) { SwitcherSuite.choices() }
+    assert armed.cancel() == Switcher.Outcome {}
+    assert !armed.is_active()
+
+    let open = SwitcherSuite.opened(start)
+    assert open.cancel() == Switcher.Outcome { command: .None, changed: true }
+    assert open.tick(SwitcherSuite.ms(start, 500), .Up) == Switcher.Outcome {}
+}
+
+test "switcher: d keeps only the current workspace and toggles back" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    assert SwitcherSuite.selected_slot(switcher) == .Some(20)
+    let _ = switcher.key(SwitcherSuite.ms(start, 200), .ThisDesk)
+    assert switcher.current_only()
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    let _ = switcher.key(SwitcherSuite.ms(start, 230), .Tab { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+    let _ = switcher.key(SwitcherSuite.ms(start, 260), .Tab { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    let _ = switcher.key(SwitcherSuite.ms(start, 290), .ThisDesk)
+    assert !switcher.current_only()
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+}
+
+test "switcher: left and right walk workspaces including empty ones" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    assert switcher.selected()
+        == .Some((SwitcherSuite.workspace(2), .Some(.Slot(SlotId.new(20)))))
+    let _ = switcher.key(SwitcherSuite.ms(start, 200), .Right)
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+    let _ = switcher.key(SwitcherSuite.ms(start, 230), .Right)
+    assert switcher_selection(switcher) == .Some(.Workspace { workspace: SwitcherSuite.workspace(4) })
+
+    let empty = SwitcherSuite.opened(start)
+    let _ = empty.key(SwitcherSuite.ms(start, 200), .Left)
+    assert SwitcherSuite.selected_slot(empty) == .Some(10)
+    let _ = empty.key(SwitcherSuite.ms(start, 230), .Left)
+    assert switcher_selection(empty) == .Some(.Workspace { workspace: SwitcherSuite.workspace(4) })
+    assert empty.command_up().command
+        == .Some(.Switch { workspace: SwitcherSuite.workspace(4), target: .None })
+}
+
+test "switcher: down enters the desk tray then steps one workspace and up goes back" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    assert switcher.zone() == .Apps
+    assert switcher.key(SwitcherSuite.ms(start, 190), .Up) == Switcher.Outcome {}
+    let _ = switcher.key(SwitcherSuite.ms(start, 200), .Left)
+    assert switcher.zone() == .Desks
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+    let _ = switcher.key(SwitcherSuite.ms(start, 230), .Down)
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    let _ = switcher.key(SwitcherSuite.ms(start, 260), .Down)
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+    assert switcher.key(SwitcherSuite.ms(start, 290), .Up).changed
+    assert switcher.zone() == .Apps
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+    let _ = switcher.key(SwitcherSuite.ms(start, 320), .Down)
+    assert switcher.zone() == .Desks
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+    let _ = switcher.key(SwitcherSuite.ms(start, 350), .Tab { direction: .Forward })
+    assert switcher.zone() == .Apps
+}
+
+test "switcher: digits jump to a listed workspace only" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    assert switcher.key(SwitcherSuite.ms(start, 200), .Workspace { number: 3 }).changed
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+    assert switcher.key(SwitcherSuite.ms(start, 230), .Workspace { number: 9 })
+        == Switcher.Outcome {}
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+    assert switcher.command_up().command == SwitcherSuite.switch(3, 40)
+}
+
+test "switcher: m brings the window to the current workspace" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    let brought = switcher.key(SwitcherSuite.ms(start, 200), .Bring)
+    assert brought.command == .Some(.Bring {
+        workspace: SwitcherSuite.workspace(2)
+        target: .Slot(SlotId.new(20))
+        to: SwitcherSuite.workspace(1)
+    })
+    assert brought.changed && !switcher.is_active()
+
+    // A window already on the current workspace is only focused.
+    let here = SwitcherSuite.opened(start)
+    let _ = here.key(SwitcherSuite.ms(start, 200), .Tab { direction: .Forward })
+    assert here.key(SwitcherSuite.ms(start, 230), .Bring).command == SwitcherSuite.switch(1, 30)
+}
+
+test "switcher: q and shift-h act on the selected app and stay open" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    assert switcher.key(SwitcherSuite.ms(start, 200), .Quit).command
+        == .Some(.Quit { bundle: "app.20" })
+    assert switcher.key(SwitcherSuite.ms(start, 230), .Hide).command
+        == .Some(.Hide { bundle: "app.20" })
+    assert switcher.is_open()
+}
+
+test "switcher: a newer snapshot keeps the same window selected" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    let _ = switcher.key(SwitcherSuite.ms(start, 200), .Tab { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+
+    let newer = SwitcherSuite.choices()
+    newer.windows = [
+        SwitcherSuite.tile(2, 50),
+        SwitcherSuite.tile(1, 10),
+        SwitcherSuite.tile(2, 20),
+        SwitcherSuite.tile(1, 30),
+        SwitcherSuite.tile(3, 40),
+    ]
+    newer.active = .Some(1)
+    assert switcher.refresh(move newer).changed
+    // The session keeps its order: the new window joins at the end, and nothing shifts.
+    assert switcher_selection(switcher) == .Some(.Window { index: 2 })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    assert switcher.choices().windows[4].window == 50
+    assert switcher.choices().active == .Some(0)
+
+    // A selected window that closed hands the selection to the most recent other one.
+    let gone = SwitcherSuite.choices()
+    let _ = gone.windows.try_remove(2)
+    let _ = switcher.refresh(move gone)
+    assert SwitcherSuite.selected_slot(switcher) == .Some(20)
+}
+
+test "switcher: nothing to switch to commits nothing" {
+    let start = SwitcherSuite.start()
+    let lone = Switcher.default()
+    let _ = lone.press(start, .Forward, .Held) {
+        Switcher.Choices {
+            windows: [SwitcherSuite.tile(1, 10)]
+            active: .Some(0)
+            workspaces: [SwitcherSuite.workspace(1)]
+            current: .Some(SwitcherSuite.workspace(1))
+            shown: [SwitcherSuite.workspace(1)]
+        }
+    }
+    assert lone.command_up().command == .None
+
+    let empty = Switcher.default()
+    let empty_press = empty.press(start, .Forward, .Up) { Switcher.Choices.default() }
+    assert empty_press.command == .None
+
+    // A focused window on a hidden workspace is not active: a quick tap goes back to it.
+    let hidden = Switcher.default()
+    let _ = hidden.press(start, .Forward, .Held) {
+        let offscreen = SwitcherSuite.choices()
+        offscreen.active = .None
+        offscreen
+    }
+    assert hidden.command_up().command == SwitcherSuite.switch(1, 10)
+}
+
+test "switcher: hovering moves selection and clicking commits immediately" {
+    let start = SwitcherSuite.start()
+    let closed = Switcher.default()
+    assert closed.hover(SwitcherSuite.workspace(3), .Some(.Slot(SlotId.new(40))))
+        == Switcher.Outcome {}
+    assert closed.click(SwitcherSuite.workspace(3), .Some(.Slot(SlotId.new(40))))
+        == Switcher.Outcome {}
+
+    let switcher = SwitcherSuite.opened(start)
+    assert SwitcherSuite.selected_slot(switcher) == .Some(20)
+    let hovered = switcher.hover(SwitcherSuite.workspace(3), .Some(.Slot(SlotId.new(40))))
+    assert hovered.changed && hovered.command.is_none()
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+    assert switcher.hover(SwitcherSuite.workspace(3), .Some(.Slot(SlotId.new(40))))
+        == Switcher.Outcome {}
+    assert switcher.hover(SwitcherSuite.workspace(4), .None).changed
+    assert switcher.selected() == .Some((SwitcherSuite.workspace(4), .None))
+    let clicked = switcher.click(SwitcherSuite.workspace(1), .Some(.Slot(SlotId.new(30))))
+    assert clicked.changed
+    assert clicked.command == SwitcherSuite.switch(1, 30)
+    assert !switcher.is_active()
+}
+
+test "switcher: apps group windows by bundle in order of their most recent window" {
+    let switcher = SwitcherSuite.opened_grouped(SwitcherSuite.start())
+    let apps = switcher.apps()
+    let bundles: Vec<Option<str>> = []
+    for app in apps {
+        bundles.push(app.bundle.clone())
+    }
+    let expected_bundles: Vec<Option<str>> = [.Some("terminal"), .Some("mail"), .Some("app.40")]
+    assert bundles == expected_bundles
+    let expected_windows: Vec<u64> = [0, 2, 4]
+    assert apps[0].windows == expected_windows
+}
+
+test "switcher: tab steps apps and grave steps the selected app's windows" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened_grouped(start)
+    assert SwitcherSuite.selected_slot(switcher) == .Some(20)
+    let _ = switcher.key(SwitcherSuite.ms(start, 200), .Tab { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+    let _ = switcher.key(SwitcherSuite.ms(start, 230), .Tab { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(10)
+    let _ = switcher.key(SwitcherSuite.ms(start, 260), .Grave { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    let _ = switcher.key(SwitcherSuite.ms(start, 290), .Grave { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(50)
+    let _ = switcher.key(SwitcherSuite.ms(start, 320), .Grave { direction: .Backward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(30)
+    let _ = switcher.key(SwitcherSuite.ms(start, 350), .Tab { direction: .Backward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+}
+
+test "switcher: a quick tap ping-pongs between two windows of one app" {
+    let start = SwitcherSuite.start()
+    let switcher = Switcher.default()
+    let _ = switcher.press(start, .Forward, .Up) {
+        Switcher.Choices {
+            windows: [
+                SwitcherSuite.with_bundle("terminal", SwitcherSuite.tile(1, 10)),
+                SwitcherSuite.with_bundle("terminal", SwitcherSuite.tile(1, 30)),
+            ]
+            active: .Some(0)
+            workspaces: [SwitcherSuite.workspace(1)]
+            current: .Some(SwitcherSuite.workspace(1))
+            shown: [SwitcherSuite.workspace(1)]
+        }
+    }
+    assert switcher.command_up() == Switcher.Outcome {}
+
+    let tapped = Switcher.default()
+    let outcome = tapped.press(start, .Forward, .Up) {
+        Switcher.Choices {
+            windows: [
+                SwitcherSuite.with_bundle("terminal", SwitcherSuite.tile(1, 10)),
+                SwitcherSuite.with_bundle("terminal", SwitcherSuite.tile(1, 30)),
+            ]
+            active: .Some(0)
+            workspaces: [SwitcherSuite.workspace(1)]
+            current: .Some(SwitcherSuite.workspace(1))
+            shown: [SwitcherSuite.workspace(1)]
+        }
+    }
+    assert outcome.command == SwitcherSuite.switch(1, 30)
+}
+
+test "switcher: f floats or tiles the selection in place and stays open" {
+    let start = SwitcherSuite.start()
+    let switcher = SwitcherSuite.opened(start)
+    let floated = switcher.key(SwitcherSuite.ms(start, 200), .Float)
+    assert floated.command == .Some(.Place {
+        workspace: SwitcherSuite.workspace(2)
+        target: .Slot(SlotId.new(20))
+        to: SwitcherSuite.workspace(2)
+        float: .Some(true)
+    })
+    assert switcher.is_open()
+
+    // The worker floats it: its target becomes the window, and the selection follows it.
+    let after = SwitcherSuite.choices()
+    after.windows[1].target = .Window(20)
+    assert switcher.refresh(move after).changed
+    assert switcher.selected() == .Some((SwitcherSuite.workspace(2), .Some(.Window(20))))
+    assert switcher.key(SwitcherSuite.ms(start, 260), .Float).command == .Some(.Place {
+        workspace: SwitcherSuite.workspace(2)
+        target: .Window(20)
+        to: SwitcherSuite.workspace(2)
+        float: .Some(false)
+    })
+
+    // Workspace 3 is not on screen: its windows cannot float from here.
+    let _ = switcher.key(SwitcherSuite.ms(start, 280), .Tab { direction: .Forward })
+    let _ = switcher.key(SwitcherSuite.ms(start, 290), .Tab { direction: .Forward })
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+    assert switcher.key(SwitcherSuite.ms(start, 320), .Float).command == .None
+}
+
+test "switcher: a drop moves a window, keeps the switcher open, and follows it" {
+    let start = SwitcherSuite.start()
+    let closed = Switcher.default()
+    let target: SwitchWindowTarget = .Slot(SlotId.new(40))
+    assert closed.place(SwitcherSuite.workspace(3), target, SwitcherSuite.workspace(4), .Some(false))
+        == Switcher.Outcome {}
+
+    let switcher = SwitcherSuite.opened(start)
+    let dropped = switcher.place(
+        SwitcherSuite.workspace(3),
+        target,
+        SwitcherSuite.workspace(4),
+        .Some(false),
+    )
+    assert dropped.command == .Some(.Place {
+        workspace: SwitcherSuite.workspace(3)
+        target
+        to: SwitcherSuite.workspace(4)
+        float: .Some(false)
+    })
+    assert dropped.changed && switcher.is_open()
+    assert SwitcherSuite.selected_slot(switcher) == .Some(40)
+
+    // Moved, it is a new slot on workspace 4 and the most recent window: the row keeps its order
+    // and the selection stays on it.
+    let moved = SwitcherSuite.tile(3, 40)
+    moved.workspace = SwitcherSuite.workspace(4)
+    moved.target = .Slot(SlotId.new(41))
+    let after = SwitcherSuite.choices()
+    after.windows = [
+        move moved,
+        SwitcherSuite.tile(1, 10),
+        SwitcherSuite.tile(2, 20),
+        SwitcherSuite.tile(1, 30),
+    ]
+    after.active = .Some(0)
+    let _ = switcher.refresh(move after)
+    assert switcher.choices().windows[3].window == 40
+    assert switcher.selected()
+        == .Some((SwitcherSuite.workspace(4), .Some(.Slot(SlotId.new(41)))))
+    assert switcher.zone() == .Desks
+}

@@ -78,6 +78,43 @@ pub struct SwipeMonitorConfig {
     pub scrub_mode: bool
 }
 
+/// Desired ownership state of the system Command-Tab symbolic-hotkey guard and `'SPCT'` hotkeys.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CommandTabArm {
+    /// Disable the scoped HID tap, unregister `'SPCT'` Carbon hotkeys, and release/restore the
+    /// symbolic-hotkey guard (stopping the watchdog and removing `command-tab.json`).
+    Disarmed
+    /// Ensure the watchdog is running and, once ready, take over native Command-Tab, register
+    /// `'SPCT'` Carbon hotkeys, and create the scoped HID tap (initially disabled).
+    Armed
+}
+
+/// Status returned by `LoopHost.sync_command_tab_guard`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CommandTabGuardStatus {
+    /// Native Command-Tab is owned by macOS (guard released).
+    Disarmed
+    /// Watchdog is still starting; `AppLoop` polls `sync_command_tab_guard(.Armed)` on the next
+    /// tick up to the 5 s startup limit.
+    Starting
+    /// Guard, `'SPCT'` Carbon hotkeys, and (when available) scoped HID tap are active.
+    Armed { watchdog_pid: u32 }
+}
+
+/// Whether the scoped HID key tap swallows Desk Switcher navigation keys.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitcherTapState {
+    Disabled
+    Enabled
+}
+
+/// Application-level action triggered from an open Desk Switcher (`Q` or `Shift+H`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SwitcherAppAction {
+    Quit
+    Hide
+}
+
 /// Main-thread settings read from `config.toml` at startup and whenever the background probe
 /// notices a modified file.
 @derive(Eq, Show)
@@ -187,6 +224,10 @@ pub service LoopHost {
     fn sync_swipe_monitor(config: SwipeMonitorConfig) fails { LoopHost.Error }
     fn swipe_monitor_healthy() -> bool
     fn set_option_click_guard(state: spaceman.ToggleState) fails { LoopHost.Error }
+    fn sync_command_tab_guard(desired: CommandTabArm) -> CommandTabGuardStatus fails { LoopHost.Error }
+    fn take_command_tab_guard_lost() -> bool
+    fn set_switcher_tap(state: SwitcherTapState) fails { LoopHost.Error }
+    fn perform_switcher_app_action(action: SwitcherAppAction, bundle_id: str)
     fn restore_command_tab() -> str fails { LoopHost.Error }
 
     // Permission guide
@@ -216,6 +257,7 @@ pub service LoopHost {
     fn publish_hud_scrub(move scrub: UiHudScrub)
     fn publish_toast(move toast: UiHudEvent.Toast)
     fn publish_window_overlay(move news: UiWindowOverlay.News)
+    fn publish_switcher(move state: UiSwitcherState) fails { LoopHost.Error }
     fn publish_drag_outline(outline: Option<UiDragOutline>)
     fn publish_ghost_displays(move displays: Vec<UiGhostDisplay>)
     fn publish_focus_cues(move cues: UiFocusCues)

@@ -1,5 +1,5 @@
 /// Cross-workspace MRU focus recording, reconciliation, and `switch_target_window` resolution
-/// (ported from `src/app/switcher.rs`; the Desk Switcher UI itself is deferred).
+/// (ported from `src/app/switcher.rs`).
 namespace spaceman.runtime
 
 /// `window` took focus the runtime accepts (a report nothing holds back, or a focus Spaceman gave

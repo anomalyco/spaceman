@@ -99,6 +99,8 @@ pub enum HostEvent {
     OverlayAction { command: spaceman.WindowOverlayCommand }
     SettingsAction { action: SettingsWindow.Action }
     OnboardingAction { action: OnboardingWindow.Action }
+    SwitcherAction { action: SwitcherWindow.Action }
+    CommandTab { event: CommandTab.Event }
 }
 
 /// Result of one `Host.poll_events` call.
@@ -210,6 +212,12 @@ priv fn events_decode_record(kind: u16, payload: [u8]) -> HostEvent fails { Erro
     } else if kind == SM_EVENT_ONBOARDING_ACTION {
         let action = onboarding_decode_action(payload)?
         .OnboardingAction(move action)
+    } else if kind == SM_EVENT_SWITCHER_ACTION {
+        let action = switcher_decode_action(payload)?
+        .SwitcherAction(action)
+    } else if kind == SM_EVENT_COMMAND_TAB {
+        let event = command_tab_decode_event(payload)?
+        .CommandTab(event)
     } else {
         fail Error.wire("unknown event ring record kind $kind")
     }

@@ -73,6 +73,14 @@ pub enum UiAction {
     MarkWrong
     /// A Window overlay card's button.
     WindowOverlay { command: spaceman.WindowOverlayCommand }
+    /// Pointer hovered a tile, float chip, or workspace card in the Desk Switcher panel.
+    SwitcherHover { selection: UiSwitcherSelection }
+    /// Pointer clicked a tile, float chip, or workspace card in the Desk Switcher panel.
+    SwitcherCommit { selection: UiSwitcherSelection }
+    /// Dismiss the open Desk Switcher without switching.
+    SwitcherCancel
+    /// Pointer dropped a window onto a workspace or its float shelf in the open Desk Switcher.
+    SwitcherDrop { drop: UiSwitcherDrop }
 }
 
 /// Converts a `UiAction` into the corresponding main-loop `Action`.

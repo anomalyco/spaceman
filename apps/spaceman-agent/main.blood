@@ -19,6 +19,7 @@ priv enum LaunchMode {
     Help
     Version
     Preview { options: PreviewOptions }
+    SymbolicHotkeyWatchdog { options: spaceman.macos.CommandTab.WatchdogOptions }
     InternalUpdateCheck { options: Updater.CheckOptions }
     InternalUpdateStage { options: Updater.StageOptions }
     Run { urls: Vec<str> }
@@ -52,6 +53,12 @@ priv fn parse_launch_args(args: [std.bytes.Bytes]) -> LaunchMode {
     }
 
     if !decoded.is_empty() {
+        if decoded[0u64] == spaceman.macos.COMMAND_TAB_WATCHDOG_FLAG {
+            return match spaceman.macos.CommandTab.parse_watchdog_args(decoded.view_of()) {
+                .Ok(options) => .SymbolicHotkeyWatchdog { options: move options }
+                .Err(message) => .Invalid { message }
+            }
+        }
         if decoded[0u64] == "--internal-update-check" {
             return match parse_internal_check_args(decoded.view_of()) {
                 .Ok(options) => .InternalUpdateCheck { options: move options }
@@ -345,9 +352,11 @@ priv fn pump_main_loop(
             })
         }
 
+        let watchdog_disarmed = poll_command_tab_watchdog(main_state, paths)
         if summary.has_fast_action
             || stop_queued
             || worker_woke
+            || watchdog_disarmed
             || has_pending_host_actions(main_state)
         {
             let fast_outcome = agent.drain_fast_actions()
@@ -468,22 +477,13 @@ priv fn pump_main_loop(
 /// earlier Spaceman agent left it off. Leaves another app's setting alone when no marker exists.
 priv fn recover_command_tab_at_startup(
     paths: AgentPaths,
-) needs { spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
-    let marker = std.path.join(paths.support_dir, spaceman.store.COMMAND_TAB_MARKER_FILE)
-    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(marker))).is_err() {
-        return
-    }
-    let source = match spaceman.store.read_command_tab_marker_at(marker) {
-        .Some(record) => "agent pid ${record.agent_pid}"
-        .None => "an unreadable record"
-    }
-    match try spaceman.macos.Platform.restore_command_tab() {
-        .Ok(.Enabled) | .Ok(.ReadbackOff) => {
-            spaceman.store.remove_command_tab_marker_at(marker)
-            append_agent_log_line(
-                paths.agent_log,
-                "command tab: turned native \u{2318}Tab back on, left off by $source",
-            )
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let marker = spaceman.store.command_tab_marker_path_at(paths.support_dir)
+    match try spaceman.macos.Host.recover_command_tab(marker) {
+        .Ok(recovery) => {
+            if recovery.log_line() is .Some(line) {
+                append_agent_log_line(paths.agent_log, line)
+            }
         }
         .Err(failure) => append_agent_log_line(
             paths.agent_log,
@@ -826,6 +826,7 @@ priv fn run_agent_with_log(
             Updater.shutdown()
         }
 
+        shutdown_command_tab_quiet(main_state, paths)
         close_onboarding_window_quiet(main_state)
         spaceman.macos.Host.events_stop()
         spaceman.macos.Host.clear_hotkeys()
@@ -1031,6 +1032,21 @@ pub fn main() -> u8 needs {
     let raw_args = std.os.args_bytes()
     let mode = parse_launch_args(raw_args.view_of())
     match move mode {
+        .SymbolicHotkeyWatchdog { options } => {
+            if !(std.os.target() is .MacOs) {
+                return 1u8
+            }
+            return provide {
+                spaceman.macos.MainNative,
+                spaceman.macos.WorkerNative,
+                spaceman.macos.Host.Live,
+            } {
+                match try spaceman.macos.Host.run_symbolic_hotkey_watchdog(options) {
+                    .Ok(()) => 0u8
+                    .Err(_) => 1u8
+                }
+            }
+        }
         .Help => return write_agent_stdout(agent_usage())
         .Version => {
             let build_version = if std.os.target() is .MacOs {

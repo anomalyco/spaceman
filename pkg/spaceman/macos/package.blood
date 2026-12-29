@@ -29,6 +29,7 @@ Package {
                 "mac/tabs.m",
                 "mac/events.m",
                 "mac/input.m",
+                "mac/command_tab.m",
                 "mac/swipes.m",
                 "mac/login_item.m",
                 "mac/icons.m",
@@ -48,6 +49,8 @@ Package {
                 "mac/settings.m",
                 "mac/onboarding_stage.m",
                 "mac/onboarding.m",
+                "mac/switcher_draw.m",
+                "mac/switcher.m",
                 "mac/preview.m",
             ]
             c_flags: [

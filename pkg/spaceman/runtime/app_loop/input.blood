@@ -28,6 +28,9 @@ priv fn agent_key_event(
     mut agent: AppLoop,
     event: spaceman.KeyEvent,
 ) needs { LoopHost, spaceman.InputPort } {
+    if event == .CommandUp {
+        agent_command_released(mut agent)
+    }
     let secure_before = agent.input.secure_input()
     let overlay = agent.input.key(LoopHost.now(), event)
     if agent.input.secure_input() != secure_before {

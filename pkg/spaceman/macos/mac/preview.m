@@ -79,7 +79,8 @@ static void sm_preview_draw_backdrop(CGContextRef cg, CGColorSpaceRef srgb, CGSi
     if ((scene == SM_PREVIEW_WINDOW_OVERLAY
          || scene == SM_PREVIEW_DRAG_OUTLINE
          || scene == SM_PREVIEW_GHOST_SLOTS
-         || scene == SM_PREVIEW_FOCUS_BORDER)
+         || scene == SM_PREVIEW_FOCUS_BORDER
+         || scene == SM_PREVIEW_SWITCHER)
         && size.height >= 300.0) {
         CGFloat barH = 24.0;
         CGContextSetRGBFillColor(cg, 0.0, 0.0, 0.0, 0.28);
@@ -299,6 +300,9 @@ int32_t spaceman_mac_render_preview_png(
                 break;
             case SM_PREVIEW_ONBOARDING:
                 sceneView = sm_preview_build_onboarding(payload, (size_t)payload_len, size);
+                break;
+            case SM_PREVIEW_SWITCHER:
+                sceneView = sm_preview_build_switcher(payload, (size_t)payload_len, size);
                 break;
             case SM_PREVIEW_GHOST_SLOTS:
                 sceneView = sm_preview_build_ghost_slots(payload, (size_t)payload_len, size);

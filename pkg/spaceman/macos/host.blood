@@ -64,6 +64,14 @@ pub service Host {
     fn sync_swipe_monitor(config: spaceman.runtime.SwipeMonitorConfig) fails { Error }
     fn swipe_monitor_healthy() -> bool
     fn swipes_note(note: SwipeNote, at_sec: f64)
+    fn arm_command_tab(marker_path: str) -> CommandTab.ArmOutcome fails { Error }
+    fn disarm_command_tab() fails { Error }
+    fn command_tab_watchdog_status() -> SymbolicGuard.WatchdogStatus
+    fn set_command_tab_tap(state: spaceman.ToggleState) fails { Error }
+    fn recover_command_tab(marker_path: str) -> CommandTab.Recovery fails { Error }
+    fn run_symbolic_hotkey_watchdog(options: CommandTab.WatchdogOptions) fails { Error }
+    fn quit_application(bundle_id: str) fails { Error }
+    fn hide_application(bundle_id: str) fails { Error }
 
     // UI surfaces and offscreen PNG preview
     fn apply_status_item(snapshot: StatusItem.Snapshot) fails { Error }
@@ -86,6 +94,7 @@ pub service Host {
     ) fails { Error }
     fn apply_settings(command: SettingsWindow.Command) fails { Error }
     fn apply_onboarding(command: OnboardingWindow.Command) fails { Error }
+    fn apply_switcher(command: SwitcherWindow.Command) fails { Error }
     fn onboarding_is_key() -> bool
     fn read_onboarding_conflicts() -> Vec<OnboardingWindow.Conflict> fails { Error }
     fn resolve_onboarding_conflict(conflict: OnboardingWindow.Conflict) fails { Error }
@@ -519,6 +528,80 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
         MainNative.swipes_note(kind, at_sec)
     }
 
+    fn arm_command_tab(marker_path: str) -> CommandTab.ArmOutcome fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        CommandTab.validate_marker_path(marker_path)?
+        let watchdog_pid: u32 = 0u32
+        let tap_ready: u8 = 0u8
+        let rc = MainNative.command_tab_arm(marker_path, mut watchdog_pid, mut tap_ready)
+        CommandTab.decode_arm_result(rc, watchdog_pid, tap_ready)?
+    }
+
+    fn disarm_command_tab() fails { Error } {
+        if !(std.os.target() is .MacOs) { return }
+        let rc = MainNative.command_tab_disarm()
+        if rc == SM_RESTORE_READBACK_OFF {
+            fail Error.new(.Failed, COMMAND_TAB_READBACK_OFF_MESSAGE)
+        }
+        if rc != SM_OK { fail error_from_status(rc, "command_tab_disarm") }
+    }
+
+    fn command_tab_watchdog_status() -> SymbolicGuard.WatchdogStatus {
+        if !(std.os.target() is .MacOs) { return .Gone }
+        if MainNative.command_tab_watchdog_alive() != 0u8 { .Alive } else { .Gone }
+    }
+
+    fn set_command_tab_tap(state: spaceman.ToggleState) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.command_tab_tap_set_enabled(if state.is_on() { 1u8 } else { 0u8 })
+        if rc != SM_OK { fail error_from_status(rc, "command_tab_tap_set_enabled") }
+    }
+
+    fn recover_command_tab(marker_path: str) -> CommandTab.Recovery fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        CommandTab.validate_marker_path(marker_path)?
+        let had_marker: u8 = 0u8
+        let readable: u8 = 0u8
+        let agent_pid: u32 = 0u32
+        let hotkey: u32 = 0u32
+        let cg_error: i32 = 0i32
+        let rc = MainNative.command_tab_recover(
+            marker_path,
+            mut had_marker,
+            mut readable,
+            mut agent_pid,
+            mut hotkey,
+            mut cg_error,
+        )
+        CommandTab.decode_recovery_result(rc, had_marker, readable, agent_pid, hotkey, cg_error)?
+    }
+
+    fn run_symbolic_hotkey_watchdog(options: CommandTab.WatchdogOptions) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        CommandTab.validate_marker_path(options.marker_path)?
+        let record = match options.dry_run_record {
+            .Some(path) => {
+                CommandTab.validate_marker_path(path)?
+                path.clone()
+            }
+            .None => ""
+        }
+        let rc = MainNative.run_symbolic_hotkey_watchdog(options.marker_path, record)
+        if rc != SM_OK { fail error_from_status(rc, "run_symbolic_hotkey_watchdog") }
+    }
+
+    fn quit_application(bundle_id: str) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.quit_application(bundle_id)
+        if rc != SM_OK { fail error_from_status(rc, "quit_application") }
+    }
+
+    fn hide_application(bundle_id: str) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.hide_application(bundle_id)
+        if rc != SM_OK { fail error_from_status(rc, "hide_application") }
+    }
+
     fn apply_status_item(snapshot: StatusItem.Snapshot) fails { Error } {
         if !(std.os.target() is .MacOs) { fail Error.unsupported() }
         let payload = present_encode_status_item(snapshot)
@@ -604,6 +687,13 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
         let payload = onboarding_encode(command)
         let rc = MainNative.onboarding_apply(payload)
         if rc != SM_OK { fail error_from_status(rc, "onboarding_apply") }
+    }
+
+    fn apply_switcher(command: SwitcherWindow.Command) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = switcher_encode(command)
+        let rc = MainNative.switcher_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "switcher_apply") }
     }
 
     fn onboarding_is_key() -> bool {

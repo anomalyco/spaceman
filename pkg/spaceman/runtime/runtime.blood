@@ -310,34 +310,64 @@ pub fn WorkspaceRuntime.execute(
     move command: WorkerCommand,
 ) -> Option<WorkerResult> needs { Backend } {
     match command {
-        .Action { outputs, .. } | .Gesture { outputs, .. } => {
+        .Action { outputs, .. }
+        | .Gesture { outputs, .. }
+        | .SwitcherBring { outputs, .. }
+        | .SwitcherPlace { outputs, .. } => {
             follow_displays(mut runtime, outputs)
             sync_display_pools(mut runtime, outputs)
             settle_empty_choice(mut runtime, outputs)
         }
         _ => {}
     }
-    if command is .Action { action, outputs } {
-        if !Backend.mouse_down() {
-            let is_retile = action is .Retile
-            let is_hover = action is .FocusHovered
-            if !is_retile && (!is_hover || active_space_hold(mut runtime, outputs).is_none()) {
-                abandon_gesture(mut runtime, .Some(outputs))
-            }
-        } else {
-            match action {
-                .Retile | .FocusHovered | .MarkWrong(_) => {}
-                _ => suspend_gesture_preview(mut runtime, outputs)
+    match command {
+        .Action { action, outputs } => {
+            if !Backend.mouse_down() {
+                let is_retile = action is .Retile
+                let is_hover = action is .FocusHovered
+                if !is_retile && (!is_hover || active_space_hold(mut runtime, outputs).is_none()) {
+                    abandon_gesture(mut runtime, .Some(outputs))
+                }
+            } else {
+                match action {
+                    .Retile | .FocusHovered | .MarkWrong(_) => {}
+                    _ => suspend_gesture_preview(mut runtime, outputs)
+                }
             }
         }
+        .SwitcherBring { outputs, .. } | .SwitcherPlace { outputs, .. } => {
+            if !Backend.mouse_down() {
+                abandon_gesture(mut runtime, .Some(outputs))
+            } else {
+                suspend_gesture_preview(mut runtime, outputs)
+            }
+        }
+        _ => {}
     }
     if !(command is .NoteSessionLocked) {
         runtime.cycle_cues_cache = .None
     }
     let is_pure_retile = command is .Action { action: .Retile, .. }
+    let switcher_policy: SwitcherSnapshotPolicy =
+        if command is .Gesture { phase: .Preview, .. } { .Skip } else { .Include }
     let (result, outputs): (std.Result<CycleStatus, Error>, DisplayOutputs) = match move command {
         .Action { action, outputs } => {
             let outcome = try WorkspaceRuntime.execute_action(mut runtime, move action, outputs.clone())
+            (move outcome, move outputs)
+        }
+        .SwitcherBring { workspace, target, to, outputs } => {
+            let outcome = try switcher_bring(
+                mut runtime,
+                workspace,
+                target,
+                to,
+                outputs.clone(),
+                .Explicit,
+            )
+            (move outcome, move outputs)
+        }
+        .SwitcherPlace { place, outputs } => {
+            let outcome = try switcher_place(mut runtime, place, outputs.clone())
             (move outcome, move outputs)
         }
         .Gesture { gesture, phase, outputs } => {
@@ -435,7 +465,7 @@ pub fn WorkspaceRuntime.execute(
     }
     check_arrangement(mut runtime, outputs)
     reconcile_mru(mut runtime)
-    .Some(published_status(mut runtime, move result, outputs))
+    .Some(published_status(mut runtime, move result, outputs, switcher_policy))
 }
 
 priv fn WorkspaceRuntime.execute_action(

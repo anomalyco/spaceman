@@ -182,7 +182,7 @@ test "settings_labs_list_and_supported_gate" {
     assert settings_supported_lab("focus_border") == .Some(.FocusBorder)
     assert settings_supported_lab("dim_inactive_displays") == .Some(.DimInactiveDisplays)
     assert settings_supported_lab("swipe_scrub") == .Some(.SwipeScrub)
-    assert settings_supported_lab("command_tab").is_none()
+    assert settings_supported_lab("command_tab") == .Some(.CommandTab)
     assert settings_supported_lab("unknown").is_none()
 
     let rows = settings_build_labs(
@@ -196,8 +196,8 @@ test "settings_labs_list_and_supported_gate" {
     assert rows[2].key == "focus_follows_mouse" && rows[2].supported
     assert rows[3].key == "focus_border" && rows[3].supported && rows[3].group == "Focus"
     assert rows[4].key == "dim_inactive_displays" && rows[4].supported && rows[4].group == "Focus"
-    assert rows[5].key == "swipe_scrub" && rows[5].supported && rows[5].group == "Switching"
-    assert rows[6].key == "command_tab" && !rows[6].supported && rows[6].group == "Not in this build"
+    assert rows[5].key == "command_tab" && rows[5].supported && rows[5].group == "Switching"
+    assert rows[6].key == "swipe_scrub" && rows[6].supported && rows[6].group == "Switching"
     for row in rows {
         let parsed = spaceman.LabFeature.parse(row.key)
         assert parsed.is_some()
@@ -842,8 +842,8 @@ test "settings_update_detail_extraction_and_banner_independence" {
     assert settings_update_detail(.Failed, .Some(failed_msg.clone()), .None) == .Some(failed_msg.clone())
 }
 
-test "settings_preview_scenes_all_45_resolve" {
-    assert PREVIEW_SCENE_NAMES.len() == 45u64
+test "settings_preview_scenes_all_49_resolve" {
+    assert PREVIEW_SCENE_NAMES.len() == 49u64
     for name in PREVIEW_SCENE_NAMES {
         let spec = build_preview_spec(name)
         assert spec.is_some()
@@ -860,6 +860,13 @@ test "settings_preview_scenes_all_45_resolve" {
                 assert found.scene is .Onboarding
             }
         }
+        if name == "switcher" || std.text.starts_with(name, "switcher-") {
+            if spec is .Some(found) {
+                assert found.width_pt == 1280u32
+                assert found.height_pt == 760u32
+                assert found.scene is .Switcher
+            }
+        }
     }
     assert build_preview_spec("onboarding-welcome").is_some()
     assert build_preview_spec("onboarding-welcome-light").is_some()
@@ -868,6 +875,10 @@ test "settings_preview_scenes_all_45_resolve" {
     assert build_preview_spec("onboarding-arrange").is_some()
     assert build_preview_spec("onboarding-try-it").is_some()
     assert build_preview_spec("onboarding-try-it-done").is_some()
+    assert build_preview_spec("switcher").is_some()
+    assert build_preview_spec("switcher-light").is_some()
+    assert build_preview_spec("switcher-multi").is_some()
+    assert build_preview_spec("switcher-drag").is_some()
 }
 
 test "settings_action_run_setup_enqueues_open_setup" {

@@ -59,6 +59,7 @@ priv fn agent_hold_hotkeys(
     agent.last_tick_now = now
     let upkeep = agent.input.hold(now, request)
     agent_apply_input_upkeep(mut agent, move upkeep)
+    agent_sync_command_tab(mut agent)
 }
 
 /// Whether the previous table still runs after the saved one was rejected: tiling is on and its

@@ -330,6 +330,19 @@ SM_TEST_HOOK int32_t spaceman_mac_test_focus_cues_decode(
     const uint8_t *payload, uint64_t payload_len,
     uint32_t *out_counts, uint64_t out_cap
 );
+/* Dry-run Command-Tab watchdog, key-mapping, and marker JSON test hooks (`command_tab.m`). */
+SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_watchdog(
+    const uint8_t *tmp_dir, uint64_t tmp_dir_len
+);
+SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_key(
+    const uint16_t *letters, uint64_t letters_len,
+    int64_t key_code, uint8_t shift,
+    uint8_t *out_sub, uint8_t *out_arg, uint8_t *out_repeats
+);
+SM_TEST_HOOK int32_t spaceman_mac_test_command_tab_marker(
+    const uint8_t *json, uint64_t json_len,
+    uint32_t *out_agent_pid, uint32_t *out_watchdog_pid
+);
 
 #ifdef __cplusplus
 }
