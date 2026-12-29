@@ -1,5 +1,6 @@
 mod edits;
 pub(crate) mod ghost;
+mod on_screen;
 mod space_snapshot;
 pub(crate) use space_snapshot::EngineSpaceSnapshot;
 
@@ -40,6 +41,7 @@ pub struct Engine {
     recalled_tiles:
         std::collections::HashMap<PhysicalWindowId, crate::window_memory::RememberedTile>,
     known_bundles: std::collections::HashMap<crate::AppInstanceId, String>,
+    keep_on_screen: bool,
     revision: u64,
     next_cycle: u64,
     pending: Option<CycleTicket>,
@@ -133,6 +135,9 @@ impl Engine {
                     })
                     .collect()
             };
+        let on_screen = std::mem::take(&mut self.keep_on_screen)
+            .then(|| self.on_screen_layout(observation, &result.model.workspace.slots, settings))
+            .flatten();
         let shown = self.fit.as_ref().and_then(|fit| fit.tree.as_ref());
         if self.layout.sync_shown_with_recalled(
             self.layout.root_axis(),
@@ -149,6 +154,7 @@ impl Engine {
                 .insertion_focus
                 .filter(|&id| result.model.slot(id).is_some());
         }
+        self.adopt_on_screen_layout(on_screen, &result.model.workspace.slots, settings);
         result.placements = placements_for(self.display_layout(), &result.model, settings);
         self.evidence.record(observation, &result);
         self.model = result.model.clone();

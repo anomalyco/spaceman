@@ -938,3 +938,41 @@ fn overlong_neighbor_bundle_id_is_ignored_so_window_memory_stays_valid() {
     let entry = &rt.memory.memory.get("com.example.Valid").unwrap().windows[0];
     assert!(entry.tile.is_none());
 }
+
+/// #1041: tiling was off while the windows were rearranged, so memory held an older layout
+/// when an update relaunched Spaceman with them open. They stay where they are.
+#[test]
+fn startup_keeps_open_windows_that_fill_the_display_over_older_memory() {
+    let displays = outputs(); // 1000x800 main display
+    let (left, right) = (rect(0, 0, 500, 800), rect(500, 0, 500, 800));
+    let main = app_window(10, 1, 100);
+    let sidebar = app_window(20, 1, 200);
+    let pair = [
+        ("com.example.Main", &main),
+        ("com.example.Sidebar", &sidebar),
+    ];
+    let mut before = runtime(FakeBackend {
+        frames: HashMap::from([(main.clone(), left), (sidebar.clone(), right)]),
+        ..FakeBackend::default()
+    });
+    before.restore_window_memory(WindowMemory::default());
+    sync_and_settle(&mut before, &pair, &main, &displays);
+    let memory = before.memory.memory.clone();
+    assert!(!before.memory.memory.is_empty());
+    let (main_was, sidebar_was) = (
+        before.backend.frames[&main],
+        before.backend.frames[&sidebar],
+    );
+
+    let swapped = HashMap::from([(main.clone(), sidebar_was), (sidebar.clone(), main_was)]);
+    let mut after = runtime(FakeBackend {
+        frames: swapped.clone(),
+        focused: Some(main.clone()),
+        observation: Some(multi_app_observation(&pair, &swapped, Some(&main))),
+        ..FakeBackend::default()
+    });
+    after.restore_window_memory(memory);
+    after.cycle(displays, &AtomicBool::new(false)).unwrap();
+
+    assert_eq!(after.backend.frames, swapped);
+}

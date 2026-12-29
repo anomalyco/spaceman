@@ -97,7 +97,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 })
                 .collect()
         };
+        // Memory stops updating while tiling is paused, so at startup windows that
+        // already fill the display are a newer layout than the one it holds (#1041).
+        let keep_on_screen = self.memory.in_startup(self.backend.now())
+            && scoped_observation.applications.iter().any(|app| {
+                matches!(app, crate::AppObservation::Complete { windows, .. }
+                if windows.iter().any(|window| {
+                    self.memory.recalled(&window.id).is_some_and(|recalled| {
+                        recalled.workspace == workspace && !recalled.floating
+                    })
+                }))
+            });
         let engine = self.workspaces.engine_mut(workspace);
+        engine.set_keep_on_screen(keep_on_screen);
         engine.set_non_tab_windows(non_tab_windows);
         engine.set_recalled_tiles(recalled_tiles, known_bundles);
         engine
