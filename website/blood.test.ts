@@ -226,10 +226,10 @@ test("every data-n value in the page matches numbers.js", () => {
 
 test("the ratios match the exact byte and millisecond measurements", () => {
   const exact = {
-    bundle: [50_276_524, 11_908_205],
-    binary: [44_765_584, 6_418_560],
-    zip: [21_573_392, 6_924_249],
-    cli: [3_169_792, 3_043_488],
+    bundle: [50_276_524, 12_690_701],
+    binary: [44_765_584, 6_958_944],
+    zip: [21_573_392, 7_301_571],
+    cli: [3_169_792, 3_285_600],
   };
   for (const [key, [rust, blood]] of Object.entries(exact)) expect([key, lookup(`${key}.x`)]).toEqual([key, `${(rust / blood).toFixed(1)}×`]);
   expect(["libs", "deps", "build"].map((key) => lookup(`${key}.x`))).toEqual(["1.6×", "84.8×", "4.4×"]);
