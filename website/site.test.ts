@@ -173,7 +173,8 @@ test("every install guide warns about the Homebrew cask name collision", () => {
 });
 
 // Every prerendered route: the home page, the comparison pages and the deep-link pages.
-const routes = existsSync(dist) ? [...new Glob("**/*.html").scanSync(dist)].sort() : [];
+// Not blood/index.html: the standalone beta page has its own favicon, mark and relative scripts (blood.test.ts).
+const routes = existsSync(dist) ? [...new Glob("**/*.html").scanSync(dist)].filter((route) => route !== "blood/index.html").sort() : [];
 
 test("the build prerendered the home page and every comparison page", () => {
   expect(routes).toContain("index.html");

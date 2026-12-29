@@ -36,13 +36,19 @@ function noindexPreview(request: Request, response: Response): Response {
 
 async function respond(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url)
-  if (url.pathname === BASE) {
-    url.pathname = `${BASE}/`
+  // /spaceman/blood/ is the Blood beta's page, whose relative URLs need the slash too
+  if (url.pathname === BASE || url.pathname === `${BASE}/blood`) {
+    url.pathname += "/"
     return Response.redirect(url.toString(), 301)
+  }
+  if (url.pathname === `${BASE}/beta` || url.pathname === `${BASE}/beta/`) {
+    url.pathname = `${BASE}/blood/`
+    return Response.redirect(url.toString(), 302)
   }
   const path = stripBase(url.pathname)
   if (path === undefined) return new Response("Not found", { status: 404 })
   if (path.startsWith("/download/")) return download(request, path.slice("/download/".length))
+  if (path === "/blood/beta.json") return betaStatus(request)
   const bounce = resolveBounceRoute(path, url.searchParams)
   if (bounce) {
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -69,7 +75,7 @@ async function respond(request: Request, env: Env): Promise<Response> {
   if (path.startsWith("/assets/")) headers.set("Cache-Control", "public, max-age=31536000, immutable")
   // the pages (comparison pages have no extension) and unhashed files are checked on every visit, so a
   // deploy shows at once
-  else if (path === "/" || path.endsWith(".html") || /\.(txt|md|xml|webmanifest)$/.test(path) || response.headers.get("Content-Type")?.startsWith("text/html")) headers.set("Cache-Control", "public, max-age=0, must-revalidate")
+  else if (path === "/" || path.endsWith(".html") || (path.startsWith("/blood/") && path.endsWith(".js")) || /\.(txt|md|xml|webmanifest)$/.test(path) || response.headers.get("Content-Type")?.startsWith("text/html")) headers.set("Cache-Control", "public, max-age=0, must-revalidate")
   // the film's media, icons and the og:image keep their names across deploys: a day, then check
   else headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800")
   headers.set("Strict-Transport-Security", "max-age=31536000")
@@ -117,6 +123,7 @@ async function download(request: Request, rest: string): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } })
   }
+  if (rest === "beta/macos-arm64" || rest === "beta/macos-arm64.sha256") return downloadBeta(request, rest.endsWith(".sha256"))
   const dev = rest.startsWith("dev/")
   const target = dev ? rest.slice("dev/".length) : rest
   const isSha = target === "macos-arm64.sha256"
@@ -167,4 +174,77 @@ async function download(request: Request, rest: string): Promise<Response> {
   })
   secure(headers)
   return new Response(null, { status: 302, headers })
+}
+
+type BetaManifest = ReleaseManifest & {
+  app?: string
+  artifact?: string
+  channel?: string
+  release?: { version?: string; targets?: Record<string, { sha256?: string; size?: number }> }
+}
+
+const BETA_IDENTITY = { app: "spaceman", artifact: "desktop", channel: "beta" } as const
+
+// The published beta manifest, or the status to answer without one: 404 before the first beta, 502
+// when the release service fails or its answer isn't a Spaceman beta for Apple silicon.
+async function betaManifest(): Promise<BetaManifest | 404 | 502> {
+  try {
+    const response = await fetch(`${RELEASE_SERVICE}/spaceman/desktop/beta.json`, {
+      headers: { "User-Agent": "spaceman-site" },
+      cache: "no-store",
+    })
+    if (response.status === 404) return 404
+    if (!response.ok) return 502
+    const manifest = (await response.json()) as BetaManifest | null
+    if (!manifest?.release?.targets?.["macos-arm64"]) return 502
+    for (const [key, value] of Object.entries(BETA_IDENTITY)) {
+      const actual = manifest[key as keyof typeof BETA_IDENTITY]
+      if (actual !== undefined && actual !== value) return 502
+    }
+    return manifest
+  } catch {
+    return 502
+  }
+}
+
+function uncached(request: Request, status: number, body: string, contentType = "text/plain; charset=utf-8"): Response {
+  const headers = new Headers({ "Content-Type": contentType, "Cache-Control": "no-store" })
+  secure(headers)
+  return new Response(request.method === "HEAD" ? null : body, { status, headers })
+}
+
+// /spaceman/download/beta/macos-arm64 and its .sha256. Only ever the beta channel: someone who asked
+// for the beta must not get a stable or dev build instead.
+async function downloadBeta(request: Request, isSha: boolean): Promise<Response> {
+  const manifest = await betaManifest()
+  if (manifest === 404) return uncached(request, 404, "No beta build of Spaceman has been published yet.\n")
+  if (manifest === 502) return uncached(request, 502, "Beta release unavailable\n")
+  if (isSha) {
+    const sha = manifest.release?.targets?.["macos-arm64"]?.sha256
+    return sha ? uncached(request, 200, `${sha}  Spaceman.zip\n`) : uncached(request, 404, "Checksum not found\n")
+  }
+  const headers = new Headers({
+    Location: `${RELEASE_SERVICE}/spaceman/desktop/beta/macos-arm64`,
+    "Cache-Control": "no-store",
+  })
+  secure(headers)
+  return new Response(null, { status: 302, headers })
+}
+
+// What /spaceman/blood/ asks to learn whether a beta is out. Always 200 and same-origin, so the page
+// logs no console error before the first beta or while the release service is down.
+async function betaStatus(request: Request): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } })
+  }
+  const manifest = await betaManifest()
+  let status: object = { available: false }
+  if (typeof manifest === "object" && manifest.app && manifest.artifact && manifest.channel) {
+    const version = manifest.release?.version
+    const target = manifest.release?.targets?.["macos-arm64"]
+    if (typeof version === "string" && /^[0-9A-Za-z.-]{1,128}$/.test(version)) {
+      status = { available: true, version, size: target?.size, sha256: target?.sha256 }
+    }
+  }
+  return uncached(request, 200, JSON.stringify(status), "application/json; charset=utf-8")
 }

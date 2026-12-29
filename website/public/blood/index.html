@@ -1,0 +1,1087 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blood Spaceman · Beta</title>
+  <meta name="description" content="Spaceman, rewritten in Blood. 11.9 MB app, 6.4 MB agent binary, 6.9 MB ZIP, 14.3 s cold build. Early beta for macOS 15+ on Apple silicon.">
+  <meta name="theme-color" content="#0a0a0b">
+  <meta property="og:title" content="Blood Spaceman · Beta">
+  <meta property="og:description" content="Spaceman, rewritten in Blood. 4.2× smaller app, 7.0× smaller agent binary, 3.1× smaller ZIP, 4.4× faster cold build. Early beta for Apple silicon.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Spaceman">
+  <meta property="og:url" content="https://anoma.ly/spaceman/blood/">
+  <meta property="og:image" content="https://anoma.ly/spaceman/blood/og.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Four pairs of glass vials comparing Rust Spaceman 0.3.11 with Blood Spaceman">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://anoma.ly/spaceman/blood/og.png">
+  <link rel="canonical" href="https://anoma.ly/spaceman/blood/">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      --bg: #0a0a0b;
+      --surface: #111113;
+      --line: rgba(255, 255, 255, 0.08);
+      --line-strong: rgba(255, 255, 255, 0.15);
+      --ink: #f4f4f5;
+      --ink-2: #a1a1aa;
+      --ink-3: #71717a;
+      --accent: #e5394b;
+      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      color-scheme: dark;
+    }
+
+    body {
+      margin: 0;
+      padding: 0 24px;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    /* wins over display rules, and covers inline SVG */
+    [hidden] { display: none !important; }
+
+    .wrap {
+      max-width: 740px;
+      margin: 0 auto;
+      padding: 36px 0 60px;
+    }
+
+    /* Header */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 48px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 14px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand svg { width: 18px; height: 18px; flex: none; }
+
+    .tag {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink-2);
+      border: 1px solid var(--line-strong);
+      border-radius: 999px;
+      padding: 2px 8px;
+      line-height: 1.35;
+    }
+
+    .nav-link {
+      font-size: 13.5px;
+      color: var(--ink-2);
+      transition: color 120ms ease;
+    }
+
+    .nav-link:hover { color: var(--ink); }
+
+    /* Hero */
+    .hero { padding-bottom: 40px; }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: clamp(34px, 6vw, 46px);
+      font-weight: 650;
+      line-height: 1.06;
+      letter-spacing: -0.035em;
+    }
+
+    h1 .accent { color: var(--accent); }
+
+    .lede {
+      margin: 0 0 24px;
+      max-width: 560px;
+      font-size: 16px;
+      line-height: 1.55;
+      color: var(--ink-2);
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px 18px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      height: 42px;
+      padding: 0 18px;
+      border-radius: 10px;
+      background: var(--ink);
+      color: #0a0a0b;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      transition: opacity 120ms ease;
+    }
+
+    .btn:hover { opacity: 0.9; }
+    .btn:active { opacity: 0.82; }
+
+    .btn .icon { display: inline-flex; }
+
+    .btn .size {
+      font-weight: 500;
+      color: rgba(10, 10, 11, 0.58);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .meta {
+      font-size: 13px;
+      color: var(--ink-3);
+    }
+
+    .alt-downloads {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 10px;
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--ink-3);
+    }
+
+    .alt-downloads .sep { color: rgba(255, 255, 255, 0.16); }
+
+    .alt-downloads a,
+    .footer-links a {
+      color: var(--ink-2);
+      text-decoration: underline;
+      text-decoration-color: transparent;
+      text-underline-offset: 3px;
+      transition: color 120ms ease, text-decoration-color 120ms ease;
+    }
+
+    .alt-downloads a:hover,
+    .footer-links a:hover {
+      color: var(--ink);
+      text-decoration-color: var(--line-strong);
+    }
+
+    .cmd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 12px;
+      padding: 7px 8px 7px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      max-width: 100%;
+    }
+
+    .cmd code {
+      min-width: 0;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: none;
+      padding-right: 12px;
+      -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 20px), transparent);
+      mask-image: linear-gradient(90deg, #000 calc(100% - 20px), transparent);
+    }
+
+    .cmd code::-webkit-scrollbar { display: none; }
+
+    .cmd button {
+      flex: none;
+      appearance: none;
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      background: transparent;
+      color: var(--ink-2);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 3px 8px;
+      cursor: pointer;
+      transition: color 120ms ease, border-color 120ms ease;
+    }
+
+    .cmd button:hover {
+      color: var(--ink);
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+
+    .platforms {
+      margin-bottom: 32px;
+    }
+
+    .platform-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .platform-list li {
+      display: grid;
+      grid-template-columns: 156px minmax(0, 1fr);
+      gap: 4px 16px;
+      padding: 10px 0;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--ink-2);
+    }
+
+    .platform-list li > * { min-width: 0; }
+    .platform-list li:last-child { padding-bottom: 2px; }
+
+    .platform-name {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .platform-name small {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 400;
+      color: var(--ink-3);
+    }
+
+    .platform-list code.inline {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink);
+      background: rgba(255, 255, 255, 0.05);
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+
+    .platform-list .cmd {
+      margin-top: 8px;
+      background: var(--bg);
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 10px;
+      font-size: 12px;
+    }
+
+    .footer-links .sep { color: rgba(255, 255, 255, 0.16); }
+
+    /* Before / after glass vials */
+    .rack {
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--surface);
+      padding: 20px 20px 18px;
+      margin-bottom: 36px;
+    }
+
+    .rack-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .legend {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: inline-block;
+    }
+
+    .dot.before { background: rgba(176, 185, 198, 0.48); }
+    .dot.after { background: var(--accent); }
+
+    .vials-stage {
+      position: relative;
+    }
+
+    .vials-canvas {
+      display: none;
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .vials-fallback {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .vials {
+      position: relative;
+      z-index: 1;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    /* Seamless 3D WebGL2 studio stage (activated only after first frame renders) */
+    .rack.has-webgl {
+      background: #0b0b0d;
+      overflow: hidden;
+      padding-bottom: 20px;
+    }
+
+    .rack.has-webgl .rack-head {
+      position: relative;
+      z-index: 2;
+      margin-bottom: 4px;
+    }
+
+    .rack.has-webgl .vials-stage {
+      margin: 0 -20px -10px;
+      padding: 14px 20px 10px;
+      touch-action: pan-y;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .rack.has-webgl .vials-canvas { display: block; }
+    .rack.has-webgl .vials-fallback { display: none; }
+
+    .rack.has-webgl .vials { gap: 16px; }
+
+    .rack.has-webgl .specimen {
+      background: transparent;
+      border-color: transparent;
+      padding: 4px 0 2px;
+    }
+
+    .rack.has-webgl .pair {
+      gap: 10px;
+      margin-bottom: 10px;
+      padding-top: 0;
+    }
+
+    .rack.has-webgl .tube-col {
+      width: 58px;
+      gap: 12px;
+    }
+
+    .rack.has-webgl .tube-slot {
+      width: 54px;
+      height: 202px;
+    }
+
+    .rack.has-webgl .tube-num,
+    .rack.has-webgl .spec-label,
+    .rack.has-webgl .spec-delta {
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .specimen {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      padding: 14px 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.018);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    .pair {
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 14px;
+      padding-top: 4px;
+    }
+
+    .tube-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tube {
+      position: relative;
+      width: 28px;
+      height: 112px;
+      border-radius: 4px 4px 14px 14px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: linear-gradient(90deg, rgba(255,255,255,0.05) 0%, rgba(255,255,255,0.01) 45%, rgba(255,255,255,0.04) 100%);
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35), 0 6px 14px rgba(0, 0, 0, 0.35);
+      overflow: hidden;
+    }
+
+    /* Subtle glass stopper / lip */
+    .tube-cap {
+      width: 32px;
+      height: 5px;
+      margin-bottom: -5px;
+      border-radius: 2px;
+      background: linear-gradient(180deg, rgba(255,255,255,0.28), rgba(255,255,255,0.10));
+      border: 1px solid rgba(255,255,255,0.18);
+      position: relative;
+      z-index: 3;
+    }
+
+    /* Graduation ticks */
+    .tube::before {
+      content: "";
+      position: absolute;
+      inset: 14px 0 14px auto;
+      width: 6px;
+      z-index: 2;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(255, 255, 255, 0.22) 0 1px,
+        transparent 1px 16px
+      );
+      pointer-events: none;
+    }
+
+    /* Vertical specular highlight */
+    .tube::after {
+      content: "";
+      position: absolute;
+      top: 4px;
+      bottom: 8px;
+      left: 4px;
+      width: 3px;
+      border-radius: 999px;
+      z-index: 2;
+      background: linear-gradient(180deg, rgba(255,255,255,0.22), rgba(255,255,255,0.05));
+      pointer-events: none;
+    }
+
+    /* Inner chamber so 100% stops cleanly below the stopper */
+    .chamber {
+      position: absolute;
+      left: 1px;
+      right: 1px;
+      bottom: 1px;
+      top: 12px;
+      border-radius: 0 0 12px 12px;
+      overflow: hidden;
+    }
+
+    .fill {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: var(--h, 100%);
+      border-radius: 0 0 12px 12px;
+    }
+
+    .fill.before {
+      background: linear-gradient(180deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.13) 100%);
+      border-top: 1px solid rgba(255, 255, 255, 0.36);
+    }
+
+    .fill.after {
+      background: linear-gradient(180deg, #ff4d5e 0%, #c81d32 55%, #7f0d1c 100%);
+      border-top: 1.5px solid #ff9aa4;
+      box-shadow: 0 -2px 10px rgba(229, 57, 75, 0.45);
+      animation: drain 900ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    @keyframes drain {
+      from { height: 100%; }
+      to { height: var(--h); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .fill.after { animation: none; }
+    }
+
+    .tube-num {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-3);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .tube-num.now { color: var(--ink); font-weight: 600; }
+
+    .spec-label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
+      line-height: 1.25;
+      margin-bottom: 2px;
+    }
+
+    .spec-delta {
+      font-size: 12px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .spec-delta strong {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* Section headings */
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .sec-note {
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    /* Comparison table */
+    .table-wrap {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface);
+      overflow: hidden;
+      margin-bottom: 28px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+
+    thead th {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink-3);
+      text-align: right;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+
+    thead th:first-child { text-align: left; }
+
+    tbody tr { border-bottom: 1px solid var(--line); }
+    tbody tr:last-child { border-bottom: 0; }
+
+    tbody tr.group td {
+      padding: 11px 16px 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      background: rgba(255, 255, 255, 0.015);
+    }
+
+    tbody td {
+      padding: 9px 16px;
+      font-size: 13.5px;
+      text-align: right;
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    tbody td:first-child {
+      text-align: left;
+      color: var(--ink);
+      white-space: normal;
+    }
+
+    td.rust { color: var(--ink-3); }
+    td.blood { color: var(--ink); font-weight: 600; }
+
+    td.bar-cell {
+      width: 120px;
+      padding-left: 6px;
+      padding-right: 6px;
+    }
+
+    .bar {
+      height: 5px;
+      width: 100%;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+
+    .bar > i {
+      display: block;
+      height: 100%;
+      width: var(--share, 20%);
+      min-width: 3px;
+      border-radius: 999px;
+      background: var(--accent);
+    }
+
+    td.delta {
+      width: 72px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-2);
+    }
+
+    /* Two-column lower section */
+    .cols {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface);
+      padding: 16px 18px;
+    }
+
+    .card h2 { margin-bottom: 3px; }
+    .card .sub {
+      font-size: 12px;
+      color: var(--ink-3);
+      margin: 0 0 10px;
+    }
+
+    .kv, .notes {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .kv li {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      padding: 6px 0;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kv li span:first-child { color: var(--ink-2); }
+    .kv li b { font-weight: 600; color: var(--ink); }
+    .kv li small { color: var(--ink-3); font-weight: 400; margin-left: 5px; font-size: 11.5px; }
+
+    .notes li {
+      padding: 7.5px 0;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      line-height: 1.48;
+      color: var(--ink-2);
+    }
+
+    .notes code,
+    .footnotes code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+    }
+
+    .notes a {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--line-strong);
+      text-underline-offset: 3px;
+    }
+
+    .notes a:hover { text-decoration-color: var(--ink); }
+
+    /* Footnotes & footer */
+    .footnotes {
+      border-top: 1px solid var(--line);
+      padding-top: 16px;
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--ink-3);
+    }
+
+    .footnotes p { margin: 0 0 6px; }
+    .footnotes p:last-child { margin-bottom: 0; }
+
+    footer {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px 16px;
+      margin-top: 24px;
+      font-size: 12.5px;
+      color: var(--ink-3);
+    }
+
+    footer a:hover { color: var(--ink-2); }
+
+    @media (max-width: 640px) {
+      body { padding: 0 16px; }
+      .wrap { padding: 24px 0 44px; }
+      header { flex-wrap: wrap; gap: 8px 16px; padding-bottom: 32px; }
+      .brand, .nav-link, .legend { white-space: nowrap; }
+      .rack { padding: 16px 14px 14px; }
+      .rack-head { flex-wrap: wrap; gap: 4px 12px; }
+      .vials { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .rack.has-webgl .vials-stage { margin: 0 -14px -8px; padding: 10px 14px 8px; }
+      .rack.has-webgl .vials { gap: 22px 12px; }
+      .rack.has-webgl .pair { gap: 8px; margin-bottom: 8px; }
+      .rack.has-webgl .tube-col { width: 54px; gap: 10px; }
+      .rack.has-webgl .tube-slot { width: 46px; height: 172px; }
+      .cols { grid-template-columns: minmax(0, 1fr); }
+      .platform-list li { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+      .platform-name small { display: inline; margin-left: 6px; }
+      td.bar-cell, th.bar-cell { display: none; }
+      thead th, tbody td { padding-left: 12px; padding-right: 12px; font-size: 12.5px; }
+      td.delta { width: auto; font-size: 11.5px; }
+      .sec-head { flex-direction: column; gap: 2px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 24 24" fill="#e5394b" aria-hidden="true">
+          <rect x="2" y="4.5" width="11.6" height="15" rx="2.4"/>
+          <rect x="14.4" y="4.5" width="7.6" height="7.1" rx="1.9"/>
+          <rect x="14.4" y="12.4" width="7.6" height="7.1" rx="1.9"/>
+        </svg>
+        <span>Blood Spaceman</span>
+        <span class="tag" data-release-tag>beta</span>
+      </div>
+      <a class="nav-link" href="https://anoma.ly/spaceman/">Classic Spaceman &nearr;</a>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>Spaceman, rewritten in <span class="accent">Blood.</span></h1>
+        <p class="lede">
+          Same macOS tiling window manager, a fraction of the size. Every window side by side.
+          Early beta for Apple silicon.
+        </p>
+        <div class="actions">
+          <a class="btn" data-dl-primary href="https://github.com/anomalyco/spaceman/tree/blood">
+            <svg data-beta="pending" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+            </svg>
+            <span data-beta="live" class="icon" hidden><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.5v7.8m0 0L4.8 7.1M8 10.3l3.2-3.2M3 13h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg></span>
+            <span data-dl-label>View on GitHub</span>
+            <span class="size" data-dl-size data-beta="live" hidden></span>
+          </a>
+          <span class="meta" data-dl-meta>First signed beta pending &middot; macOS 15+ &middot; Apple silicon</span>
+        </div>
+        <nav class="alt-downloads" aria-label="Other ways to get Spaceman">
+          <a href="#install">Build from source</a>
+          <span class="sep" aria-hidden="true">&middot;</span>
+          <a href="https://github.com/anomalyco/spaceman/tree/blood">blood branch</a>
+          <span class="sep" aria-hidden="true">&middot;</span>
+          <a href="https://anoma.ly/spaceman/">Classic Spaceman 0.3.11</a>
+          <span class="sep" aria-hidden="true" data-beta="live" data-beta-sha hidden>&middot;</span>
+          <a data-beta="live" data-beta-sha data-beta-link="sha256" hidden>SHA-256</a>
+        </nav>
+      </section>
+
+      <section class="rack" aria-label="Before and after comparison">
+        <div class="rack-head">
+          <h2>Before &amp; after</h2>
+          <div class="legend">
+            <span><i class="dot before"></i>Rust Spaceman 0.3.11</span>
+            <span><i class="dot after"></i>Blood Spaceman</span>
+          </div>
+        </div>
+        <div class="vials-stage">
+          <canvas class="vials-canvas" aria-hidden="true"></canvas>
+          <div class="vials">
+            <div class="specimen">
+              <div class="pair">
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill before" style="--h: 100%"></div></div></div></div></div>
+                  <span class="tube-num" data-n="bundle.rust">50.3&nbsp;MB</span>
+                </div>
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill after" style="--h: 23.7%"></div></div></div></div></div>
+                  <span class="tube-num now" data-n="bundle.blood">11.9&nbsp;MB</span>
+                </div>
+              </div>
+              <div class="spec-label">App bundle</div>
+              <div class="spec-delta"><strong data-n="bundle.x">4.2&times;</strong> smaller</div>
+            </div>
+
+            <div class="specimen">
+              <div class="pair">
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill before" style="--h: 100%"></div></div></div></div></div>
+                  <span class="tube-num" data-n="binary.rust">44.8&nbsp;MB</span>
+                </div>
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill after" style="--h: 14.3%; animation-delay: 70ms"></div></div></div></div></div>
+                  <span class="tube-num now" data-n="binary.blood">6.4&nbsp;MB</span>
+                </div>
+              </div>
+              <div class="spec-label">Agent binary</div>
+              <div class="spec-delta"><strong data-n="binary.x">7.0&times;</strong> smaller</div>
+            </div>
+
+            <div class="specimen">
+              <div class="pair">
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill before" style="--h: 100%"></div></div></div></div></div>
+                  <span class="tube-num" data-n="zip.rust">21.6&nbsp;MB</span>
+                </div>
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill after" style="--h: 31.9%; animation-delay: 140ms"></div></div></div></div></div>
+                  <span class="tube-num now" data-n="zip.blood">6.9&nbsp;MB</span>
+                </div>
+              </div>
+              <div class="spec-label">Download ZIP</div>
+              <div class="spec-delta"><strong data-n="zip.x">3.1&times;</strong> smaller</div>
+            </div>
+
+            <div class="specimen">
+              <div class="pair">
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill before" style="--h: 100%"></div></div></div></div></div>
+                  <span class="tube-num" data-n="build.rust">63.1&nbsp;s</span>
+                </div>
+                <div class="tube-col">
+                  <div class="tube-slot"><div class="vials-fallback"><div class="tube-cap"></div><div class="tube"><div class="chamber"><div class="fill after" style="--h: 22.7%; animation-delay: 210ms"></div></div></div></div></div>
+                  <span class="tube-num now" data-n="build.blood">14.3&nbsp;s</span>
+                </div>
+              </div>
+              <div class="spec-label">Cold build</div>
+              <div class="spec-delta"><strong data-n="build.x">4.4&times;</strong> faster</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="bench-title">
+        <div class="sec-head">
+          <h2 id="bench-title">All numbers</h2>
+          <span class="sec-note">macOS &middot; vs. Rust Spaceman 0.3.11</span>
+        </div>
+        <div class="table-wrap">
+          <table id="ledger">
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>Rust</th>
+                <th>Blood</th>
+                <th class="bar-cell" aria-hidden="true"></th>
+                <th>Change</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="group"><td colspan="5">Size &amp; linking</td></tr>
+              <tr style="--share: 23.7%">
+                <td>App bundle</td>
+                <td class="rust" data-n="bundle.rust">50.3&nbsp;MB</td>
+                <td class="blood" data-n="bundle.blood">11.9&nbsp;MB</td>
+                <td class="bar-cell"><div class="bar"><i></i></div></td>
+                <td class="delta" data-n="bundle.x">4.2&times;</td>
+              </tr>
+              <tr style="--share: 14.3%">
+                <td>Agent binary</td>
+                <td class="rust" data-n="binary.rust">44.8&nbsp;MB</td>
+                <td class="blood" data-n="binary.blood">6.4&nbsp;MB</td>
+                <td class="bar-cell"><div class="bar"><i></i></div></td>
+                <td class="delta" data-n="binary.x">7.0&times;</td>
+              </tr>
+              <tr style="--share: 31.9%">
+                <td>Download ZIP</td>
+                <td class="rust" data-n="zip.rust">21.6&nbsp;MB</td>
+                <td class="blood" data-n="zip.blood">6.9&nbsp;MB</td>
+                <td class="bar-cell"><div class="bar"><i></i></div></td>
+                <td class="delta" data-n="zip.x">3.1&times;</td>
+              </tr>
+              <tr style="--share: 96.5%">
+                <td>CLI binary</td>
+                <td class="rust" data-n="cli.rust">3.17&nbsp;MB</td>
+                <td class="blood" data-n="cli.blood">3.06&nbsp;MB</td>
+                <td class="bar-cell"><div class="bar"><i></i></div></td>
+                <td class="delta" data-n="cli.x">1.0&times;</td>
+              </tr>
+              <tr style="--share: 62.5%">
+                <td>Linked system libraries</td>
+                <td class="rust" data-n="libs.rust">24</td>
+                <td class="blood" data-n="libs.blood">15</td>
+                <td class="bar-cell"><div class="bar"><i></i></div></td>
+                <td class="delta" data-n="libs.x">1.6&times;</td>
+              </tr>
+
+              <tr class="group"><td colspan="5">Dependencies &amp; build</td></tr>
+              <tr style="--share: 1.2%">
+                <td>Locked external packages</td>
+                <td class="rust" data-n="deps.rust">509</td>
+                <td class="blood" data-n="deps.blood">6</td>
+                <td class="bar-cell"><div class="bar"><i></i></div></td>
+                <td class="delta" data-n="deps.x">84.8&times;</td>
+              </tr>
+              <tr style="--share: 22.7%">
+                <td>Cold release build, both binaries</td>
+                <td class="rust" data-n="build.rust">63.1&nbsp;s</td>
+                <td class="blood" data-n="build.blood">14.3&nbsp;s</td>
+                <td class="bar-cell"><div class="bar"><i></i></div></td>
+                <td class="delta" data-n="build.x">4.4&times;</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="cols">
+        <div class="card">
+          <h2>Parity &amp; safety</h2>
+          <p class="sub">Against Rust oracle 611e2519 + fixes through #1037</p>
+          <ul class="kv">
+            <li><span>Workspace tests</span><b><span data-n="checks.tests">2,311</span><small>macOS &amp; Linux</small></b></li>
+            <li><span>CLI parity</span><b><span data-n="checks.cli">200 / 200</span><small><span data-n="checks.cli-exact">197</span> byte-exact</small></b></li>
+            <li><span>Replay parity</span><b><span data-n="checks.replay">120 / 120</span><small>incl. 100-seed fuzz</small></b></li>
+            <li><span>FFI &amp; unsafe</span><b><span data-n="checks.ffi">1 of 10</span><small>macOS layer only</small></b></li>
+            <li><span>Lint &amp; canon</span><b data-n="checks.lint">0 findings</b></li>
+            <li><span>Telemetry</span><b>None</b></li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h2>Good to know</h2>
+          <p class="sub">Early beta &middot; macOS 15+</p>
+          <ul class="notes">
+            <li>Shares <code>config.toml</code> and the Application Support folder with classic Spaceman.</li>
+            <li>Saves every window's position before parking it off-screen, and restores windows on pause, quit, or update. Quit other window managers first.</li>
+            <li>Not in this beta yet: Cmd+Tab Desk Switcher, interactive swipe scrub, focus border and dim, Ghost Slots, the setup tour, and in-app channel switching.</li>
+            <li>Switch back to <a href="https://anoma.ly/spaceman/">Spaceman 0.3.11</a> anytime. It runs on macOS 14+; Blood Spaceman needs macOS 15+ and Apple silicon.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="card platforms" id="install" aria-labelledby="install-title">
+        <h2 id="install-title" style="margin-bottom: 10px">Install</h2>
+        <ul class="platform-list">
+          <li>
+            <div class="platform-name">Signed beta<small>macOS 15+, Apple silicon</small></div>
+            <div data-beta="pending">
+              The first signed, notarized beta build is queued on the release channel. Once published,
+              this page links straight to it, with in-app updates via Anomaly's release service.
+            </div>
+            <div data-beta="live" hidden>
+              v<span data-release-tag></span> &middot; Signed &amp; notarized, with auto-updates.
+              It installs as <code class="inline">Spaceman.app</code>, so quit classic Spaceman and move it to the Trash first.
+              <div class="cmd">
+                <code data-beta-install></code>
+                <button type="button" data-copy-cmd aria-label="Copy beta install command">Copy</button>
+              </div>
+            </div>
+          </li>
+          <li>
+            <div class="platform-name">Build from source<small>Xcode 26+, isolated dev app</small></div>
+            <div>
+              Builds <code class="inline">SpacemanDev.app</code> with its own <code class="inline">Spaceman-blood-dev</code> folder, so it never touches your live Spaceman state.
+              <div class="cmd">
+                <code>git clone -b blood https://github.com/anomalyco/spaceman.git &amp;&amp; cd spaceman &amp;&amp; scripts/install-toolchain.sh &amp;&amp; scripts/build-macos.sh --dev</code>
+                <button type="button" data-copy-cmd aria-label="Copy build from source command">Copy</button>
+              </div>
+            </div>
+          </li>
+        </ul>
+      </section>
+
+      <section class="footnotes" aria-label="Methodology">
+        <p>
+          Measured on Apple M4 Pro (14-core, 64 GB), December 2026, with rustc 1.100.0 and Blood 0.0.26. Sizes are decimal MB (1 MB = 1,000,000 bytes) on signed Apple silicon release builds. The Blood Spaceman ZIP is packed with <code>/usr/bin/zip -qry --symlinks</code> before notarization stapling.
+        </p>
+        <p>
+          Cold release builds compile both <code>spaceman</code> and <code>spaceman-agent</code> with dependencies pre-fetched, fresh build caches, and no compiler wrapper or incremental cache. Blood is the median of 3 interleaved runs; Rust 0.3.11 and dev are single runs.
+        </p>
+        <p>
+          Linked libraries are counted on the agent binary. Of Blood's 6 locked packages, 2 ship in the app (toml, semver), 2 are for dev tools (diff, regex), and 2 are test-only (verify, zip). A vendored release client with no FFI makes 7 external packages in all. Rust's count is Cargo.lock without its 2 workspace crates.
+        </p>
+        <p>
+          Spaceman 0.3.11 is the latest stable release and the conservative size baseline. The current Rust dev build (0.0.0-dev-448, 56b237b8) is larger but trims crates and build time: <span data-n="dev.bundle">71.2&nbsp;MB</span> bundle, <span data-n="dev.binary">65.6&nbsp;MB</span> agent binary, <span data-n="dev.zip">29.1&nbsp;MB</span> ZIP, <span data-n="dev.libs">29</span> linked libraries, <span data-n="dev.deps">171</span> external crates, and a <span data-n="dev.build">22.4&nbsp;s</span> cold release build.
+        </p>
+        <p>Parity counts are from Linux (macOS runs 199 / 199 CLI and 119 / 119 replay against unpatched 611e2519 because APFS rejects the non-UTF-8 filename case). Memory use is omitted until we have a controlled side-by-side benchmark, idle and active.</p>
+      </section>
+    </main>
+
+    <footer>
+      <span>Anomaly &middot; Blood Spaceman <span data-release-tag>beta</span></span>
+      <nav class="footer-links" aria-label="Footer links">
+        <a data-beta="live" data-beta-link="zip" hidden>Download</a>
+        <span class="sep" aria-hidden="true" data-beta="live" hidden>&middot;</span>
+        <a data-beta="live" data-beta-sha data-beta-link="sha256" hidden>SHA-256</a>
+        <span class="sep" aria-hidden="true" data-beta="live" data-beta-sha hidden>&middot;</span>
+        <a href="https://github.com/anomalyco/spaceman/tree/blood">GitHub (blood)</a>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <a href="#install">Build from source</a>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <a href="https://anoma.ly/spaceman/">Classic Spaceman</a>
+      </nav>
+    </footer>
+  </div>
+
+  <script type="module">
+    import { bindDownloads, bindNumbers } from "./numbers.js"
+    import { initVials } from "./vials.js"
+    bindNumbers()
+    bindDownloads()
+    initVials()
+  </script>
+</body>
+</html>
