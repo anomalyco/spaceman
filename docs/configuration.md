@@ -356,6 +356,10 @@ entries by exact `AXDocument` path, exact or fuzzy normalized title, frame withi
 8 px, and finally creation order. Apps that reopen windows at Spaceman's 1-pixel corner parking spot
 have those windows cascaded back onto the display first so recall and tiling can adopt them.
 
+Placements are not recorded while tiling is paused. If Spaceman starts (after an update, for example)
+with open windows that already fill the display as tiles, and the workspace has no saved layout of two
+or more tiles, those windows stay where they are instead of returning to older remembered tiles.
+
 ## Display Assignments and Launch on Switch
 
 By default, workspaces `1`–`5` use `main` and `6`–`10` use `secondary`. Setting

@@ -6,6 +6,7 @@ use super::{Child, LayoutTree, MIN_TILE_EXTENT, Node};
 
 mod dwindle_close_open;
 mod dwindle_nested_manual_axis;
+mod on_screen;
 mod recall;
 
 #[test]
