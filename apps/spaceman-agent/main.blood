@@ -214,6 +214,7 @@ priv fn pump_main_loop(
     worker_ready: std.sync.Shared<std.sync.Atomic<bool>>,
     control_ready: std.sync.Shared<std.sync.Atomic<bool>>,
     move initial_target: Option<spaceman.DeepLink.Target>,
+    initial_step: Option<spaceman.OnboardingStep>,
 ) -> spaceman.runtime.TickOutcome needs {
     spaceman.runtime.LoopHost,
     spaceman.InputPort,
@@ -228,6 +229,19 @@ priv fn pump_main_loop(
     if !trusted {
         let paused = spaceman.runtime.LoopHost.permission_paused_status()
         spaceman.runtime.LoopHost.set_status_text(paused)
+    }
+    if initial_step is .Some(step) {
+        let trust: spaceman.AccessibilityTrust = if trusted { .Trusted } else { .Untrusted }
+        match try open_onboarding_launch(main_state, paths, step, trust) {
+            .Ok(()) => {}
+            .Err(error) => {
+                spaceman.runtime.LoopHost.set_status_text(
+                    "Could not open Setup: ${error.message}",
+                )
+                push_host_action(main_state, .Ui { action: .SkipSetup })
+            }
+        }
+    } else if !trusted {
         match try spaceman.runtime.LoopHost.open_settings() {
             .Ok(()) => {}
             .Err(error) => spaceman.runtime.LoopHost.set_status_text(
@@ -245,6 +259,7 @@ priv fn pump_main_loop(
     let event_poll_failure_logged = false
     let displays_asleep_cached = false
     let last_sleep_probe: Option<std.time.Instant> = .None
+    let last_practicing = false
 
     loop {
         let summary = match try spaceman.macos.Host.poll_events() {
@@ -297,6 +312,11 @@ priv fn pump_main_loop(
         // AppLoop.tick() consumes any queued HostProbe so a newly saved shortcut table is deferred
         // and installed in a single Carbon swap on release.
         let input_sync = take_settings_input_sync(main_state)
+        let practicing_now = is_onboarding_practicing(main_state)
+        let practicing_dirty = practicing_now != last_practicing
+        last_practicing = practicing_now
+        let hold_active = input_sync.recording_active || practicing_now
+        let hold_dirty = input_sync.recording_dirty || practicing_dirty
         // Only drop cached sleep/lock pacing when waking out of it; while awake, keep the 1 s probe
         // cadence so normal events never poll CoreGraphics. On a host event with displays already
         // awake (e.g. screenIsUnlocked or ScreensDidWake), keep one probe interval of grace at
@@ -308,8 +328,8 @@ priv fn pump_main_loop(
                 || stop_queued
                 || worker_woke
                 || control_woke
-                || input_sync.recording_dirty
-                || input_sync.recording_active)
+                || hold_dirty
+                || hold_active)
         {
             displays_asleep_cached = false
             last_sleep_probe = if summary.has_events && !spaceman.macos.Platform.displays_asleep() {
@@ -318,10 +338,10 @@ priv fn pump_main_loop(
                 .None
             }
         }
-        if input_sync.recording_active {
+        if hold_active {
             agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {
-                recording: true
-                practicing: false
+                recording: input_sync.recording_active
+                practicing: practicing_now
             })
         }
 
@@ -346,7 +366,7 @@ priv fn pump_main_loop(
             || summary.needs_tick
             || stop_queued
             || has_pending_host_probes(main_state)
-            || input_sync.recording_dirty
+            || hold_dirty
             || control_woke
             || updater_changed
             || spaceman.duration_ge(elapsed, interval)
@@ -359,7 +379,7 @@ priv fn pump_main_loop(
             }
         }
 
-        if input_sync.recording_dirty && !input_sync.recording_active {
+        if hold_dirty && !hold_active {
             agent.hold_hotkeys(spaceman.InputSupervisor.HoldRequest {
                 recording: false
                 practicing: false
@@ -367,8 +387,15 @@ priv fn pump_main_loop(
         }
 
         tick_settings_if_open(main_state, paths, now)
+        let onboarding_wait_ms = tick_onboarding_if_open(main_state, paths, now)
 
         let hud_wait_ms = tick_hud_flows(main_state)
+        let ui_wait_ms: Option<u64> = match (hud_wait_ms, onboarding_wait_ms) {
+            (.Some(hud_ms), .Some(tour_ms)) => .Some(std.num.min(hud_ms, tour_ms))
+            (.Some(hud_ms), .None) => .Some(hud_ms)
+            (.None, .Some(tour_ms)) => .Some(tour_ms)
+            (.None, .None) => .None
+        }
         let wake_pending = has_pending_host_actions(main_state)
             || (worker_ready.with { flag => flag.load(.Acquire) })
             || (control_ready.with { flag => flag.load(.Acquire) })
@@ -382,8 +409,8 @@ priv fn pump_main_loop(
             } else {
                 spaceman.runtime.TICK_INTERVAL_MS - since_tick
             }
-            let (chosen, hud_capped) = match hud_wait_ms {
-                .Some(hud_ms) if hud_ms < base => (hud_ms, true)
+            let (chosen, hud_capped) = match ui_wait_ms {
+                .Some(wait_ms) if wait_ms < base => (wait_ms, true)
                 .Some(_) | .None => (base, false)
             }
             let tolerance = if chosen == 0u64 || hud_capped {
@@ -415,8 +442,8 @@ priv fn pump_main_loop(
                         last_sleep_probe = .Some(after)
                     }
                     if displays_asleep_cached {
-                        match hud_wait_ms {
-                            .Some(hud_ms) if hud_ms < DISPLAY_SLEEP_TICK_MS => (hud_ms, 0u64)
+                        match ui_wait_ms {
+                            .Some(wait_ms) if wait_ms < DISPLAY_SLEEP_TICK_MS => (wait_ms, 0u64)
                             .Some(_) | .None => (
                                 DISPLAY_SLEEP_TICK_MS,
                                 DISPLAY_SLEEP_TOLERANCE_MS,
@@ -550,6 +577,8 @@ priv fn run_agent_with_log(
 
     let trusted = spaceman.macos.Platform.accessibility_trusted()
     let launch_status = read_login_status()
+    let initial_trust: spaceman.AccessibilityTrust = if trusted { .Trusted } else { .Untrusted }
+    let initial_step = spaceman.store.onboarding_launch_step_at(paths.support_dir, initial_trust)
     let paused_after_skip = spaceman.store.is_paused_after_skip_at(paths.support_dir)
 
     let initial_status = spaceman.macos.StatusItem.Snapshot.default()
@@ -687,9 +716,7 @@ priv fn run_agent_with_log(
         settings: move settings
         config_stamp
         trusted
-        // Setup Tour GUI is deferred; trusted fresh runs (including gauntlet) enter automatic
-        // tiling immediately.
-        setup_tour_open: false
+        setup_tour_open: initial_step.is_some()
         paused_after_skip
         launch_status: move launch_status
         build_version: build_version.clone()
@@ -793,11 +820,13 @@ priv fn run_agent_with_log(
                     worker_ready,
                     control_ready,
                     move initial_target,
+                    initial_step,
                 )
             }
             Updater.shutdown()
         }
 
+        close_onboarding_window_quiet(main_state)
         spaceman.macos.Host.events_stop()
         spaceman.macos.Host.clear_hotkeys()
         match try spaceman.macos.Host.set_key_tap(.Off) {

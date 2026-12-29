@@ -1,0 +1,1642 @@
+/// Setup tour (Onboarding) controller, snapshot projection, config-edit helpers, and live host
+/// wiring for `spaceman-agent`.
+///
+/// Mirrors the oracle `agent/src/onboarding.rs` orchestration over the pure
+/// `spaceman.OnboardingTour` state machine. The controller itself performs zero `Host` calls and
+/// never plays audio; `loop_host.blood` is the sole caller of `Host.play_onboarding_sound` when a
+/// live user completes a Try-it lesson.
+///
+/// Privacy invariant: never reads, logs, or encodes window titles or `AXDocument` values.
+namespace spaceman_agent
+
+/// Whether the passive Option key tap is currently active and able to deliver `OptionChord` events.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum OnboardingKeyTapState {
+    Inactive
+    Active
+}
+
+/// Live shortcut and rule context supplied to `OnboardingController` transitions.
+priv struct OnboardingContext {
+    priv shortcuts: spaceman.Shortcuts
+    priv named_workspaces: Vec<spaceman.WorkspaceId> = []
+    priv existing_app_wide_bundles: Vec<str> = []
+    priv key_tap: OnboardingKeyTapState = .Inactive
+}
+
+/// Display inputs supplied when projecting an `OnboardingWindow.Snapshot`.
+priv struct OnboardingSnapshotOptions {
+    priv appearance: spaceman.macos.SettingsWindow.Appearance = .System
+    priv reduce_motion: bool = false
+    priv permission_list_name: str = "Accessibility"
+    priv permission_waiting_hint: str = ""
+    priv shortcuts: spaceman.Shortcuts
+    priv named_workspaces: Vec<spaceman.WorkspaceId> = []
+}
+
+/// Which window `LoopHost.open_settings` brings forward.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum OpenSettingsTarget {
+    ActiveTour
+    Settings
+}
+
+/// Side effects produced by an `OnboardingController` transition for the live host to execute.
+@derive(Eq, Show)
+priv struct OnboardingOutcome {
+    priv ui_actions: Vec<spaceman.runtime.UiAction> = []
+    priv arrange_rules: Vec<spaceman.OnboardingRule> = []
+    priv config_edits: Vec<spaceman.config.Edit> = []
+    priv refresh_conflicts: bool = false
+    priv resolve_conflict: Option<spaceman.macos.OnboardingWindow.Conflict> = .None
+    priv listen_shortcuts: Option<spaceman.ToggleState> = .None
+    priv sound: spaceman.macos.OnboardingWindow.SoundCue = .None
+    priv close_window: bool = false
+    priv needs_push: bool = false
+    priv resync_shortcuts: bool = false
+    priv clear_cached_automatic: bool = false
+    priv log_messages: Vec<str> = []
+}
+
+/// Result returned to `loop_host.blood` after dispatching a live onboarding event.
+@derive(Copy, Eq, Show)
+priv struct OnboardingDispatch {
+    priv has_fast_action: bool = false
+    priv sound: spaceman.macos.OnboardingWindow.SoundCue = .None
+}
+
+/// Main-thread owner of the optional active `spaceman.OnboardingTour` and its window state.
+priv struct OnboardingController {
+    priv tour: Option<spaceman.OnboardingTour>
+    priv last_sent: Option<spaceman.macos.OnboardingWindow.Snapshot>
+    priv failure_logged: bool
+    priv undo_seq: u64
+    priv accessibility: bool
+    priv automatic: bool
+    priv login_status: spaceman.runtime.UiLaunchAtLogin
+    priv presses: [Option<spaceman.OnboardingDemo.KeyPress>; 4]
+}
+
+priv fn onboarding_empty_presses() -> [Option<spaceman.OnboardingDemo.KeyPress>; 4] {
+    [.None, .None, .None, .None]
+}
+
+priv fn onboarding_controller_empty() -> OnboardingController {
+    OnboardingController {
+        tour: .None
+        last_sent: .None
+        failure_logged: false
+        undo_seq: 0u64
+        accessibility: false
+        automatic: false
+        login_status: .Off
+        presses: onboarding_empty_presses()
+    }
+}
+
+priv fn onboarding_controller_new(
+    launch_status: std.Result<spaceman.runtime.LoginItemStatus, str>,
+    trust: spaceman.AccessibilityTrust,
+) -> OnboardingController {
+    OnboardingController {
+        tour: .None
+        last_sent: .None
+        failure_logged: false
+        undo_seq: 0u64
+        accessibility: trust is .Trusted
+        automatic: false
+        login_status: spaceman.runtime.UiLaunchAtLogin.from_result(launch_status)
+        presses: onboarding_empty_presses()
+    }
+}
+
+priv fn onboarding_controller_is_open(controller: OnboardingController) -> bool {
+    controller.tour.is_some()
+}
+
+priv fn onboarding_controller_has_first_run_tour(controller: OnboardingController) -> bool {
+    match controller.tour {
+        .Some(tour) => !tour.flow.is_manual()
+        .None => false
+    }
+}
+
+priv fn onboarding_open_settings_target(controller: OnboardingController) -> OpenSettingsTarget {
+    if onboarding_controller_is_open(controller) {
+        .ActiveTour
+    } else {
+        .Settings
+    }
+}
+
+priv fn onboarding_controller_is_in_try_it(controller: OnboardingController) -> bool {
+    match controller.tour {
+        .Some(tour) => tour.flow.step() is .TryIt
+        .None => false
+    }
+}
+
+priv fn onboarding_controller_next_deadline(
+    controller: OnboardingController,
+) -> Option<std.time.Instant> {
+    match controller.tour {
+        .Some(tour) => tour.next_deadline()
+        .None => .None
+    }
+}
+
+priv fn OnboardingController.setup_state(
+    controller: OnboardingController,
+) -> spaceman.OnboardingSetupState {
+    let launch_at_login = match controller.login_status {
+        .On | .NeedsApproval => true
+        .Off | .Failed => false
+    }
+    spaceman.OnboardingSetupState {
+        accessibility: controller.accessibility
+        launch_at_login
+        tiling: controller.automatic
+    }
+}
+
+priv fn OnboardingController.set_launch_at_login(
+    mut controller: OnboardingController,
+    mut outcome: OnboardingOutcome,
+    toggle: spaceman.ToggleState,
+) {
+    if toggle.is_on() {
+        controller.login_status = match controller.login_status {
+            .NeedsApproval => .NeedsApproval
+            .Off | .On | .Failed => .On
+        }
+    } else {
+        controller.login_status = .Off
+    }
+    outcome.ui_actions.push(.SetLaunchAtLogin { state: toggle })
+}
+
+priv fn onboarding_persist_step(
+    support_dir: str,
+    step: spaceman.OnboardingStep,
+    mut outcome: OnboardingOutcome,
+) needs { std.sys.Fs } {
+    if spaceman.store.is_onboarding_complete_at(support_dir) {
+        return
+    }
+    match try spaceman.store.write_onboarding_step_at(support_dir, step) {
+        .Ok(()) => {}
+        .Err(error) => outcome.log_messages.push(
+            "could not record onboarding step: ${error.to_str()}",
+        )
+    }
+}
+
+priv fn onboarding_persist_completion(
+    support_dir: str,
+    mut outcome: OnboardingOutcome,
+) needs { std.sys.Fs } {
+    match try spaceman.store.mark_onboarding_complete_at(support_dir) {
+        .Ok(()) => {}
+        .Err(error) => outcome.log_messages.push(
+            "could not record onboarding completion: ${error.to_str()}",
+        )
+    }
+}
+
+priv fn onboarding_persist_paused_after_skip(
+    support_dir: str,
+    mut outcome: OnboardingOutcome,
+) needs { std.sys.Fs } {
+    match try spaceman.store.record_paused_after_skip_at(support_dir) {
+        .Ok(()) => {}
+        .Err(error) => outcome.log_messages.push(
+            "could not record paused-after-skip marker: ${error.to_str()}",
+        )
+    }
+}
+
+priv fn onboarding_record_step_sync(
+    mut tour: spaceman.OnboardingTour,
+    chords: [Option<spaceman.Chord>; 4],
+    mut outcome: OnboardingOutcome,
+) {
+    let .Some(sync) = tour.sync_step(chords) else {
+        return
+    }
+    if sync.refresh_conflicts {
+        outcome.refresh_conflicts = true
+    }
+    if sync.request_inventory {
+        outcome.ui_actions.push(.PlanSetup)
+    }
+    outcome.listen_shortcuts = .Some(if sync.listen_shortcuts { .On } else { .Off })
+    outcome.needs_push = true
+}
+
+priv fn OnboardingController.install_tour(
+    mut controller: OnboardingController,
+    move tour: spaceman.OnboardingTour,
+    context: OnboardingContext,
+) -> OnboardingOutcome {
+    let outcome = OnboardingOutcome { needs_push: true }
+    let chords = spaceman.OnboardingDemo.chords(
+        context.shortcuts,
+        context.named_workspaces.view_of(),
+    )
+    onboarding_record_step_sync(mut tour, chords, mut outcome)
+    controller.tour = .Some(move tour)
+    controller.last_sent = .None
+    controller.failure_logged = false
+    controller.presses = onboarding_empty_presses()
+    outcome
+}
+
+priv fn onboarding_controller_open_launch(
+    mut controller: OnboardingController,
+    step: spaceman.OnboardingStep,
+    trust: spaceman.AccessibilityTrust,
+    context: OnboardingContext,
+) -> OnboardingOutcome {
+    controller.accessibility = trust is .Trusted
+    let status = controller.setup_state()
+    let tour = spaceman.OnboardingTour.from_launch(step, status)
+    controller.install_tour(move tour, context)
+}
+
+priv fn onboarding_controller_open_manual(
+    mut controller: OnboardingController,
+    context: OnboardingContext,
+) -> OnboardingOutcome {
+    // Reuse an active first-run (or resumed-arrange) tour so its state and startup hold stay
+    // intact instead of being replaced by a manual tour that never resolves the hold.
+    if onboarding_controller_has_first_run_tour(controller) {
+        return OnboardingOutcome { needs_push: true }
+    }
+    let status = controller.setup_state()
+    let tour = spaceman.OnboardingTour.manual(status)
+    controller.install_tour(move tour, context)
+}
+
+priv fn onboarding_controller_open_arrange(
+    mut controller: OnboardingController,
+    trust: spaceman.AccessibilityTrust,
+    context: OnboardingContext,
+) -> OnboardingOutcome {
+    controller.accessibility = trust is .Trusted
+    if onboarding_controller_has_first_run_tour(controller) {
+        return OnboardingOutcome { needs_push: true }
+    }
+    let status = controller.setup_state()
+    let tour = spaceman.OnboardingTour.resume_arrange(status)
+    controller.install_tour(move tour, context)
+}
+
+priv fn OnboardingController.reset_closed(mut controller: OnboardingController) {
+    controller.tour = .None
+    controller.last_sent = .None
+    controller.presses = onboarding_empty_presses()
+}
+
+/// Clamps strictly pre-Undo `automatic = true` snapshots until `undo_ack >= expected` arrives, and
+/// records the latest agent status for subsequent onboarding polls and snapshots.
+priv fn onboarding_controller_filter_agent_snapshot(
+    mut controller: OnboardingController,
+    mut snapshot: spaceman.runtime.UiAgentSnapshot,
+) {
+    if controller.tour.take() is .Some(tour) {
+        let auto_toggle: spaceman.ToggleState = if snapshot.automatic { .On } else { .Off }
+        snapshot.automatic = tour.filter_snapshot_automatic(snapshot.undo_ack, auto_toggle)
+        controller.tour = .Some(move tour)
+    }
+    controller.accessibility = snapshot.accessibility
+    controller.automatic = snapshot.automatic
+    controller.login_status = snapshot.launch_at_login.clone()
+}
+
+priv fn onboarding_controller_note_inventory(
+    mut controller: OnboardingController,
+    move inventory: spaceman.OnboardingPlan.Inventory,
+) -> bool {
+    let .Some(tour) = controller.tour.take() else {
+        return false
+    }
+    tour.board.set_inventory(move inventory)
+    controller.tour = .Some(move tour)
+    true
+}
+
+priv fn OnboardingController.set_conflicts(
+    mut controller: OnboardingController,
+    move conflicts: Vec<spaceman.OnboardingConflict>,
+) -> bool {
+    let .Some(tour) = controller.tour.take() else {
+        return false
+    }
+    let changed = tour.conflicts != conflicts
+    tour.conflicts = move conflicts
+    controller.tour = .Some(move tour)
+    changed
+}
+
+priv fn onboarding_controller_note_conflict_refresh(
+    mut controller: OnboardingController,
+    target_key: str,
+    move refreshed: Vec<spaceman.OnboardingConflict>,
+    now: std.time.Instant,
+) -> bool {
+    let .Some(tour) = controller.tour.take() else {
+        return false
+    }
+    let still_present = tour.note_conflict_refresh(target_key, move refreshed, now)
+    controller.tour = .Some(move tour)
+    still_present
+}
+
+priv fn onboarding_controller_sync_shortcuts(
+    mut controller: OnboardingController,
+    chords: [Option<spaceman.Chord>; 4],
+    presses: [Option<spaceman.OnboardingDemo.KeyPress>; 4],
+) -> bool {
+    controller.presses = presses
+    let .Some(tour) = controller.tour.take() else {
+        return false
+    }
+    let changed = if tour.flow.step() is .TryIt {
+        tour.play.sync_chords(chords)
+    } else {
+        false
+    }
+    controller.tour = .Some(move tour)
+    changed
+}
+
+priv fn OnboardingController.apply_effect(
+    mut controller: OnboardingController,
+    move tour: spaceman.OnboardingTour,
+    step_before: spaceman.OnboardingStep,
+    effect: spaceman.OnboardingFlow.Effect,
+    support_dir: str,
+    context: OnboardingContext,
+    chords: [Option<spaceman.Chord>; 4],
+    now: std.time.Instant,
+    mut outcome: OnboardingOutcome,
+) needs { std.sys.Fs } {
+    match effect {
+        .None => {}
+        .OpenAccessibility => outcome.ui_actions.push(.OpenAccessibility)
+        .SetLaunchAtLogin { state: toggle } =>
+            controller.set_launch_at_login(mut outcome, toggle)
+        .AdvanceSoon => tour.arm_advance(now)
+        .Arrange { launch_at_login } => {
+            controller.set_launch_at_login(mut outcome, launch_at_login)
+            tour.note_arranged(chords)
+            onboarding_persist_completion(support_dir, mut outcome)
+            spaceman.store.clear_paused_after_skip_at(support_dir)
+            let arrangement = tour.board.plan.arrangement()
+            // Only float and tile rules are ever saved; Arrange never writes a route rule.
+            // Re-checked under `ConfigLock` on save so a concurrently added app-wide rule wins.
+            outcome.arrange_rules = tour.board.arrange_rules(
+                context.existing_app_wide_bundles.view_of(),
+            )
+            outcome.ui_actions.push(.Arrange { arrangement: move arrangement })
+        }
+        .Undo { revert_launch_at_login } => {
+            if revert_launch_at_login {
+                controller.set_launch_at_login(mut outcome, .Off)
+            }
+            let manual = tour.flow.is_manual()
+            controller.undo_seq = std.u64.wrapping_add(controller.undo_seq, 1u64)
+            let expected_ack = controller.undo_seq
+            outcome.ui_actions.push(.UndoArrangement)
+            tour.note_undo(.Some(expected_ack))
+            if !manual {
+                onboarding_persist_paused_after_skip(support_dir, mut outcome)
+                outcome.ui_actions.push(.SkipSetup)
+            }
+            controller.automatic = false
+            outcome.clear_cached_automatic = true
+        }
+        .Finish { apply_launch_at_login, start_tiling } => {
+            if apply_launch_at_login is .Some(toggle) {
+                controller.set_launch_at_login(mut outcome, toggle)
+            }
+            controller.reset_closed()
+            outcome.listen_shortcuts = .Some(.Off)
+            outcome.close_window = true
+            onboarding_persist_completion(support_dir, mut outcome)
+            let start_toggle: spaceman.ToggleState = if start_tiling { .On } else { .Off }
+            let live_toggle: spaceman.ToggleState = if controller.automatic { .On } else { .Off }
+            match tour.finish_outcome(start_toggle, live_toggle) {
+                .Manual | .AlreadyStarted => {}
+                .StartTiling => {
+                    spaceman.store.clear_paused_after_skip_at(support_dir)
+                    outcome.ui_actions.push(.FinishSetup)
+                }
+                .PauseAfterSkip => {
+                    onboarding_persist_paused_after_skip(support_dir, mut outcome)
+                    outcome.ui_actions.push(.SkipSetup)
+                }
+            }
+            return
+        }
+    }
+    if tour.should_persist_step(step_before) {
+        onboarding_persist_step(support_dir, tour.flow.step(), mut outcome)
+    }
+    onboarding_record_step_sync(mut tour, chords, mut outcome)
+    controller.tour = .Some(move tour)
+}
+
+priv fn OnboardingController.apply_input(
+    mut controller: OnboardingController,
+    input: spaceman.OnboardingFlow.Input,
+    support_dir: str,
+    context: OnboardingContext,
+    now: std.time.Instant,
+) -> OnboardingOutcome needs { std.sys.Fs } {
+    let outcome = OnboardingOutcome {}
+    let .Some(tour) = controller.tour.take() else {
+        return outcome
+    }
+    let chords = spaceman.OnboardingDemo.chords(
+        context.shortcuts,
+        context.named_workspaces.view_of(),
+    )
+    let before = tour.flow.snapshot()
+    let effect = tour.flow.apply(input)
+    controller.apply_effect(
+        move tour,
+        before.step,
+        effect,
+        support_dir,
+        context,
+        chords,
+        now,
+        mut outcome,
+    )
+    if !outcome.close_window {
+        let changed = match controller.tour {
+            .Some(active) => active.flow.snapshot() != before
+            .None => true
+        }
+        if changed {
+            outcome.needs_push = true
+        }
+    }
+    outcome
+}
+
+/// Polls status changes, the 700 ms post-grant advance beat, the 450 ms conflict recheck beat, and
+/// the Try-it 140 ms key flash / 720 ms lesson tick beat.
+priv fn onboarding_controller_poll(
+    mut controller: OnboardingController,
+    support_dir: str,
+    context: OnboardingContext,
+    now: std.time.Instant,
+) -> OnboardingOutcome needs { std.sys.Fs } {
+    let outcome = OnboardingOutcome {}
+    let .Some(tour) = controller.tour.take() else {
+        return outcome
+    }
+    let status = controller.setup_state()
+    let chords = spaceman.OnboardingDemo.chords(
+        context.shortcuts,
+        context.named_workspaces.view_of(),
+    )
+    let before = tour.flow.snapshot()
+    let effect = tour.flow.apply(.Status { state: status })
+    if tour.take_due_advance(now) {
+        effect = tour.flow.apply(.Continue)
+    }
+    if tour.take_due_conflict_recheck(now) {
+        outcome.refresh_conflicts = true
+    }
+    controller.apply_effect(
+        move tour,
+        before.step,
+        effect,
+        support_dir,
+        context,
+        chords,
+        now,
+        mut outcome,
+    )
+    if outcome.close_window {
+        return outcome
+    }
+    if controller.tour.take() is .Some(active) {
+        let chords_synced = if active.flow.step() is .TryIt {
+            active.play.sync_chords(chords)
+        } else {
+            false
+        }
+        let settled = active.play.settle(now)
+        let flow_changed = active.flow.snapshot() != before
+        if flow_changed || chords_synced || settled {
+            outcome.needs_push = true
+        }
+        controller.tour = .Some(move active)
+    }
+    outcome
+}
+
+priv fn onboarding_sound_to_window(
+    cue: spaceman.OnboardingDemo.SoundCue,
+) -> spaceman.macos.OnboardingWindow.SoundCue {
+    match cue {
+        .None => .None
+        .Lesson => .Tick
+        .Complete => .Chime
+    }
+}
+
+priv fn OnboardingController.press_move(
+    mut controller: OnboardingController,
+    action: spaceman.OnboardingDemo.Move,
+    chords: [Option<spaceman.Chord>; 4],
+    now: std.time.Instant,
+) -> OnboardingOutcome {
+    let outcome = OnboardingOutcome {}
+    let .Some(tour) = controller.tour.take() else {
+        return outcome
+    }
+    if tour.press(action, chords, now) is .Some(pressed) {
+        outcome.sound = onboarding_sound_to_window(pressed.sound)
+        outcome.needs_push = true
+    }
+    controller.tour = .Some(move tour)
+    outcome
+}
+
+priv fn onboarding_controller_handle_option_chord(
+    mut controller: OnboardingController,
+    context: OnboardingContext,
+    key_code: u32,
+    modifiers: u32,
+    now: std.time.Instant,
+) -> OnboardingOutcome {
+    if !onboarding_controller_is_in_try_it(controller) {
+        return OnboardingOutcome {}
+    }
+    let .Some(action) = spaceman.OnboardingDemo.heard(controller.presses, key_code, modifiers) else {
+        return OnboardingOutcome {}
+    }
+    let chords = spaceman.OnboardingDemo.chords(
+        context.shortcuts,
+        context.named_workspaces.view_of(),
+    )
+    controller.press_move(action, chords, now)
+}
+
+priv fn onboarding_controller_dismiss(
+    mut controller: OnboardingController,
+    support_dir: str,
+    context: OnboardingContext,
+    now: std.time.Instant,
+) -> OnboardingOutcome needs { std.sys.Fs } {
+    controller.apply_input(.Dismiss, support_dir, context, now)
+}
+
+priv fn onboarding_controller_handle_action(
+    mut controller: OnboardingController,
+    support_dir: str,
+    context: OnboardingContext,
+    layout: Option<spaceman.KeyboardLayout>,
+    move action: spaceman.macos.OnboardingWindow.Action,
+    now: std.time.Instant,
+) -> OnboardingOutcome needs { std.sys.Fs } {
+    match move action {
+        .Closed => {
+            // Ignore the echo of our own `Host.apply_onboarding(.Close)`.
+            if !onboarding_controller_is_open(controller) {
+                return OnboardingOutcome {}
+            }
+            let outcome = controller.apply_input(.Dismiss, support_dir, context, now)
+            outcome.close_window = false
+            outcome
+        }
+        .Dismiss => controller.apply_input(.Dismiss, support_dir, context, now)
+        .Continue => controller.apply_input(.Continue, support_dir, context, now)
+        .Back => controller.apply_input(.Back, support_dir, context, now)
+        .Skip => controller.apply_input(.Skip, support_dir, context, now)
+        .Undo => controller.apply_input(.Undo, support_dir, context, now)
+        .GrantAccessibility =>
+            controller.apply_input(.GrantAccessibility, support_dir, context, now)
+        .ToggleLaunchAtLogin =>
+            controller.apply_input(.ToggleLaunchAtLogin, support_dir, context, now)
+        .ResolveConflict { conflict } => {
+            if !onboarding_controller_is_open(controller) {
+                return OnboardingOutcome {}
+            }
+            OnboardingOutcome { resolve_conflict: .Some(move conflict) }
+        }
+        .CycleTile { from, index } => {
+            let outcome = OnboardingOutcome {}
+            if controller.tour.take() is .Some(tour) {
+                if tour.board.click(from, index.to_u64()) {
+                    outcome.needs_push = true
+                }
+                controller.tour = .Some(move tour)
+            }
+            outcome
+        }
+        .MoveTile { from, index, to } => {
+            let outcome = OnboardingOutcome {}
+            if controller.tour.take() is .Some(tour) {
+                if tour.board.plan.move_tile(from, index.to_u64(), to) {
+                    outcome.needs_push = true
+                }
+                controller.tour = .Some(move tour)
+            }
+            outcome
+        }
+        .SetFloating { bundle_id, placement } => {
+            let outcome = OnboardingOutcome {}
+            if controller.tour.take() is .Some(tour) {
+                tour.board.set_floating(bundle_id, placement)
+                outcome.needs_push = true
+                controller.tour = .Some(move tour)
+            }
+            outcome
+        }
+        .SetShortcutModifier { modifier } => {
+            let outcome = OnboardingOutcome {}
+            if !onboarding_controller_is_open(controller) {
+                return outcome
+            }
+            match try spaceman.Modifiers.parse(modifier) {
+                .Ok(parsed) => {
+                    outcome.config_edits.push(.SetShortcutModifier { modifier: parsed })
+                    outcome.resync_shortcuts = true
+                    outcome.needs_push = true
+                }
+                .Err(failure) => outcome.log_messages.push(
+                    "onboarding: ignored invalid shortcut modifier: ${failure.to_str()}",
+                )
+            }
+            outcome
+        }
+        .KeyPressed { key_code, modifiers, characters } => {
+            if !onboarding_controller_is_in_try_it(controller) {
+                return OnboardingOutcome {}
+            }
+            let resolved = spaceman.ShortcutRecorder.resolve_press(
+                key_code,
+                modifiers,
+                characters,
+                settings_borrow_layout(layout),
+            )
+            let .Chord { chord } = move resolved else {
+                return OnboardingOutcome {}
+            }
+            let chords = spaceman.OnboardingDemo.chords(
+                context.shortcuts,
+                context.named_workspaces.view_of(),
+            )
+            let .Some(demo_move) = spaceman.OnboardingDemo.asked(chords, chord) else {
+                return OnboardingOutcome {}
+            }
+            // Leave chords the passive Option key tap also hears to the tap so one press never
+            // counts twice.
+            if context.key_tap is .Active
+                && spaceman.OnboardingDemo.is_hearable(controller.presses[demo_move.index()])
+            {
+                return OnboardingOutcome {}
+            }
+            controller.press_move(demo_move, chords, now)
+        }
+        .ModifiersChanged { modifiers } => {
+            let outcome = OnboardingOutcome {}
+            if controller.tour.take() is .Some(tour) {
+                if tour.play.hold(modifiers) {
+                    outcome.needs_push = true
+                }
+                controller.tour = .Some(move tour)
+            }
+            outcome
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config-edit, key-press, conflict, and snapshot projection helpers
+// ---------------------------------------------------------------------------
+
+/// Collects bundle IDs that already have an app-wide `[[rules]]` entry (no title filter).
+priv fn onboarding_app_wide_bundles(rules: [spaceman.config.RuleEntry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for rule in rules {
+        if rule.exact_title.is_none() && rule.title_contains.is_none() {
+            if rule.bundle_id is .Some(bundle_id) {
+                out.push(bundle_id.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Applies `edits` sequentially to `config_path` through the locked `spaceman.store` path.
+priv fn onboarding_apply_config_edits_at(
+    config_path: str,
+    edits: [spaceman.config.Edit],
+) -> std.Result<Option<spaceman.config.EditedConfig>, str> needs { std.sys.Fs } {
+    let latest: Option<spaceman.config.EditedConfig> = .None
+    for edit in edits {
+        match try spaceman.store.apply_config_edit_at(config_path, edit) {
+            .Ok(edited) => {
+                latest = .Some(move edited)
+            }
+            .Err(failure) => return .Err(failure.to_str())
+        }
+    }
+    .Ok(move latest)
+}
+
+priv fn onboarding_no_layout_key(
+    _chord: spaceman.Chord,
+) -> Option<spaceman.OnboardingDemo.KeyPress> {
+    .None
+}
+
+priv fn onboarding_resolve_presses(
+    chords: [Option<spaceman.Chord>; 4],
+    layout: Option<spaceman.KeyboardLayout>,
+) -> [Option<spaceman.OnboardingDemo.KeyPress>; 4] {
+    let presses = spaceman.OnboardingDemo.presses(chords, onboarding_no_layout_key)
+    let .Some(active_layout) = layout else {
+        return presses
+    }
+    for index in 0u64..4u64 {
+        if presses[index].is_none() {
+            if chords[index] is .Some(chord) {
+                if spaceman.HotkeyPlan.key_press(active_layout, chord)
+                    is .Some((key_code, modifiers))
+                {
+                    presses[index] = .Some(spaceman.OnboardingDemo.KeyPress {
+                        key_code
+                        modifiers
+                    })
+                }
+            }
+        }
+    }
+    presses
+}
+
+priv fn onboarding_conflict_from_window(
+    conflict: spaceman.macos.OnboardingWindow.Conflict,
+) -> spaceman.OnboardingConflict {
+    match conflict {
+        .StageManager => .StageManager
+        .EdgeTiling => .EdgeTiling
+        .WindowManager { pid, bundle_id, name } => .OtherWindowManager {
+            bundle_id: bundle_id.clone()
+            name: name.clone()
+            pid
+        }
+    }
+}
+
+priv fn onboarding_conflict_to_window(
+    conflict: spaceman.OnboardingConflict,
+) -> spaceman.macos.OnboardingWindow.Conflict {
+    match conflict {
+        .StageManager => .StageManager
+        .EdgeTiling => .EdgeTiling
+        .OtherWindowManager { bundle_id, name, pid } => .WindowManager {
+            pid
+            bundle_id: bundle_id.clone()
+            name: name.clone()
+        }
+    }
+}
+
+priv fn onboarding_conflicts_from_window(
+    conflicts: [spaceman.macos.OnboardingWindow.Conflict],
+) -> Vec<spaceman.OnboardingConflict> {
+    let out = Vec.with_capacity<spaceman.OnboardingConflict>(conflicts.len())
+    for conflict in conflicts {
+        out.push(onboarding_conflict_from_window(conflict))
+    }
+    out
+}
+
+priv fn onboarding_demo_desk_to_window(
+    desk: spaceman.OnboardingDemo.Desk,
+) -> spaceman.macos.OnboardingWindow.DemoDesk {
+    let mode: spaceman.macos.OnboardingWindow.DemoMode = match desk.mode {
+        .Tiled => .Tiled
+        .Floated => .Floated
+        .Fullscreen => .Fullscreen
+    }
+    let focus: spaceman.macos.OnboardingWindow.DemoSlot =
+        if desk.focus == 0u64 { .First } else { .Second }
+    spaceman.macos.OnboardingWindow.DemoDesk { mode, focus }
+}
+
+priv fn onboarding_login_status_to_window(
+    status: spaceman.runtime.UiLaunchAtLogin,
+) -> spaceman.macos.OnboardingWindow.LoginStatus {
+    match status {
+        .Off => .Off
+        .On => .On
+        .NeedsApproval => .NeedsApproval
+        .Failed { message } => .Failed { message: message.clone() }
+    }
+}
+
+priv fn onboarding_controller_build_snapshot(
+    controller: OnboardingController,
+    options: OnboardingSnapshotOptions,
+) -> Option<spaceman.macos.OnboardingWindow.Snapshot> {
+    let .Some(tour) = controller.tour else {
+        return .None
+    }
+    let flow_view = tour.flow.snapshot()
+    let step: spaceman.macos.OnboardingWindow.Step = match flow_view.step {
+        .Welcome => .Welcome
+        .Setup => .Setup
+        .Arrange => .Arrange
+        .TryIt => .TryIt
+    }
+    let direction: spaceman.macos.OnboardingWindow.Direction = if flow_view.direction > 0i32 {
+        .Forward
+    } else if flow_view.direction < 0i32 {
+        .Backward
+    } else {
+        .None
+    }
+    let accessibility: spaceman.macos.OnboardingWindow.PermissionState =
+        match flow_view.accessibility {
+            .Allow => .Missing
+            .Waiting => .Waiting
+            .Allowed => .Granted
+        }
+    let conflicts = Vec.with_capacity<spaceman.macos.OnboardingWindow.Conflict>(
+        tour.conflicts.len(),
+    )
+    for conflict in tour.conflicts {
+        conflicts.push(onboarding_conflict_to_window(conflict))
+    }
+    let workspaces = Vec.with_capacity<spaceman.macos.OnboardingWindow.WorkspaceCard>(
+        tour.board.plan.workspaces.len(),
+    )
+    for entry in tour.board.plan.workspaces {
+        workspaces.push(spaceman.macos.OnboardingWindow.WorkspaceCard {
+            workspace: entry.workspace
+            screen: entry.screen
+            label: entry.workspace.to_str()
+            keycaps: spaceman.ShortcutCatalog.workspace_switch_keycaps(
+                options.shortcuts,
+                entry.workspace,
+            )
+            tiles: entry.tiles.clone()
+        })
+    }
+    let chords = spaceman.OnboardingDemo.chords(
+        options.shortcuts,
+        options.named_workspaces.view_of(),
+    )
+    let demo = tour.play.demo
+    let (prompt_kind, prompt_index, prompt_title, prompt_keycaps): (
+        spaceman.macos.OnboardingWindow.PromptKind,
+        u8,
+        str,
+        Vec<spaceman.macos.OnboardingWindow.Keycap>,
+    ) = match tour.play.card() {
+        .Lesson { index, learned } => {
+            let lesson = tour.play.lesson(index)
+            let kind: spaceman.macos.OnboardingWindow.PromptKind =
+                if learned { .LessonLearned } else { .Lesson }
+            let caps: Vec<spaceman.macos.OnboardingWindow.Keycap> =
+                match chords[lesson.action.index()] {
+                    .Some(chord) => {
+                        let held = tour.play.caps(lesson.action, chord)
+                        let mapped = Vec.with_capacity<spaceman.macos.OnboardingWindow.Keycap>(
+                            held.len(),
+                        )
+                        for cap in move held {
+                            mapped.push(spaceman.macos.OnboardingWindow.Keycap {
+                                legend: move cap.legend
+                                down: cap.down
+                            })
+                        }
+                        mapped
+                    }
+                    .None => []
+                }
+            (
+                kind,
+                std.num.min(index, std.u8.MAX.to_u64()).to_u8(),
+                lesson.title.clone(),
+                move caps,
+            )
+        }
+        .Ready => (.Ready, 0u8, "", [])
+    }
+    let try_it = spaceman.macos.OnboardingWindow.TryIt {
+        workspace: if demo.workspace() == 0u64 { .First } else { .Second }
+        first_desk: onboarding_demo_desk_to_window(demo.desk(0u64))
+        second_desk: onboarding_demo_desk_to_window(demo.desk(1u64))
+        learned_count: std.num.min(
+            demo.learned(),
+            spaceman.macos.ONBOARDING_MAX_LESSONS.to_u64(),
+        ).to_u8()
+        lesson_count: spaceman.ONBOARDING_DEMO_LESSONS.len().to_u8()
+        prompt_kind
+        prompt_index
+        prompt_title
+        prompt_keycaps
+        show_modifier_picker: options.shortcuts.defaults
+        shortcut_modifier: options.shortcuts.modifier.source()
+    }
+    .Some(spaceman.macos.OnboardingWindow.Snapshot {
+        appearance: options.appearance
+        step
+        direction
+        step_index: std.num.min(flow_view.index, std.u8.MAX.to_u64()).to_u8()
+        step_count: std.num.min(flow_view.count, std.u8.MAX.to_u64()).to_u8()
+        accessibility
+        reduce_motion: options.reduce_motion
+        ready: flow_view.ready
+        tiling: flow_view.tiling
+        can_go_back: flow_view.can_go_back
+        manual: flow_view.manual
+        launch_at_login: flow_view.launch_at_login
+        float_window: flow_view.step is .TryIt
+        nothing_to_arrange: tour.board.is_nothing_to_arrange()
+        login_status: onboarding_login_status_to_window(controller.login_status)
+        permission_list_name: options.permission_list_name.clone()
+        permission_waiting_hint: options.permission_waiting_hint.clone()
+        undo_notice: tour.undo_notice.clone()
+        conflicts
+        workspaces
+        floating: tour.board.plan.floating.clone()
+        try_it
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live main-thread host wiring (no audio calls; sound cues return to loop_host)
+// ---------------------------------------------------------------------------
+
+priv fn onboarding_read_live_context(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) -> OnboardingContext needs { spaceman.macos.Platform, std.sys.Fs } {
+    let loaded = read_settings_config_cached(state, paths.config)
+    let (active_workspaces, shortcut_workspaces, key_tap_installed): (
+        Vec<spaceman.WorkspaceId>,
+        Option<Vec<spaceman.WorkspaceId>>,
+        bool,
+    ) = state.with_mutex { s =>
+        let (active, registered): (
+            Vec<spaceman.WorkspaceId>,
+            Option<Vec<spaceman.WorkspaceId>>,
+        ) = match s.settings.last_snapshot {
+            .Some(agent) => (
+                agent.active_workspaces.clone(),
+                agent.shortcut_workspaces.clone(),
+            )
+            .None => ([], .None)
+        }
+        (active, registered, s.key_tap_installed)
+    }
+    let config_named = loaded.config.named_workspaces()
+    let named_workspaces = settings_running_named_workspaces(
+        config_named.view_of(),
+        active_workspaces.view_of(),
+        shortcut_workspaces,
+    )
+    let key_tap: OnboardingKeyTapState =
+        if key_tap_installed && !spaceman.macos.Platform.secure_input_enabled() {
+            .Active
+        } else {
+            .Inactive
+        }
+    OnboardingContext {
+        shortcuts: loaded.config.shortcuts().clone()
+        named_workspaces
+        existing_app_wide_bundles: onboarding_app_wide_bundles(loaded.rules.view_of())
+        key_tap
+    }
+}
+
+priv fn onboarding_build_live_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) -> Option<spaceman.macos.OnboardingWindow.Snapshot> needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+} {
+    let context = onboarding_read_live_context(state, paths)
+    let reduce_motion = spaceman.macos.Host.motion_policy().is_reduced()
+    let permission_list_name = spaceman.macos.Platform.permission_list_name()
+    let drag_support = spaceman.macos.Platform.permission_drag_support()
+    let permission_waiting_hint = spaceman.macos.PermissionGuide.instructions(
+        permission_list_name,
+        drag_support,
+    )
+    let options = OnboardingSnapshotOptions {
+        appearance: .System
+        reduce_motion
+        permission_list_name
+        permission_waiting_hint
+        shortcuts: move context.shortcuts
+        named_workspaces: move context.named_workspaces
+    }
+    state.with_mutex { s =>
+        onboarding_controller_build_snapshot(s.onboarding, options)
+    }
+}
+
+priv fn onboarding_ensure_key_tap(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs, std.sys.Clock } {
+    let already = state.with_mutex { s => s.key_tap_installed }
+    if already {
+        return
+    }
+    match try spaceman.macos.Host.set_key_tap(.On) {
+        .Ok(()) => {
+            state.with_mutex { mut s =>
+                s.key_tap_installed = true
+            }
+        }
+        .Err(error) => append_agent_log_line(
+            paths.agent_log,
+            "onboarding key tap unavailable: ${error.to_str()}",
+        )
+    }
+}
+
+priv fn onboarding_refresh_live_presses(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) -> bool needs { spaceman.macos.Host, spaceman.macos.Platform, std.sys.Fs } {
+    let context = onboarding_read_live_context(state, paths)
+    let chords = spaceman.OnboardingDemo.chords(
+        context.shortcuts,
+        context.named_workspaces.view_of(),
+    )
+    let layout: Option<spaceman.KeyboardLayout> =
+        (try spaceman.macos.Host.keyboard_layout()).ok()
+    let presses = onboarding_resolve_presses(chords, layout)
+    state.with_mutex { mut s =>
+        onboarding_controller_sync_shortcuts(mut s.onboarding, chords, presses)
+    }
+}
+
+priv fn onboarding_read_live_conflicts(
+    paths: AgentPaths,
+) -> Option<Vec<spaceman.OnboardingConflict>> needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    match try spaceman.macos.Host.read_onboarding_conflicts() {
+        .Ok(raw) => .Some(onboarding_conflicts_from_window(raw.view_of()))
+        .Err(error) => {
+            append_agent_log_line(
+                paths.agent_log,
+                "onboarding conflict check unavailable: ${error.to_str()}",
+            )
+            .None
+        }
+    }
+}
+
+priv fn push_onboarding_update(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let is_open = state.with_mutex { s => onboarding_controller_is_open(s.onboarding) }
+    if !is_open {
+        return
+    }
+    let .Some(snapshot) = onboarding_build_live_snapshot(state, paths) else {
+        return
+    }
+    let should_send = state.with_mutex { s =>
+        match s.onboarding.last_sent {
+            .Some(previous) => previous != snapshot
+            .None => true
+        }
+    }
+    if !should_send {
+        return
+    }
+    match try spaceman.macos.Host.apply_onboarding(.Update { snapshot: snapshot.clone() }) {
+        .Ok(()) => {
+            let saved: Option<spaceman.macos.OnboardingWindow.Snapshot> = .Some(move snapshot)
+            state.with_mutex { mut s =>
+                s.onboarding.last_sent = saved.take()
+                s.onboarding.failure_logged = false
+            }
+        }
+        .Err(failure) => {
+            let should_log = state.with_mutex { mut s =>
+                if s.onboarding.failure_logged {
+                    false
+                } else {
+                    s.onboarding.failure_logged = true
+                    true
+                }
+            }
+            if should_log {
+                append_agent_log_line(
+                    paths.agent_log,
+                    "onboarding window unavailable: ${failure.to_str()}",
+                )
+            }
+        }
+    }
+}
+
+priv fn onboarding_apply_outcome(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move outcome: OnboardingOutcome,
+    now: std.time.Instant,
+) -> OnboardingDispatch needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let OnboardingOutcome {
+        ui_actions,
+        arrange_rules,
+        config_edits,
+        refresh_conflicts,
+        resolve_conflict,
+        listen_shortcuts,
+        sound,
+        close_window,
+        needs_push,
+        resync_shortcuts,
+        clear_cached_automatic,
+        log_messages,
+    } = move outcome
+
+    for line in move log_messages {
+        append_agent_log_line(paths.agent_log, line)
+    }
+
+    if clear_cached_automatic {
+        state.with_mutex { mut s =>
+            if s.settings.last_snapshot.take() is .Some(agent) {
+                agent.automatic = false
+                s.settings.last_snapshot = .Some(move agent)
+            }
+        }
+    }
+
+    let should_push = needs_push
+    if !arrange_rules.is_empty() {
+        match try spaceman.store.apply_absent_app_wide_rules_at(
+            paths.config,
+            arrange_rules.view_of(),
+        ) {
+            .Ok(edited) => {
+                if edited.changed {
+                    apply_edited_config_to_host(state, paths, edited)
+                    push_settings_update(state, paths, .IfChanged, .IfChanged)
+                    should_push = true
+                }
+            }
+            .Err(failure) => append_agent_log_line(
+                paths.agent_log,
+                "onboarding could not save config: ${failure.to_str()}",
+            )
+        }
+    }
+    if !config_edits.is_empty() {
+        match onboarding_apply_config_edits_at(paths.config, config_edits.view_of()) {
+            .Ok(.Some(edited)) => {
+                apply_edited_config_to_host(state, paths, edited)
+                push_settings_update(state, paths, .IfChanged, .IfChanged)
+                should_push = true
+            }
+            .Ok(.None) => {}
+            .Err(message) => append_agent_log_line(
+                paths.agent_log,
+                "onboarding could not save config: $message",
+            )
+        }
+    }
+
+    if listen_shortcuts is .Some(.On) {
+        onboarding_ensure_key_tap(state, paths)
+        if onboarding_refresh_live_presses(state, paths) {
+            should_push = true
+        }
+    } else if resync_shortcuts {
+        if onboarding_refresh_live_presses(state, paths) {
+            should_push = true
+        }
+    } else if listen_shortcuts is .Some(.Off) {
+        state.with_mutex { mut s =>
+            s.onboarding.presses = onboarding_empty_presses()
+        }
+    }
+
+    if move resolve_conflict is .Some(target) {
+        let target_key = onboarding_conflict_from_window(target).key()
+        match try spaceman.macos.Host.resolve_onboarding_conflict(target) {
+            .Ok(()) => {}
+            .Err(error) => append_agent_log_line(
+                paths.agent_log,
+                "onboarding could not resolve conflict: ${error.to_str()}",
+            )
+        }
+        if onboarding_read_live_conflicts(paths) is .Some(refreshed) {
+            let slot: Option<Vec<spaceman.OnboardingConflict>> = .Some(move refreshed)
+            state.with_mutex { mut s =>
+                if slot.take() is .Some(items) {
+                    let _ = onboarding_controller_note_conflict_refresh(mut s.onboarding, target_key, move items, now)
+                }
+            }
+            should_push = true
+        }
+    } else if refresh_conflicts {
+        if onboarding_read_live_conflicts(paths) is .Some(refreshed) {
+            let slot: Option<Vec<spaceman.OnboardingConflict>> = .Some(move refreshed)
+            let changed = state.with_mutex { mut s =>
+                if slot.take() is .Some(items) {
+                    s.onboarding.set_conflicts(move items)
+                } else {
+                    false
+                }
+            }
+            if changed {
+                should_push = true
+            }
+        }
+    }
+
+    let has_fast_action = !ui_actions.is_empty()
+    for action in move ui_actions {
+        push_host_action(state, .Ui { action: move action })
+    }
+
+    if close_window {
+        match try spaceman.macos.Host.apply_onboarding(.Close) {
+            .Ok(()) | .Err(_) => {}
+        }
+    } else if should_push {
+        push_onboarding_update(state, paths)
+    }
+
+    OnboardingDispatch { has_fast_action, sound }
+}
+
+priv fn onboarding_finish_open(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move outcome: OnboardingOutcome,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { spaceman.runtime.LoopHost.Error } {
+    // Populate initial step data (conflicts and Try-it key tap) before encoding `.Open` so the
+    // window opens populated on its first frame without sending a redundant `.Update` first.
+    let deferred_actions = std.mem.replace(mut outcome.ui_actions, [])
+    if outcome.listen_shortcuts is .Some(.On) {
+        onboarding_ensure_key_tap(state, paths)
+        let _ = onboarding_refresh_live_presses(state, paths)
+    }
+    if outcome.refresh_conflicts {
+        if onboarding_read_live_conflicts(paths) is .Some(refreshed) {
+            let slot: Option<Vec<spaceman.OnboardingConflict>> = .Some(move refreshed)
+            state.with_mutex { mut s =>
+                if slot.take() is .Some(items) {
+                    let _ = s.onboarding.set_conflicts(move items)
+                }
+            }
+        }
+    }
+    let .Some(snapshot) = onboarding_build_live_snapshot(state, paths) else {
+        fail spaceman.runtime.LoopHost.Error {
+            kind: .Ui
+            message: "setup tour closed before opening"
+        }
+    }
+    match try spaceman.macos.Host.apply_onboarding(.Open { snapshot: snapshot.clone() }) {
+        .Ok(()) => {
+            let saved: Option<spaceman.macos.OnboardingWindow.Snapshot> = .Some(move snapshot)
+            state.with_mutex { mut s =>
+                s.onboarding.last_sent = saved.take()
+                s.onboarding.failure_logged = false
+            }
+            for action in move deferred_actions {
+                push_host_action(state, .Ui { action: move action })
+            }
+        }
+        .Err(failure) => {
+            state.with_mutex { mut s =>
+                s.onboarding.reset_closed()
+            }
+            fail failure.to_loop_host_error(.Ui)
+        }
+    }
+}
+
+priv fn open_onboarding_launch(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    step: spaceman.OnboardingStep,
+    trust: spaceman.AccessibilityTrust,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { spaceman.runtime.LoopHost.Error } {
+    let context = onboarding_read_live_context(state, paths)
+    let outcome = state.with_mutex { mut s =>
+        onboarding_controller_open_launch(mut s.onboarding, step, trust, context)
+    }
+    onboarding_finish_open(state, paths, move outcome)?
+}
+
+/// Brings the currently open setup tour window forward without resetting its state or startup hold.
+/// Returns `false` when no tour is open.
+priv fn bring_onboarding_forward_if_open(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) -> bool needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+} fails { spaceman.runtime.LoopHost.Error } {
+    let target = state.with_mutex { s => onboarding_open_settings_target(s.onboarding) }
+    if target is .Settings {
+        return false
+    }
+    let .Some(snapshot) = onboarding_build_live_snapshot(state, paths) else {
+        return false
+    }
+    match try spaceman.macos.Host.apply_onboarding(.Open { snapshot: snapshot.clone() }) {
+        .Ok(()) => {
+            let saved: Option<spaceman.macos.OnboardingWindow.Snapshot> = .Some(move snapshot)
+            state.with_mutex { mut s =>
+                s.onboarding.last_sent = saved.take()
+                s.onboarding.failure_logged = false
+            }
+            true
+        }
+        .Err(failure) => fail failure.to_loop_host_error(.Ui)
+    }
+}
+
+priv fn open_onboarding_manual(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { spaceman.runtime.LoopHost.Error } {
+    let reuse_first_run = state.with_mutex { s =>
+        onboarding_controller_has_first_run_tour(s.onboarding)
+    }
+    if reuse_first_run {
+        if bring_onboarding_forward_if_open(state, paths)? {
+            return
+        }
+    }
+    let context = onboarding_read_live_context(state, paths)
+    let outcome = state.with_mutex { mut s =>
+        onboarding_controller_open_manual(mut s.onboarding, context)
+    }
+    onboarding_finish_open(state, paths, move outcome)?
+}
+
+priv fn open_onboarding_arrange(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { spaceman.runtime.LoopHost.Error } {
+    let trust: spaceman.AccessibilityTrust =
+        if spaceman.macos.Platform.accessibility_trusted() { .Trusted } else { .Untrusted }
+    let reuse_first_run = state.with_mutex { mut s =>
+        s.onboarding.accessibility = trust is .Trusted
+        onboarding_controller_has_first_run_tour(s.onboarding)
+    }
+    if reuse_first_run {
+        if bring_onboarding_forward_if_open(state, paths)? {
+            return
+        }
+    }
+    let context = onboarding_read_live_context(state, paths)
+    let outcome = state.with_mutex { mut s =>
+        onboarding_controller_open_arrange(mut s.onboarding, trust, context)
+    }
+    onboarding_finish_open(state, paths, move outcome)?
+}
+
+priv fn dismiss_onboarding_window(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let is_open = state.with_mutex { s => onboarding_controller_is_open(s.onboarding) }
+    if !is_open {
+        return
+    }
+    let now = monotonic_now()
+    let context = onboarding_read_live_context(state, paths)
+    let controller = state.with_mutex { mut s =>
+        std.mem.replace(mut s.onboarding, onboarding_controller_empty())
+    }
+    let outcome = onboarding_controller_dismiss(mut controller, paths.support_dir, context, now)
+    let slot: Option<OnboardingController> = .Some(move controller)
+    state.with_mutex { mut s =>
+        if slot.take() is .Some(updated) {
+            s.onboarding = move updated
+        }
+    }
+    let _ = onboarding_apply_outcome(state, paths, move outcome, now)
+}
+
+/// Closes any open onboarding window during shutdown without recording a skip or completion.
+priv fn close_onboarding_window_quiet(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+) needs { spaceman.macos.Host } {
+    let was_open = state.with_mutex { mut s =>
+        let open = onboarding_controller_is_open(s.onboarding)
+        s.onboarding.reset_closed()
+        open
+    }
+    if was_open {
+        match try spaceman.macos.Host.apply_onboarding(.Close) {
+            .Ok(()) | .Err(_) => {}
+        }
+    }
+}
+
+priv fn filter_onboarding_agent_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    move snapshot: spaceman.runtime.UiAgentSnapshot,
+) -> spaceman.runtime.UiAgentSnapshot {
+    let controller = state.with_mutex { mut s =>
+        std.mem.replace(mut s.onboarding, onboarding_controller_empty())
+    }
+    onboarding_controller_filter_agent_snapshot(mut controller, mut snapshot)
+    let slot: Option<OnboardingController> = .Some(move controller)
+    state.with_mutex { mut s =>
+        if slot.take() is .Some(updated) {
+            s.onboarding = move updated
+        }
+    }
+    snapshot
+}
+
+priv fn note_onboarding_inventory(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move inventory: spaceman.OnboardingPlan.Inventory,
+) needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let slot: Option<spaceman.OnboardingPlan.Inventory> = .Some(move inventory)
+    let updated = state.with_mutex { mut s =>
+        if slot.take() is .Some(item) {
+            onboarding_controller_note_inventory(mut s.onboarding, move item)
+        } else {
+            false
+        }
+    }
+    if updated {
+        push_onboarding_update(state, paths)
+    }
+}
+
+priv fn handle_onboarding_action(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    move action: spaceman.macos.OnboardingWindow.Action,
+) -> OnboardingDispatch needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let now = monotonic_now()
+    let context = onboarding_read_live_context(state, paths)
+    let layout: Option<spaceman.KeyboardLayout> = if action is .KeyPressed {
+        (try spaceman.macos.Host.keyboard_layout()).ok()
+    } else {
+        .None
+    }
+    let controller = state.with_mutex { mut s =>
+        std.mem.replace(mut s.onboarding, onboarding_controller_empty())
+    }
+    let outcome = onboarding_controller_handle_action(mut controller, paths.support_dir, context, layout, move action, now)
+    let slot: Option<OnboardingController> = .Some(move controller)
+    state.with_mutex { mut s =>
+        if slot.take() is .Some(updated) {
+            s.onboarding = move updated
+        }
+    }
+    onboarding_apply_outcome(state, paths, move outcome, now)
+}
+
+priv fn handle_onboarding_option_chord(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    key_code: u32,
+    modifiers: u32,
+) -> OnboardingDispatch needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let in_try_it = state.with_mutex { s => onboarding_controller_is_in_try_it(s.onboarding) }
+    if !in_try_it {
+        return OnboardingDispatch {}
+    }
+    let now = monotonic_now()
+    let context = onboarding_read_live_context(state, paths)
+    let outcome = state.with_mutex { mut s =>
+        onboarding_controller_handle_option_chord(mut s.onboarding, context, key_code, modifiers, now)
+    }
+    onboarding_apply_outcome(state, paths, move outcome, now)
+}
+
+/// Polls an open onboarding tour's status and beat timers, returning the milliseconds until the
+/// earliest pending deadline (if any) so the main pump wakes promptly.
+priv fn tick_onboarding_if_open(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    paths: AgentPaths,
+    now: std.time.Instant,
+) -> Option<u64> needs {
+    spaceman.macos.Host,
+    spaceman.macos.Platform,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let is_open = state.with_mutex { s => onboarding_controller_is_open(s.onboarding) }
+    if !is_open {
+        return .None
+    }
+    let context = onboarding_read_live_context(state, paths)
+    let controller = state.with_mutex { mut s =>
+        std.mem.replace(mut s.onboarding, onboarding_controller_empty())
+    }
+    let outcome = onboarding_controller_poll(mut controller, paths.support_dir, context, now)
+    let slot: Option<OnboardingController> = .Some(move controller)
+    state.with_mutex { mut s =>
+        if slot.take() is .Some(updated) {
+            s.onboarding = move updated
+        }
+    }
+    let _ = onboarding_apply_outcome(state, paths, move outcome, now)
+    let deadline = state.with_mutex { s => onboarding_controller_next_deadline(s.onboarding) }
+    match deadline {
+        .Some(due) => {
+            if spaceman.instant_ge(now, due) {
+                .Some(0u64)
+            } else {
+                .Some(std.num.max(
+                    spaceman.duration_to_ms(spaceman.elapsed_since(now, due)),
+                    1u64,
+                ))
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Whether global hotkeys should be held off because the Setup Tour is on Try it and holds key
+/// focus.
+priv fn is_onboarding_practicing(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+) -> bool needs { spaceman.macos.Host } {
+    let in_try_it = state.with_mutex { s => onboarding_controller_is_in_try_it(s.onboarding) }
+    in_try_it && spaceman.macos.Host.onboarding_is_key()
+}

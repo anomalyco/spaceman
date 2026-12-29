@@ -6,7 +6,7 @@ namespace spaceman.macos
 priv struct WireFuzz {
 }
 
-priv const WIRE_FUZZ_KINDS: [u16; 16] = [
+priv const WIRE_FUZZ_KINDS: [u16; 17] = [
     0u16,
     SM_WIRE_DISPLAYS,
     SM_WIRE_OBSERVATION,
@@ -23,9 +23,10 @@ priv const WIRE_FUZZ_KINDS: [u16; 16] = [
     SM_WIRE_SETTINGS,
     SM_WIRE_GHOST_OVERLAY,
     SM_WIRE_FOCUS_CUES,
+    SM_WIRE_ONBOARDING,
 ]
 
-priv const WIRE_FUZZ_EVENT_KINDS: [u16; 10] = [
+priv const WIRE_FUZZ_EVENT_KINDS: [u16; 11] = [
     0u16,
     SM_EVENT_HOTKEY,
     SM_EVENT_KEY,
@@ -35,6 +36,7 @@ priv const WIRE_FUZZ_EVENT_KINDS: [u16; 10] = [
     SM_EVENT_HUD,
     SM_EVENT_OVERLAY_ACTION,
     SM_EVENT_SETTINGS_ACTION,
+    SM_EVENT_ONBOARDING_ACTION,
     0xFFFFu16,
 ]
 
@@ -558,10 +560,12 @@ priv fn WireFuzz.build_settings_action(
         wire_write_u8(mut out, raw)
         let channel = SettingsWindow.UpdateChannel.from_wire(raw) ?? .Stable
         .SetUpdateChannel { channel }
-    } else {
+    } else if tag == SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH {
         let sha256 = WireFuzz.text(mut tape)
         wire_write_str(mut out, sha256)
         .ConfirmUpdateSwitch { sha256 }
+    } else {
+        .RunSetup
     }
     (out, expected)
 }
@@ -580,6 +584,8 @@ priv fn WireFuzz.feed_all_blood_decoders(data: [u8]) {
     match try observe_decode_keyboard_layout(data) { .Ok(_) | .Err(_) => {} }
     match try observe_decode_secure_input(data) { .Ok(_) | .Err(_) => {} }
     match try settings_decode_action(data) { .Ok(_) | .Err(_) => {} }
+    match try onboarding_decode_conflicts(data) { .Ok(_) | .Err(_) => {} }
+    match try onboarding_decode_action(data) { .Ok(_) | .Err(_) => {} }
     for kind in WIRE_FUZZ_EVENT_KINDS {
         match try events_decode_record(kind, data) { .Ok(_) | .Err(_) => {} }
     }
@@ -993,8 +999,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     events_test_push_frame(mut ring, SM_EVENT_OVERLAY_ACTION, p_ov)
     samples.push(move p_ov)
 
-    // 8. SettingsAction (random tag inside batch; all 40 tags checked directly below)
-    let batch_tag = (1u64 + tape.pick(40u64)).to_u8()
+    // 8. SettingsAction (random tag inside batch; all 41 tags checked directly below)
+    let batch_tag = (1u64 + tape.pick(41u64)).to_u8()
     let (p_set, exp_set) = WireFuzz.build_settings_action(mut tape, batch_tag)
     events_test_push_frame(mut ring, SM_EVENT_SETTINGS_ACTION, p_set)
     samples.push(move p_set)
@@ -1096,8 +1102,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     if events_decode_batch(0u32, 0u32, WireFuzz.with_trailing(ring, tail)).malformed != 1u32 { return false }
     samples.push(move ring)
 
-    // Exhaustively round-trip all 40 settings action tags + exact framing.
-    for raw_tag in 1u64..41u64 {
+    // Exhaustively round-trip all 41 settings action tags + exact framing.
+    for raw_tag in 1u64..42u64 {
         let (encoded, expected) = WireFuzz.build_settings_action(mut tape, raw_tag.to_u8())
         let .Ok(decoded) = try settings_decode_action(encoded) else { return false }
         if decoded != expected { return false }

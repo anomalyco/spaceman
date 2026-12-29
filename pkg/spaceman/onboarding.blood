@@ -1,0 +1,471 @@
+/// Pure setup tour (onboarding) facade: Arrange board state, `Arrange & start` rule generation,
+/// and `OnboardingTour` coordination over `OnboardingFlow` (`onboarding/flow.blood`),
+/// `OnboardingDemo` (`onboarding/demo.blood`), `OnboardingConflict` (`onboarding/conflicts.blood`),
+/// and the existing `OnboardingPlan` (`workspace/onboarding.blood`).
+///
+/// Zero capabilities, zero FFI, zero unsafe, and zero window titles or `AXDocument` paths.
+namespace spaceman
+
+/// Hold after Accessibility is granted before advancing from Setup to Arrange, in milliseconds.
+pub const ONBOARDING_ADVANCE_BEAT_MS: u64 = 700
+
+/// Delay after Quit / Turn off before re-reading conflicts, in milliseconds, so an app that quits
+/// asynchronously disappears once it actually exits rather than optimistically.
+pub const ONBOARDING_CONFLICT_RECHECK_BEAT_MS: u64 = 450
+
+/// Default laptop width used for an empty Arrange board before the worker reports an inventory.
+priv const ONBOARDING_DEFAULT_BOARD_WIDTH: i32 = 1512
+
+/// Default number of workspaces shown on an empty Arrange board before inventory arrives.
+priv const ONBOARDING_DEFAULT_BOARD_WORKSPACES: u64 = 5
+
+/// Placement rule kind emitted by `Arrange & start`. Only `Float` and `Tile` exist; onboarding
+/// never emits a `route` rule.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingRule.Kind {
+    Float
+    Tile
+}
+
+/// One app-wide placement rule requested by `Arrange & start`.
+@derive(Eq, Show)
+pub struct OnboardingRule {
+    pub bundle_id: str
+    pub kind: OnboardingRule.Kind
+}
+
+/// Converts `rule` into the corresponding `RuleAction` (always `.Float` or `.Tile`, never `.Route`).
+pub fn OnboardingRule.action(rule: OnboardingRule) -> RuleAction {
+    match rule.kind {
+        .Float => .Float
+        .Tile => .Tile
+    }
+}
+
+priv fn OnboardingRule.has_bundle(bundles: [str], candidate: str) -> bool {
+    for existing in bundles {
+        if same_bundle_id(existing, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the app-wide rules to save for `Arrange & start`: `float` rules for resizable floating
+/// apps Spaceman would normally tile, and `tile` rules for built-in default-float utilities tiled
+/// by `plan`. Skips any bundle already listed in `existing_app_wide_bundles` (ASCII
+/// case-insensitive). Never returns a `route` rule.
+pub fn OnboardingRule.for_plan(
+    plan: OnboardingPlan,
+    inventory: OnboardingPlan.Inventory,
+    existing_app_wide_bundles: [str],
+) -> Vec<OnboardingRule> {
+    let out: Vec<OnboardingRule> = []
+    let floats = plan.float_rules(inventory)
+    for bundle_id in move floats {
+        if !OnboardingRule.has_bundle(existing_app_wide_bundles, bundle_id) {
+            out.push(OnboardingRule { bundle_id: move bundle_id, kind: .Float })
+        }
+    }
+    let tiles = plan.tile_rules(inventory)
+    for bundle_id in move tiles {
+        if !OnboardingRule.has_bundle(existing_app_wide_bundles, bundle_id) {
+            out.push(OnboardingRule { bundle_id: move bundle_id, kind: .Tile })
+        }
+    }
+    out
+}
+
+/// The Arrange step's plan and the title-free inventory it was built from.
+@derive(Eq, Show)
+pub struct OnboardingBoard {
+    /// `.None` until the worker has read the open windows.
+    priv inventory: Option<OnboardingPlan.Inventory>
+    pub plan: OnboardingPlan
+}
+
+priv fn OnboardingBoard.empty_inventory() -> OnboardingPlan.Inventory {
+    let all = WorkspaceId.numbered()
+    let workspaces = Vec.with_capacity<WorkspaceId>(ONBOARDING_DEFAULT_BOARD_WORKSPACES)
+    for index in 0..ONBOARDING_DEFAULT_BOARD_WORKSPACES {
+        workspaces.push(all[index])
+    }
+    OnboardingPlan.Inventory {
+        apps: []
+        main: OnboardingPlan.Lane {
+            width: ONBOARDING_DEFAULT_BOARD_WIDTH
+            workspaces: move workspaces
+        }
+        secondary: .None
+    }
+}
+
+/// Empty Arrange board awaiting the worker's open-window inventory.
+pub fn OnboardingBoard.new() -> OnboardingBoard {
+    let empty = OnboardingBoard.empty_inventory()
+    OnboardingBoard {
+        inventory: .None
+        plan: OnboardingPlan.from_inventory(empty)
+    }
+}
+
+impl std.Default for OnboardingBoard {
+    fn default() -> OnboardingBoard { OnboardingBoard.new() }
+}
+
+/// Replaces the board's inventory and rebuilds its suggested `OnboardingPlan`.
+pub fn OnboardingBoard.set_inventory(
+    mut board: OnboardingBoard,
+    move inventory: OnboardingPlan.Inventory,
+) {
+    board.plan = OnboardingPlan.from_inventory(inventory)
+    board.inventory = .Some(move inventory)
+}
+
+/// Whether the worker has delivered an open-window inventory.
+pub fn OnboardingBoard.has_inventory(board: OnboardingBoard) -> bool {
+    board.inventory.is_some()
+}
+
+/// Whether the open windows were read and at most one window would be tiled.
+pub fn OnboardingBoard.is_nothing_to_arrange(board: OnboardingBoard) -> bool {
+    board.inventory.is_some() && board.plan.is_trivial()
+}
+
+/// Every bundle ID shown on the board (tiled or floating), sorted and deduplicated.
+pub fn OnboardingBoard.bundle_ids(board: OnboardingBoard) -> Vec<str> {
+    let seen = std.BTreeSet.new<str>()
+    for workspace in board.plan.workspaces {
+        for tile in workspace.tiles {
+            seen.insert(tile.clone())
+        }
+    }
+    for bundle_id in board.plan.floating {
+        seen.insert(bundle_id.clone())
+    }
+    seen.to_vec_cloned()
+}
+
+/// Moves tile `index` of `from` to the next workspace shown (wrapping). Returns whether it moved.
+pub fn OnboardingBoard.click(
+    mut board: OnboardingBoard,
+    from: WorkspaceId,
+    index: u64,
+) -> bool {
+    let .Some(next) = board.plan.next_workspace(from) else {
+        return false
+    }
+    board.plan.move_tile(from, index, next)
+}
+
+/// Floats `bundle_id`'s windows, or tiles them again on the workspace its role starts on.
+pub fn OnboardingBoard.set_floating(
+    mut board: OnboardingBoard,
+    bundle_id: str,
+    placement: OnboardingPlan.Placement,
+) {
+    let .Some(inventory) = board.inventory.take() else {
+        return
+    }
+    board.plan.set_floating(bundle_id, placement, inventory)
+    board.inventory = .Some(move inventory)
+}
+
+/// App-wide `float` and `tile` rules to persist when confirming `board` via `Arrange & start`.
+/// Returns an empty list before an inventory has arrived. Never returns a `route` rule.
+pub fn OnboardingBoard.arrange_rules(
+    board: OnboardingBoard,
+    existing_app_wide_bundles: [str],
+) -> Vec<OnboardingRule> {
+    match board.inventory {
+        .Some(inventory) => OnboardingRule.for_plan(board.plan, inventory, existing_app_wide_bundles)
+        .None => []
+    }
+}
+
+/// How closing or finishing a tour affects the first-run automatic-tiling hold.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingTour.FinishOutcome {
+    /// Manual tour opened from Settings: leave tiling and `paused-after-skip` untouched.
+    Manual
+    /// `Arrange & start` already released the hold and started (or queued) tiling: leave the
+    /// current tiling state and `paused-after-skip` untouched so an in-flight `Arrange` is not
+    /// cancelled and a subsequent explicit pause is preserved.
+    AlreadyStarted
+    /// Clear `paused-after-skip` and send `UiAction.FinishSetup`.
+    StartTiling
+    /// Persist `paused-after-skip` and send `UiAction.SkipSetup`.
+    PauseAfterSkip
+}
+
+/// Host side effects to synchronize whenever `OnboardingTour` enters a new step.
+@derive(Copy, Eq, Show)
+pub struct OnboardingTour.StepSync {
+    pub step: OnboardingStep
+    pub refresh_conflicts: bool
+    pub request_inventory: bool
+    pub listen_shortcuts: bool
+}
+
+/// Pure, host-independent setup tour coordinator combining flow, conflicts, Arrange board, Try it
+/// sandbox, beat deadlines, and stale `undo_ack` snapshot clamping.
+@derive(Eq, Show)
+pub struct OnboardingTour {
+    pub flow: OnboardingFlow
+    /// Active conflicts read on Setup and Arrange.
+    pub conflicts: Vec<OnboardingConflict>
+    /// The Arrange step's plan and inventory.
+    pub board: OnboardingBoard
+    /// The Try it step's miniature desktop and active beats.
+    pub play: OnboardingDemo.Play
+    /// Concise notice shown on Arrange when Undo could not resize some windows back.
+    pub undo_notice: Option<str>
+    priv advance_at: Option<std.time.Instant>
+    priv recheck_conflicts_at: Option<std.time.Instant>
+    /// Whether `Arrange & start` was pressed during this tour.
+    priv started: bool
+    /// Expected `UiAgentSnapshot.undo_ack` sequence from the latest live `Undo & restore`.
+    /// Snapshots strictly older than this clamp `automatic` to `false`; any snapshot at or newer
+    /// clears it (surviving deduplication and `false -> true` coalescing).
+    priv pending_undo_ack: Option<u64>
+    /// The step whose host side effects were last synchronized.
+    priv synced: Option<OnboardingStep>
+}
+
+priv fn OnboardingTour.from_flow(flow: OnboardingFlow) -> OnboardingTour {
+    OnboardingTour {
+        flow
+        conflicts: []
+        board: OnboardingBoard.new()
+        play: OnboardingDemo.Play.new()
+        undo_notice: .None
+        advance_at: .None
+        recheck_conflicts_at: .None
+        started: false
+        pending_undo_ack: .None
+        synced: .None
+    }
+}
+
+/// Opens a first-run tour from the step returned by `onboarding_launch_step_at`.
+pub fn OnboardingTour.from_launch(
+    step: OnboardingStep,
+    status: OnboardingSetupState,
+) -> OnboardingTour {
+    OnboardingTour.from_flow(OnboardingFlow.new(step, status, .FirstRun))
+}
+
+/// Opens a manual tour from Settings starting on Welcome.
+pub fn OnboardingTour.manual(status: OnboardingSetupState) -> OnboardingTour {
+    OnboardingTour.from_flow(OnboardingFlow.new(.Welcome, status, .Manual))
+}
+
+/// Opens directly on the Arrange preview when resuming from a post-skip pause (or Setup if
+/// Accessibility was revoked).
+pub fn OnboardingTour.resume_arrange(status: OnboardingSetupState) -> OnboardingTour {
+    OnboardingTour.from_flow(OnboardingFlow.resumed_arrange(status))
+}
+
+/// Whether `actual` is at or after `expected` in wrapping `u64` sequence order
+/// (`actual.wrapping_sub(expected) < u64::MAX / 2`), without overflowing.
+priv fn OnboardingTour.undo_ack_reached(actual: u64, expected: u64) -> bool {
+    let half = std.u64.MAX / 2
+    if actual >= expected {
+        actual - expected < half
+    } else {
+        (std.u64.MAX - expected) + actual + 1 < half
+    }
+}
+
+/// Clamps strictly pre-Undo `automatic = .On` agent snapshots to `false` until a snapshot with
+/// `undo_ack >= expected` (wrapping) arrives, clearing both `pending_undo_ack` and the flow's
+/// `awaiting_pause` flag once reached.
+pub fn OnboardingTour.filter_snapshot_automatic(
+    mut tour: OnboardingTour,
+    undo_ack: u64,
+    automatic: ToggleState,
+) -> bool {
+    let pending = tour.pending_undo_ack
+    if pending is .Some(expected) {
+        if OnboardingTour.undo_ack_reached(undo_ack, expected) {
+            tour.pending_undo_ack = .None
+            tour.flow.clear_awaiting_pause()
+        } else {
+            return false
+        }
+    }
+    automatic.is_on()
+}
+
+/// Arms the 700 ms post-grant auto-advance timer after `OnboardingFlow.Effect.AdvanceSoon`.
+pub fn OnboardingTour.arm_advance(mut tour: OnboardingTour, now: std.time.Instant) {
+    tour.advance_at = .Some(now)
+}
+
+/// Consumes the 700 ms post-grant auto-advance timer once due at `now`. Returns `true` when the
+/// caller should send `OnboardingFlow.Input.Continue` (only while still on `.Setup`).
+pub fn OnboardingTour.take_due_advance(mut tour: OnboardingTour, now: std.time.Instant) -> bool {
+    let .Some(at) = tour.advance_at else {
+        return false
+    }
+    let deadline = instant_add(at, duration_from_ms(ONBOARDING_ADVANCE_BEAT_MS))
+    if !instant_ge(now, deadline) {
+        return false
+    }
+    tour.advance_at = .None
+    tour.flow.step() == .Setup
+}
+
+/// Consumes the 450 ms conflict re-check timer once due at `now`.
+pub fn OnboardingTour.take_due_conflict_recheck(
+    mut tour: OnboardingTour,
+    now: std.time.Instant,
+) -> bool {
+    let .Some(at) = tour.recheck_conflicts_at else {
+        return false
+    }
+    let deadline = instant_add(at, duration_from_ms(ONBOARDING_CONFLICT_RECHECK_BEAT_MS))
+    if !instant_ge(now, deadline) {
+        return false
+    }
+    tour.recheck_conflicts_at = .None
+    true
+}
+
+/// Earliest pending timer deadline across auto-advance, conflict re-check, and Try it beats.
+pub fn OnboardingTour.next_deadline(tour: OnboardingTour) -> Option<std.time.Instant> {
+    let advance_due: Option<std.time.Instant> = match tour.advance_at {
+        .Some(at) => .Some(instant_add(at, duration_from_ms(ONBOARDING_ADVANCE_BEAT_MS)))
+        .None => .None
+    }
+    let recheck_due: Option<std.time.Instant> = match tour.recheck_conflicts_at {
+        .Some(at) => .Some(instant_add(at, duration_from_ms(ONBOARDING_CONFLICT_RECHECK_BEAT_MS)))
+        .None => .None
+    }
+    instant_optional_min(instant_optional_min(advance_due, recheck_due), tour.play.due())
+}
+
+/// Replaces `tour.conflicts` with `refreshed` after attempting to resolve `target_key`, arming the
+/// 450 ms re-check beat if the conflict has not cleared yet. Returns whether it is still present.
+pub fn OnboardingTour.note_conflict_refresh(
+    mut tour: OnboardingTour,
+    target_key: str,
+    move refreshed: Vec<OnboardingConflict>,
+    now: std.time.Instant,
+) -> bool {
+    let still_present = OnboardingConflict.apply_refresh(
+        mut tour.conflicts,
+        target_key,
+        move refreshed,
+    )
+    if still_present {
+        tour.recheck_conflicts_at = .Some(now)
+    }
+    still_present
+}
+
+/// Records that `Arrange & start` was applied and resets the Try it sandbox for the live `chords`.
+pub fn OnboardingTour.note_arranged(mut tour: OnboardingTour, chords: [Option<Chord>; 4]) {
+    tour.started = true
+    tour.pending_undo_ack = .None
+    tour.undo_notice = .None
+    tour.play = OnboardingDemo.Play.new()
+    let _ = tour.play.sync_chords(chords)
+}
+
+/// Records that `Undo & restore` was triggered, arming `expected_undo_ack` for live runs and
+/// resetting the Try it sandbox.
+pub fn OnboardingTour.note_undo(mut tour: OnboardingTour, expected_undo_ack: Option<u64>) {
+    tour.started = false
+    tour.pending_undo_ack = expected_undo_ack
+    tour.undo_notice = .None
+    tour.play = OnboardingDemo.Play.new()
+}
+
+/// Synchronizes internal state when `tour.flow.step()` changes and returns the host side effects
+/// to perform, or `.None` when already synchronized to the current step.
+pub fn OnboardingTour.sync_step(
+    mut tour: OnboardingTour,
+    chords: [Option<Chord>; 4],
+) -> Option<OnboardingTour.StepSync> {
+    let step = tour.flow.step()
+    if tour.synced == .Some(step) {
+        return .None
+    }
+    tour.synced = .Some(step)
+    if step != .Arrange {
+        tour.undo_notice = .None
+    }
+    if step == .TryIt {
+        let _ = tour.play.sync_chords(chords)
+    }
+    let refresh_conflicts = match step {
+        .Setup | .Arrange => true
+        .Welcome | .TryIt => false
+    }
+    if refresh_conflicts {
+        tour.recheck_conflicts_at = .None
+    }
+    .Some(OnboardingTour.StepSync {
+        step
+        refresh_conflicts
+        request_inventory: step == .Arrange
+        listen_shortcuts: step == .TryIt
+    })
+}
+
+/// Applies a shortcut press on the Try it step at `now`, then skips any newly reached unbound
+/// lessons and upgrades the sound cue to `.Complete` if skipping finishes the tour. Returns `.None`
+/// when not on `.TryIt`.
+pub fn OnboardingTour.press(
+    mut tour: OnboardingTour,
+    action: OnboardingDemo.Move,
+    chords: [Option<Chord>; 4],
+    now: std.time.Instant,
+) -> Option<OnboardingDemo.Pressed> {
+    if tour.flow.step() != .TryIt {
+        return .None
+    }
+    let pressed = tour.play.press(action, now)
+    let _ = tour.play.sync_chords(chords)
+    let sound: OnboardingDemo.SoundCue = if !pressed.learned {
+        .None
+    } else if tour.play.demo.is_complete() {
+        .Complete
+    } else {
+        .Lesson
+    }
+    .Some(OnboardingDemo.Pressed {
+        moved: pressed.moved
+        learned: pressed.learned
+        sound
+    })
+}
+
+/// Whether a step transition from `before` should be written to `onboarding-step`.
+pub fn OnboardingTour.should_persist_step(tour: OnboardingTour, before: OnboardingStep) -> bool {
+    !tour.flow.is_manual() && tour.flow.step() != before
+}
+
+/// Determines how ending `tour` resolves the first-run automatic-tiling hold.
+pub fn OnboardingTour.finish_outcome(
+    tour: OnboardingTour,
+    start_tiling: ToggleState,
+    live_tiling: ToggleState,
+) -> OnboardingTour.FinishOutcome {
+    if tour.flow.is_manual() {
+        return .Manual
+    }
+    if start_tiling.is_on() {
+        return .StartTiling
+    }
+    if tour.started {
+        return .AlreadyStarted
+    }
+    let tiling_live = tour.pending_undo_ack.is_none() && live_tiling.is_on()
+    if tour.flow.snapshot().tiling || tiling_live {
+        .StartTiling
+    } else {
+        .PauseAfterSkip
+    }
+}

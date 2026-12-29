@@ -842,8 +842,8 @@ test "settings_update_detail_extraction_and_banner_independence" {
     assert settings_update_detail(.Failed, .Some(failed_msg.clone()), .None) == .Some(failed_msg.clone())
 }
 
-test "settings_preview_scenes_all_38_resolve" {
-    assert PREVIEW_SCENE_NAMES.len() == 38u64
+test "settings_preview_scenes_all_45_resolve" {
+    assert PREVIEW_SCENE_NAMES.len() == 45u64
     for name in PREVIEW_SCENE_NAMES {
         let spec = build_preview_spec(name)
         assert spec.is_some()
@@ -853,5 +853,40 @@ test "settings_preview_scenes_all_38_resolve" {
                 assert found.height_pt == 660u32
             }
         }
+        if std.text.starts_with(name, "onboarding-") {
+            if spec is .Some(found) {
+                assert found.width_pt == 860u32
+                assert found.height_pt == 640u32
+                assert found.scene is .Onboarding
+            }
+        }
     }
+    assert build_preview_spec("onboarding-welcome").is_some()
+    assert build_preview_spec("onboarding-welcome-light").is_some()
+    assert build_preview_spec("onboarding-setup").is_some()
+    assert build_preview_spec("onboarding-setup-waiting").is_some()
+    assert build_preview_spec("onboarding-arrange").is_some()
+    assert build_preview_spec("onboarding-try-it").is_some()
+    assert build_preview_spec("onboarding-try-it-done").is_some()
+}
+
+test "settings_action_run_setup_enqueues_open_setup" {
+    let start = std.time.Instant { ns: 1_000_000_000u64 }
+    let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+    let paths = backend_test_paths("/tmp/blood-spaceman-run-setup-test")
+    let queued = provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        handle_settings_action(shared, paths, .RunSetup)
+    }
+    assert queued
+    let actions = shared.with_mutex { mut s => std.mem.replace(mut s.actions, []) }
+    assert actions.len() == 1u64
+    assert actions[0] is .OpenSetup
+    std.sync.Shared.release_mutex(move shared)
 }

@@ -166,10 +166,12 @@ priv fn agent_skip_setup(mut agent: AppLoop) needs { LoopHost, spaceman.InputPor
     agent.ui_dirty = true
 }
 
-/// Opens the Arrange preview board when the user manually resumes after skipping setup.
+/// Opens the Arrange preview board (or brings an active first-run tour forward) when the user
+/// resumes from the UI while setup still holds tiling or after skipping setup.
 priv fn agent_resume_via_arrange_preview(mut agent: AppLoop) needs { LoopHost } {
     let trusted = agent_refresh_accessibility(mut agent)
     agent.awaiting_accessibility = !trusted
+    let was_held = tiling_startup_is_held(agent.startup_tiling)
     tiling_startup_open_arrange_preview(mut agent.startup_tiling)
     LoopHost.set_status_text(agent_paused_status(agent))
     agent.ui_dirty = false
@@ -177,7 +179,9 @@ priv fn agent_resume_via_arrange_preview(mut agent: AppLoop) needs { LoopHost } 
     match try LoopHost.open_arrange() {
         .Ok(()) => {}
         .Err(error) => {
-            tiling_startup_mark_skipped(mut agent.startup_tiling)
+            if !was_held {
+                tiling_startup_mark_skipped(mut agent.startup_tiling)
+            }
             LoopHost.set_status_text("Could not open Setup: ${error.message}")
             agent.ui_dirty = true
         }

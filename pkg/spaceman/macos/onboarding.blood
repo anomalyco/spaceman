@@ -1,0 +1,637 @@
+/// Native Setup Tour (Onboarding) window data model, `SM_WIRE_ONBOARDING` (kind 17) encoder,
+/// conflict-probe reply decoder, and `SM_EVENT_ONBOARDING_ACTION` (kind 9) decoder.
+///
+/// Completely independent of `spaceman.runtime`: depends only on `spaceman` and `std`.
+///
+/// Privacy invariant: zero observed window titles, `AXDocument` paths, or `window-memory.json`
+/// entries ever enter any `OnboardingWindow.*` type or wire payload. Arrange tiles and floating
+/// chips carry bundle identifiers only; `TryIt.prompt_title` is a static lesson label.
+namespace spaceman.macos
+
+/// Maximum number of conflicts encoded or decoded in one onboarding payload.
+pub const ONBOARDING_MAX_CONFLICTS: u64 = 16u64
+/// Maximum number of workspace cards encoded in one Arrange snapshot.
+pub const ONBOARDING_MAX_WORKSPACES: u64 = 16u64
+/// Maximum number of tiles encoded per workspace card in one Arrange snapshot.
+pub const ONBOARDING_MAX_TILES: u64 = 32u64
+/// Maximum number of floating app bundle IDs encoded in one Arrange snapshot.
+pub const ONBOARDING_MAX_FLOATING: u64 = 32u64
+/// Maximum number of keycap glyphs encoded per shortcut or prompt tray.
+pub const ONBOARDING_MAX_KEYCAPS: u64 = 8u64
+/// Maximum number of Try-it progress marks encoded in one snapshot.
+pub const ONBOARDING_MAX_LESSONS: u8 = 12u8
+
+// `SM_WIRE_ONBOARDING` (kind 17) operation tags.
+priv const ONBOARDING_OP_OPEN: u8 = 0u8
+priv const ONBOARDING_OP_UPDATE: u8 = 1u8
+priv const ONBOARDING_OP_CLOSE: u8 = 2u8
+priv const ONBOARDING_OP_CONFLICTS: u8 = 3u8
+
+// `SM_WIRE_ONBOARDING` flags0 bitmask.
+priv const ONBOARDING_F0_REDUCE_MOTION: u8 = 1u8
+priv const ONBOARDING_F0_READY: u8 = 2u8
+priv const ONBOARDING_F0_TILING: u8 = 4u8
+priv const ONBOARDING_F0_CAN_GO_BACK: u8 = 8u8
+priv const ONBOARDING_F0_MANUAL: u8 = 16u8
+priv const ONBOARDING_F0_LAUNCH_AT_LOGIN: u8 = 32u8
+priv const ONBOARDING_F0_FLOAT_WINDOW: u8 = 64u8
+priv const ONBOARDING_F0_NOTHING_TO_ARRANGE: u8 = 128u8
+
+// `SM_WIRE_ONBOARDING` flags1 bitmask.
+priv const ONBOARDING_F1_SHOW_MODIFIER_PICKER: u8 = 1u8
+
+// Conflict-probe reply flag bits and conflict kind tags.
+priv const ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER: u8 = 1u8
+priv const ONBOARDING_CONFLICT_FLAG_EDGE_TILING: u8 = 2u8
+priv const ONBOARDING_CONFLICT_FLAG_ALL: u8 = 3u8
+
+priv const ONBOARDING_CONFLICT_STAGE_MANAGER: u8 = 0u8
+priv const ONBOARDING_CONFLICT_EDGE_TILING: u8 = 1u8
+priv const ONBOARDING_CONFLICT_WINDOW_MANAGER: u8 = 2u8
+
+// `SM_EVENT_ONBOARDING_ACTION` (kind 9) command tags.
+priv const ONBOARDING_ACTION_CLOSED: u8 = 1u8
+priv const ONBOARDING_ACTION_DISMISS: u8 = 2u8
+priv const ONBOARDING_ACTION_CONTINUE: u8 = 3u8
+priv const ONBOARDING_ACTION_BACK: u8 = 4u8
+priv const ONBOARDING_ACTION_SKIP: u8 = 5u8
+priv const ONBOARDING_ACTION_UNDO: u8 = 6u8
+priv const ONBOARDING_ACTION_GRANT_ACCESSIBILITY: u8 = 7u8
+priv const ONBOARDING_ACTION_TOGGLE_LAUNCH_AT_LOGIN: u8 = 8u8
+priv const ONBOARDING_ACTION_RESOLVE_CONFLICT: u8 = 9u8
+priv const ONBOARDING_ACTION_CYCLE_TILE: u8 = 10u8
+priv const ONBOARDING_ACTION_MOVE_TILE: u8 = 11u8
+priv const ONBOARDING_ACTION_SET_FLOATING: u8 = 12u8
+priv const ONBOARDING_ACTION_SET_SHORTCUT_MODIFIER: u8 = 13u8
+priv const ONBOARDING_ACTION_KEY_PRESSED: u8 = 14u8
+priv const ONBOARDING_ACTION_MODIFIERS_CHANGED: u8 = 15u8
+
+/// One of the four steps in the native Setup Tour window.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingWindow.Step {
+    Welcome
+    Setup
+    Arrange
+    TryIt
+}
+
+pub fn OnboardingWindow.Step.to_wire(step: OnboardingWindow.Step) -> u8 {
+    match step {
+        .Welcome => 0u8
+        .Setup => 1u8
+        .Arrange => 2u8
+        .TryIt => 3u8
+    }
+}
+
+/// Direction of the transition into the current step.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingWindow.Direction {
+    None
+    Forward
+    Backward
+}
+
+pub fn OnboardingWindow.Direction.to_wire(direction: OnboardingWindow.Direction) -> u8 {
+    match direction {
+        .None => 0u8
+        .Forward => 1u8
+        .Backward => 2u8
+    }
+}
+
+/// Accessibility permission control state shown on the Setup step.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingWindow.PermissionState {
+    Missing
+    Waiting
+    Granted
+}
+
+pub fn OnboardingWindow.PermissionState.to_wire(state: OnboardingWindow.PermissionState) -> u8 {
+    match state {
+        .Missing => 0u8
+        .Waiting => 1u8
+        .Granted => 2u8
+    }
+}
+
+/// Launch-at-login registration status displayed beside the onboarding checkbox.
+@derive(Eq, Show)
+pub enum OnboardingWindow.LoginStatus {
+    Off
+    On
+    NeedsApproval
+    Failed { message: str }
+}
+
+/// Quiet macOS system sound cue played only when a real user completes a Try-it lesson.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingWindow.SoundCue {
+    None
+    Tick
+    Chime
+}
+
+pub fn OnboardingWindow.SoundCue.to_wire(cue: OnboardingWindow.SoundCue) -> u8 {
+    match cue {
+        .None => 0u8
+        .Tick => 1u8
+        .Chime => 2u8
+    }
+}
+
+/// A macOS feature or running window manager that competes with Spaceman for windows.
+@derive(Eq, Show)
+pub enum OnboardingWindow.Conflict {
+    StageManager
+    EdgeTiling
+    WindowManager {
+        pid: i32
+        bundle_id: str
+        name: str
+    }
+}
+
+/// Wire kind tag passed to `spaceman_mac_onboarding_resolve_conflict`.
+pub fn OnboardingWindow.Conflict.kind_tag(conflict: OnboardingWindow.Conflict) -> u8 {
+    match conflict {
+        .StageManager => ONBOARDING_CONFLICT_STAGE_MANAGER
+        .EdgeTiling => ONBOARDING_CONFLICT_EDGE_TILING
+        .WindowManager => ONBOARDING_CONFLICT_WINDOW_MANAGER
+    }
+}
+
+/// Target PID passed to `spaceman_mac_onboarding_resolve_conflict` (`0` for macOS switches).
+pub fn OnboardingWindow.Conflict.target_pid(conflict: OnboardingWindow.Conflict) -> i32 {
+    match conflict {
+        .StageManager => 0i32
+        .EdgeTiling => 0i32
+        .WindowManager { pid, bundle_id: _, name: _ } => pid
+    }
+}
+
+/// One workspace card on the Arrange step (title-free: bundle IDs only).
+@derive(Eq, Show)
+pub struct OnboardingWindow.WorkspaceCard {
+    pub workspace: spaceman.WorkspaceId
+    pub screen: spaceman.OnboardingPlan.Screen = .Main
+    pub label: str
+    pub keycaps: Vec<str> = []
+    pub tiles: Vec<str> = []
+}
+
+/// Layout mode of one workspace inside the Try-it miniature desktop.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingWindow.DemoMode {
+    Tiled
+    Floated
+    Fullscreen
+}
+
+pub fn OnboardingWindow.DemoMode.to_wire(mode: OnboardingWindow.DemoMode) -> u8 {
+    match mode {
+        .Tiled => 0u8
+        .Floated => 1u8
+        .Fullscreen => 2u8
+    }
+}
+
+/// Which of the two miniature windows has focus on a Try-it workspace.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingWindow.DemoSlot {
+    First
+    Second
+}
+
+pub fn OnboardingWindow.DemoSlot.to_wire(slot: OnboardingWindow.DemoSlot) -> u8 {
+    match slot {
+        .First => 0u8
+        .Second => 1u8
+    }
+}
+
+/// One of the two workspaces shown in the Try-it miniature desktop.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct OnboardingWindow.DemoDesk {
+    pub mode: OnboardingWindow.DemoMode = .Tiled
+    pub focus: OnboardingWindow.DemoSlot = .First
+}
+
+/// What the prompt card under the Try-it miniature desktop shows.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingWindow.PromptKind {
+    Lesson
+    LessonLearned
+    Ready
+}
+
+pub fn OnboardingWindow.PromptKind.to_wire(kind: OnboardingWindow.PromptKind) -> u8 {
+    match kind {
+        .Lesson => 0u8
+        .LessonLearned => 1u8
+        .Ready => 2u8
+    }
+}
+
+/// One keycap inside the Try-it prompt tray, with its pressed/held visual state.
+@derive(Eq, Show)
+pub struct OnboardingWindow.Keycap {
+    pub legend: str
+    pub down: bool = false
+}
+
+/// State of the Try-it miniature desktop, prompt card, and modifier picker.
+@derive(Eq, Show)
+pub struct OnboardingWindow.TryIt {
+    pub workspace: OnboardingWindow.DemoSlot = .First
+    pub first_desk: OnboardingWindow.DemoDesk = OnboardingWindow.DemoDesk {}
+    pub second_desk: OnboardingWindow.DemoDesk = OnboardingWindow.DemoDesk {}
+    pub learned_count: u8 = 0u8
+    pub lesson_count: u8 = 7u8
+    pub prompt_kind: OnboardingWindow.PromptKind = .Lesson
+    pub prompt_index: u8 = 0u8
+    /// Static lesson prompt (for example `"Switch to workspace 2"`), never a window title.
+    pub prompt_title: str = "Switch to workspace 2"
+    pub prompt_keycaps: Vec<OnboardingWindow.Keycap> = []
+    pub show_modifier_picker: bool = true
+    pub shortcut_modifier: str = "alt"
+}
+
+/// Full snapshot rendered by the native Setup Tour window.
+@derive(Eq, Show)
+pub struct OnboardingWindow.Snapshot {
+    pub appearance: SettingsWindow.Appearance = .System
+    pub step: OnboardingWindow.Step = .Welcome
+    pub direction: OnboardingWindow.Direction = .None
+    pub step_index: u8 = 0u8
+    pub step_count: u8 = 4u8
+    pub accessibility: OnboardingWindow.PermissionState = .Missing
+    pub reduce_motion: bool = false
+    pub ready: bool = false
+    pub tiling: bool = false
+    pub can_go_back: bool = false
+    pub manual: bool = false
+    pub launch_at_login: bool = true
+    pub float_window: bool = false
+    pub nothing_to_arrange: bool = false
+    pub login_status: OnboardingWindow.LoginStatus = .Off
+    pub permission_list_name: str = "Accessibility"
+    pub permission_waiting_hint: str = ""
+    pub undo_notice: Option<str> = .None
+    pub conflicts: Vec<OnboardingWindow.Conflict> = []
+    pub workspaces: Vec<OnboardingWindow.WorkspaceCard> = []
+    pub floating: Vec<str> = []
+    pub try_it: OnboardingWindow.TryIt = OnboardingWindow.TryIt {}
+}
+
+/// Command sent from Blood to `Host.apply_onboarding` (or `PreviewScene.Onboarding`).
+@derive(Eq, Show)
+pub enum OnboardingWindow.Command {
+    Open { snapshot: OnboardingWindow.Snapshot }
+    Update { snapshot: OnboardingWindow.Snapshot }
+    Close
+}
+
+/// User action emitted by the native Setup Tour window (`SM_EVENT_ONBOARDING_ACTION`).
+@derive(Eq, Show)
+pub enum OnboardingWindow.Action {
+    Closed
+    Dismiss
+    Continue
+    Back
+    Skip
+    Undo
+    GrantAccessibility
+    ToggleLaunchAtLogin
+    ResolveConflict { conflict: OnboardingWindow.Conflict }
+    CycleTile { from: spaceman.WorkspaceId, index: u32 }
+    MoveTile { from: spaceman.WorkspaceId, index: u32, to: spaceman.WorkspaceId }
+    SetFloating { bundle_id: str, placement: spaceman.OnboardingPlan.Placement }
+    SetShortcutModifier { modifier: str }
+    KeyPressed {
+        key_code: u16
+        modifiers: spaceman.Modifiers
+        characters: str
+    }
+    ModifiersChanged { modifiers: spaceman.Modifiers }
+}
+
+// ---------------------------------------------------------------------------
+// `SM_WIRE_ONBOARDING` (kind 17) encoder
+// ---------------------------------------------------------------------------
+
+priv fn onboarding_screen_to_wire(screen: spaceman.OnboardingPlan.Screen) -> u8 {
+    match screen {
+        .Main => 0u8
+        .Secondary => 1u8
+    }
+}
+
+priv fn onboarding_write_conflict(mut out: Vec<u8>, conflict: OnboardingWindow.Conflict) {
+    match conflict {
+        .StageManager => {
+            wire_write_u8(mut out, ONBOARDING_CONFLICT_STAGE_MANAGER)
+            wire_write_i32(mut out, 0i32)
+            wire_write_str(mut out, "")
+            wire_write_str(mut out, "")
+        }
+        .EdgeTiling => {
+            wire_write_u8(mut out, ONBOARDING_CONFLICT_EDGE_TILING)
+            wire_write_i32(mut out, 0i32)
+            wire_write_str(mut out, "")
+            wire_write_str(mut out, "")
+        }
+        .WindowManager { pid, bundle_id, name } => {
+            wire_write_u8(mut out, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+            wire_write_i32(mut out, if pid < 0i32 { 0i32 } else { pid })
+            wire_write_str(mut out, bundle_id)
+            wire_write_str(mut out, name)
+        }
+    }
+}
+
+priv fn onboarding_write_snapshot(
+    mut out: Vec<u8>,
+    operation: u8,
+    snapshot: OnboardingWindow.Snapshot,
+) {
+    wire_write_u8(mut out, operation)
+    wire_write_u8(mut out, snapshot.appearance.to_wire())
+    wire_write_u8(mut out, snapshot.step.to_wire())
+    wire_write_u8(mut out, snapshot.direction.to_wire())
+    let step_count = std.num.min(snapshot.step_count, 4u8)
+    let step_index = if step_count == 0u8 {
+        0u8
+    } else {
+        std.num.min(snapshot.step_index, step_count - 1u8)
+    }
+    wire_write_u8(mut out, step_index)
+    wire_write_u8(mut out, step_count)
+    wire_write_u8(mut out, snapshot.accessibility.to_wire())
+
+    let flags0: u8 = 0u8
+    if snapshot.reduce_motion { flags0 = flags0 | ONBOARDING_F0_REDUCE_MOTION }
+    if snapshot.ready { flags0 = flags0 | ONBOARDING_F0_READY }
+    if snapshot.tiling { flags0 = flags0 | ONBOARDING_F0_TILING }
+    if snapshot.can_go_back { flags0 = flags0 | ONBOARDING_F0_CAN_GO_BACK }
+    if snapshot.manual { flags0 = flags0 | ONBOARDING_F0_MANUAL }
+    if snapshot.launch_at_login { flags0 = flags0 | ONBOARDING_F0_LAUNCH_AT_LOGIN }
+    if snapshot.float_window { flags0 = flags0 | ONBOARDING_F0_FLOAT_WINDOW }
+    if snapshot.nothing_to_arrange { flags0 = flags0 | ONBOARDING_F0_NOTHING_TO_ARRANGE }
+    let flags1: u8 = if snapshot.try_it.show_modifier_picker {
+        ONBOARDING_F1_SHOW_MODIFIER_PICKER
+    } else {
+        0u8
+    }
+    wire_write_u8(mut out, flags0)
+    wire_write_u8(mut out, flags1)
+
+    match snapshot.login_status {
+        .Off => {
+            wire_write_u8(mut out, SM_LOGIN_DISABLED.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .On => {
+            wire_write_u8(mut out, SM_LOGIN_ENABLED.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .NeedsApproval => {
+            wire_write_u8(mut out, SM_LOGIN_REQUIRES_APPROVAL.to_u8())
+            wire_write_optional_str(mut out, .None)
+        }
+        .Failed { message } => {
+            wire_write_u8(mut out, SM_SETTINGS_LOGIN_FAILED)
+            wire_write_u8(mut out, 1u8)
+            wire_write_str(mut out, message)
+        }
+    }
+
+    wire_write_str(mut out, snapshot.permission_list_name)
+    wire_write_str(mut out, snapshot.permission_waiting_hint)
+    wire_write_optional_str(mut out, snapshot.undo_notice)
+
+    let conflict_count = std.num.min(snapshot.conflicts.len(), ONBOARDING_MAX_CONFLICTS)
+    wire_write_u16(mut out, conflict_count.to_u16())
+    for i in 0..conflict_count {
+        onboarding_write_conflict(mut out, snapshot.conflicts[i])
+    }
+
+    let workspace_count = std.num.min(snapshot.workspaces.len(), ONBOARDING_MAX_WORKSPACES)
+    wire_write_u16(mut out, workspace_count.to_u16())
+    for i in 0..workspace_count {
+        let card = snapshot.workspaces[i]
+        wire_write_workspace(mut out, card.workspace)
+        wire_write_u8(mut out, onboarding_screen_to_wire(card.screen))
+        wire_write_str(mut out, card.label)
+        let keycap_count = std.num.min(card.keycaps.len(), ONBOARDING_MAX_KEYCAPS)
+        wire_write_u8(mut out, keycap_count.to_u8())
+        for j in 0..keycap_count {
+            wire_write_str(mut out, card.keycaps[j])
+        }
+        let tile_count = std.num.min(card.tiles.len(), ONBOARDING_MAX_TILES)
+        wire_write_u16(mut out, tile_count.to_u16())
+        for j in 0..tile_count {
+            wire_write_str(mut out, card.tiles[j])
+        }
+    }
+
+    let floating_count = std.num.min(snapshot.floating.len(), ONBOARDING_MAX_FLOATING)
+    wire_write_u16(mut out, floating_count.to_u16())
+    for i in 0..floating_count {
+        wire_write_str(mut out, snapshot.floating[i])
+    }
+
+    let demo = snapshot.try_it
+    wire_write_u8(mut out, demo.workspace.to_wire())
+    wire_write_u8(mut out, demo.first_desk.mode.to_wire())
+    wire_write_u8(mut out, demo.first_desk.focus.to_wire())
+    wire_write_u8(mut out, demo.second_desk.mode.to_wire())
+    wire_write_u8(mut out, demo.second_desk.focus.to_wire())
+    let lesson_count = std.num.min(demo.lesson_count, ONBOARDING_MAX_LESSONS)
+    let learned_count = std.num.min(demo.learned_count, lesson_count)
+    let prompt_index = std.num.min(demo.prompt_index, lesson_count)
+    wire_write_u8(mut out, learned_count)
+    wire_write_u8(mut out, lesson_count)
+    wire_write_u8(mut out, demo.prompt_kind.to_wire())
+    wire_write_u8(mut out, prompt_index)
+    wire_write_str(mut out, demo.prompt_title)
+    let prompt_cap_count = std.num.min(demo.prompt_keycaps.len(), ONBOARDING_MAX_KEYCAPS)
+    wire_write_u8(mut out, prompt_cap_count.to_u8())
+    for i in 0..prompt_cap_count {
+        let cap = demo.prompt_keycaps[i]
+        wire_write_str(mut out, cap.legend)
+        wire_write_u8(mut out, if cap.down { 1u8 } else { 0u8 })
+    }
+    wire_write_str(mut out, demo.shortcut_modifier)
+}
+
+/// Encodes an `OnboardingWindow.Command` as `SM_WIRE_ONBOARDING` (SMW1 v1, kind 17).
+priv fn onboarding_encode(command: OnboardingWindow.Command) -> Vec<u8> {
+    match command {
+        .Close => {
+            let out = wire_begin(SM_WIRE_ONBOARDING, 16u64)
+            wire_write_u8(mut out, ONBOARDING_OP_CLOSE)
+            out
+        }
+        .Open { snapshot } => {
+            let out = wire_begin(SM_WIRE_ONBOARDING, 512u64)
+            onboarding_write_snapshot(mut out, ONBOARDING_OP_OPEN, snapshot)
+            out
+        }
+        .Update { snapshot } => {
+            let out = wire_begin(SM_WIRE_ONBOARDING, 512u64)
+            onboarding_write_snapshot(mut out, ONBOARDING_OP_UPDATE, snapshot)
+            out
+        }
+    }
+}
+
+/// Encodes an `OnboardingWindow.Snapshot` for `SM_PREVIEW_ONBOARDING` (always as `.Open`).
+priv fn onboarding_encode_preview(snapshot: OnboardingWindow.Snapshot) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_ONBOARDING, 512u64)
+    onboarding_write_snapshot(mut out, ONBOARDING_OP_OPEN, snapshot)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Conflict-probe reply decoder (`spaceman_mac_onboarding_read_conflicts`)
+// ---------------------------------------------------------------------------
+
+/// Decodes the `SM_WIRE_ONBOARDING` (`op = 3`) reply returned by
+/// `spaceman_mac_onboarding_read_conflicts`.
+priv fn onboarding_decode_conflicts(
+    data: [u8],
+) -> Vec<OnboardingWindow.Conflict> fails { Error } {
+    let cursor = wire_cursor_new()
+    wire_read_header(data, mut cursor, SM_WIRE_ONBOARDING)?
+    let operation = wire_read_u8(data, mut cursor)?
+    if operation != ONBOARDING_OP_CONFLICTS {
+        fail Error.wire("unexpected onboarding conflicts operation $operation")
+    }
+    let flags = wire_read_u8(data, mut cursor)?
+    if flags > ONBOARDING_CONFLICT_FLAG_ALL {
+        fail Error.wire("invalid onboarding conflict flags $flags")
+    }
+    let count = wire_read_u16(data, mut cursor)?.to_u64()
+    if count > ONBOARDING_MAX_CONFLICTS {
+        fail Error.wire("onboarding conflict count $count exceeds cap")
+    }
+    let found: Vec<OnboardingWindow.Conflict> = []
+    if (flags & ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER) != 0u8 {
+        found.push(.StageManager)
+    }
+    if (flags & ONBOARDING_CONFLICT_FLAG_EDGE_TILING) != 0u8 {
+        found.push(.EdgeTiling)
+    }
+    for _ in 0..count {
+        let pid = wire_read_i32(data, mut cursor)?
+        if pid <= 1i32 {
+            fail Error.wire("invalid conflicting window manager pid $pid")
+        }
+        let bundle_id = wire_read_str(data, mut cursor)?
+        let name = wire_read_str(data, mut cursor)?
+        if name.is_empty() {
+            fail Error.wire("empty conflicting window manager name")
+        }
+        found.push(.WindowManager { pid, bundle_id, name })
+    }
+    wire_expect_end(data, cursor)?
+    found
+}
+
+// ---------------------------------------------------------------------------
+// `SM_EVENT_ONBOARDING_ACTION` (kind 9) decoder
+// ---------------------------------------------------------------------------
+
+priv fn onboarding_read_conflict(
+    payload: [u8],
+    mut cursor: WireCursor,
+) -> OnboardingWindow.Conflict fails { Error } {
+    let kind = wire_read_u8(payload, mut cursor)?
+    let pid = wire_read_i32(payload, mut cursor)?
+    let bundle_id = wire_read_str(payload, mut cursor)?
+    let name = wire_read_str(payload, mut cursor)?
+    if kind == ONBOARDING_CONFLICT_STAGE_MANAGER {
+        if pid != 0i32 || !bundle_id.is_empty() || !name.is_empty() {
+            fail Error.wire("unexpected fields on Stage Manager conflict action")
+        }
+        .StageManager
+    } else if kind == ONBOARDING_CONFLICT_EDGE_TILING {
+        if pid != 0i32 || !bundle_id.is_empty() || !name.is_empty() {
+            fail Error.wire("unexpected fields on edge tiling conflict action")
+        }
+        .EdgeTiling
+    } else if kind == ONBOARDING_CONFLICT_WINDOW_MANAGER {
+        if pid < 0i32 || name.is_empty() {
+            fail Error.wire("invalid window manager conflict action")
+        }
+        .WindowManager { pid, bundle_id, name }
+    } else {
+        fail Error.wire("unknown onboarding conflict kind $kind")
+    }
+}
+
+/// Decodes one `SM_EVENT_ONBOARDING_ACTION` payload (no SMW1 header, strictly `<= 4096` bytes).
+priv fn onboarding_decode_action(payload: [u8]) -> OnboardingWindow.Action fails { Error } {
+    if payload.len() > SM_EVENT_MAX_PAYLOAD {
+        fail Error.wire("onboarding action payload exceeds 4096 bytes")
+    }
+    let cursor = wire_cursor_new()
+    let command = wire_read_u8(payload, mut cursor)?
+    let action: OnboardingWindow.Action = if command == ONBOARDING_ACTION_CLOSED {
+        .Closed
+    } else if command == ONBOARDING_ACTION_DISMISS {
+        .Dismiss
+    } else if command == ONBOARDING_ACTION_CONTINUE {
+        .Continue
+    } else if command == ONBOARDING_ACTION_BACK {
+        .Back
+    } else if command == ONBOARDING_ACTION_SKIP {
+        .Skip
+    } else if command == ONBOARDING_ACTION_UNDO {
+        .Undo
+    } else if command == ONBOARDING_ACTION_GRANT_ACCESSIBILITY {
+        .GrantAccessibility
+    } else if command == ONBOARDING_ACTION_TOGGLE_LAUNCH_AT_LOGIN {
+        .ToggleLaunchAtLogin
+    } else if command == ONBOARDING_ACTION_RESOLVE_CONFLICT {
+        let conflict = onboarding_read_conflict(payload, mut cursor)?
+        .ResolveConflict { conflict }
+    } else if command == ONBOARDING_ACTION_CYCLE_TILE {
+        let from = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
+        let index = wire_read_u32(payload, mut cursor)?
+        .CycleTile { from, index }
+    } else if command == ONBOARDING_ACTION_MOVE_TILE {
+        let from = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
+        let index = wire_read_u32(payload, mut cursor)?
+        let to = wire_decode_workspace(wire_read_u8(payload, mut cursor)?)?
+        .MoveTile { from, index, to }
+    } else if command == ONBOARDING_ACTION_SET_FLOATING {
+        let bundle_id = wire_read_str(payload, mut cursor)?
+        if bundle_id.is_empty() {
+            fail Error.wire("empty bundle ID in onboarding set-floating action")
+        }
+        let floating = wire_read_bool(payload, mut cursor)?
+        let placement: spaceman.OnboardingPlan.Placement = if floating { .Floating } else { .Tiled }
+        .SetFloating { bundle_id, placement }
+    } else if command == ONBOARDING_ACTION_SET_SHORTCUT_MODIFIER {
+        let modifier = wire_read_str(payload, mut cursor)?
+        if modifier.is_empty() {
+            fail Error.wire("empty modifier in onboarding set-modifier action")
+        }
+        .SetShortcutModifier { modifier }
+    } else if command == ONBOARDING_ACTION_KEY_PRESSED {
+        let key_code = wire_read_u16(payload, mut cursor)?
+        let modifiers = settings_decode_modifiers(wire_read_u8(payload, mut cursor)?)?
+        let characters = wire_read_str(payload, mut cursor)?
+        .KeyPressed { key_code, modifiers, characters }
+    } else if command == ONBOARDING_ACTION_MODIFIERS_CHANGED {
+        let modifiers = settings_decode_modifiers(wire_read_u8(payload, mut cursor)?)?
+        .ModifiersChanged { modifiers }
+    } else {
+        fail Error.wire("unknown onboarding action command $command")
+    }
+    wire_expect_end(payload, cursor)?
+    action
+}

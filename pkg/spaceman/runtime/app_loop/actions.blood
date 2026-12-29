@@ -186,11 +186,11 @@ priv fn agent_handle_ui_action(
                 }
                 LoopHost.set_status_text(status)
             } else if worker_dispatch_is_restoring_or_pending(agent.worker)
-                && (tiling_startup_is_paused_after_skip(agent.startup_tiling)
+                && (tiling_startup_prevents_startup(agent.startup_tiling)
                     || !worker_dispatch_is_pause_retry_due(agent.worker))
             {
                 LoopHost.set_status_text("Restoring windows...")
-            } else if tiling_startup_is_paused_after_skip(agent.startup_tiling) {
+            } else if tiling_startup_prevents_startup(agent.startup_tiling) {
                 agent_resume_via_arrange_preview(mut agent)
             } else {
                 agent_resume_ending_pause_retries(mut agent)

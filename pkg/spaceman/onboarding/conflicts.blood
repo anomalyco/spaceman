@@ -1,0 +1,181 @@
+/// Pure model of macOS features and running applications that would fight Spaceman for the same
+/// windows: Stage Manager (`com.apple.WindowManager` key `GloballyEnabled`), macOS 15+ edge tiling
+/// (`EnableTilingByEdgeDrag`, `EnableTopTilingByEdgeDrag`, `EnableTilingOptionAccelerator`), and
+/// other running window managers.
+///
+/// Zero capabilities, zero FFI, zero unsafe, and zero window titles or `AXDocument` paths.
+namespace spaceman
+
+/// First macOS major version that includes edge tiling (on until turned off).
+pub const EDGE_TILING_SINCE_MAJOR: i64 = 15
+
+/// One known conflicting macOS window manager entry.
+@derive(Eq, Show)
+pub struct KnownWindowManager {
+    pub bundle_id: str
+    pub name: str
+}
+
+/// Known conflicting macOS window managers, matching the oracle `KNOWN_WINDOW_MANAGERS` table.
+pub const KNOWN_WINDOW_MANAGERS: [KnownWindowManager; 9] = [
+    KnownWindowManager { bundle_id: "bobko.aerospace", name: "AeroSpace" },
+    KnownWindowManager { bundle_id: "com.amethyst.Amethyst", name: "Amethyst" },
+    KnownWindowManager { bundle_id: "com.knollsoft.Rectangle", name: "Rectangle" },
+    KnownWindowManager { bundle_id: "com.knollsoft.Hookshot", name: "Rectangle Pro" },
+    KnownWindowManager { bundle_id: "com.crowdcafe.windowmagnet", name: "Magnet" },
+    KnownWindowManager { bundle_id: "com.hegenberg.BetterSnapTool", name: "BetterSnapTool" },
+    KnownWindowManager { bundle_id: "com.KaiMrgn.Loop", name: "Loop" },
+    KnownWindowManager { bundle_id: "co.soffes.Swish", name: "Swish" },
+    KnownWindowManager { bundle_id: "com.highlyopinionated.swish", name: "Swish" },
+]
+
+/// One active feature or running application that conflicts with Spaceman.
+@derive(Eq, Show)
+pub enum OnboardingConflict {
+    StageManager
+    EdgeTiling
+    /// Another window manager that is currently running.
+    OtherWindowManager {
+        bundle_id: str
+        name: str
+        pid: i32
+    }
+}
+
+/// Title-free running-process record inspected for conflicting window managers.
+@derive(Eq, Show)
+pub struct OnboardingConflict.RunningApp {
+    pub bundle_id: Option<str> = .None
+    pub executable: Option<str> = .None
+    pub pid: i32 = 0
+}
+
+/// Raw snapshot of `com.apple.WindowManager` preferences and running applications.
+@derive(Eq, Show)
+pub struct OnboardingConflict.Probe {
+    /// `GloballyEnabled` in `com.apple.WindowManager` (`.None` when unset).
+    pub stage_manager: Option<bool> = .None
+    /// `EnableTilingByEdgeDrag`, `EnableTopTilingByEdgeDrag`, and
+    /// `EnableTilingOptionAccelerator` in `com.apple.WindowManager` (`.None` when unset).
+    pub edge_tiling: [Option<bool>; 3] = [.None, .None, .None]
+    pub macos_major_version: i64 = 15
+    pub running_apps: Vec<OnboardingConflict.RunningApp> = []
+}
+
+/// Human-readable row label for `conflict`.
+pub fn OnboardingConflict.label(conflict: OnboardingConflict) -> str {
+    match conflict {
+        .StageManager => "Stage Manager is on"
+        .EdgeTiling => "macOS edge tiling is on"
+        .OtherWindowManager { name, .. } => "$name is running"
+    }
+}
+
+/// Button label describing how `conflict` is resolved.
+pub fn OnboardingConflict.action(conflict: OnboardingConflict) -> str {
+    match conflict {
+        .StageManager | .EdgeTiling => "Turn off"
+        .OtherWindowManager => "Quit"
+    }
+}
+
+/// Stable identifier for `conflict`, independent of process ID.
+pub fn OnboardingConflict.key(conflict: OnboardingConflict) -> str {
+    match conflict {
+        .StageManager => "stage-manager"
+        .EdgeTiling => "edge-tiling"
+        .OtherWindowManager { name, .. } => {
+            let lower = std.text.ascii_lower_str(name)
+            "wm-$lower"
+        }
+    }
+}
+
+/// Whether a `com.apple.WindowManager` switch is on: its stored value, or `unset` when it was
+/// never touched.
+pub fn OnboardingConflict.switch_on(stored: Option<bool>, unset: ToggleState) -> bool {
+    stored ?? unset.is_on()
+}
+
+/// Whether macOS 15+ edge tiling is active: any of its edge, top, or Option-drag switches is on
+/// (each defaults to on when unset).
+pub fn OnboardingConflict.edge_tiling_on(stored: [Option<bool>]) -> bool {
+    for value in stored {
+        if OnboardingConflict.switch_on(value, .On) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the display name of a known conflicting window manager matching `bundle_id` or
+/// `executable` (for `yabai`), using ASCII case-insensitive comparison.
+pub fn OnboardingConflict.window_manager_name(
+    bundle_id: Option<str>,
+    executable: Option<str>,
+) -> Option<str> {
+    if bundle_id is .Some(candidate) {
+        for known in KNOWN_WINDOW_MANAGERS {
+            if std.text.eq_ignore_ascii_case(candidate, known.bundle_id) {
+                return .Some(known.name.clone())
+            }
+        }
+    }
+    if executable is .Some(name) {
+        if std.text.eq_ignore_ascii_case(name, "yabai") {
+            return .Some("yabai")
+        }
+    }
+    .None
+}
+
+/// Builds the active conflict list from `probe` in oracle order: Stage Manager, edge tiling
+/// (macOS 15+), then running known window managers sorted and deduplicated by display name.
+pub fn OnboardingConflict.from_probe(probe: OnboardingConflict.Probe) -> Vec<OnboardingConflict> {
+    let found: Vec<OnboardingConflict> = []
+    if OnboardingConflict.switch_on(probe.stage_manager, .Off) {
+        found.push(.StageManager)
+    }
+    let edge_switches: Vec<Option<bool>> = [
+        probe.edge_tiling[0],
+        probe.edge_tiling[1],
+        probe.edge_tiling[2],
+    ]
+    if probe.macos_major_version >= EDGE_TILING_SINCE_MAJOR
+        && OnboardingConflict.edge_tiling_on(edge_switches.view_of())
+    {
+        found.push(.EdgeTiling)
+    }
+    let managers = std.BTreeMap.new<str, (str, i32)>()
+    for app in probe.running_apps {
+        if OnboardingConflict.window_manager_name(app.bundle_id, app.executable) is .Some(name) {
+            if managers.get_view(name).is_none() {
+                let bundle = match app.bundle_id {
+                    .Some(id) => id.clone()
+                    .None => ""
+                }
+                managers.insert(move name, (move bundle, app.pid))
+            }
+        }
+    }
+    managers.for_each { name, entry =>
+        let (bundle_id, pid) = entry
+        found.push(.OtherWindowManager {
+            bundle_id: bundle_id.clone()
+            name: name.clone()
+            pid
+        })
+    }
+    found
+}
+
+/// Replaces `conflicts` with a freshly read snapshot instead of optimistically deleting a row.
+/// Returns `true` when a conflict matching `target_key` is still present.
+pub fn OnboardingConflict.apply_refresh(
+    mut conflicts: Vec<OnboardingConflict>,
+    target_key: str,
+    move refreshed: Vec<OnboardingConflict>,
+) -> bool {
+    conflicts = move refreshed
+    conflicts.any { item => item.key() == target_key }
+}

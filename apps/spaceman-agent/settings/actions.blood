@@ -373,6 +373,10 @@ priv fn handle_settings_action(
             }
             false
         }
+        .RunSetup => {
+            push_host_action(state, .OpenSetup)
+            true
+        }
         .Quit => {
             push_host_action(state, .Ui { action: .Quit })
             true

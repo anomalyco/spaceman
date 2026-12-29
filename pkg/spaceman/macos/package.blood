@@ -46,6 +46,8 @@ Package {
                 "mac/settings/panes.m",
                 "mac/settings/rules.m",
                 "mac/settings.m",
+                "mac/onboarding_stage.m",
+                "mac/onboarding.m",
                 "mac/preview.m",
             ]
             c_flags: [

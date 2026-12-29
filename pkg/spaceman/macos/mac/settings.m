@@ -508,6 +508,7 @@ static const SmSearchSpec kSmSearchSpecs[] = {
     { 0, "mouse-follows-focus", "Mouse follows focus", "Navigation", "pointer cursor warp jump" },
     { 0, "updates", "Updates", "Updates", "check update version beta install restart download" },
     { 0, "config", "config.toml", "Configuration", "configuration file edit toml finder settings file" },
+    { 0, "setup-tour", "Setup tour", "Configuration", "onboarding welcome setup tour arrange tutorial try it" },
     { 0, "quit", "Quit Spaceman", "Configuration", "exit close restore parked" },
     { 1, "layout", "Tiling layout", "Arrangement", "dwindle columns bsp split layout mode" },
     { 1, "gaps", "Between windows", "Window gaps", "gap gaps window gaps inner spacing padding margin" },
@@ -2354,14 +2355,45 @@ static SmSettingsRule *sm_settings_live_rule(SmSettingsModel *model, SmSettingsR
 @property(nonatomic, assign) BOOL pendingMakeKey;
 @property(nonatomic, strong) id activeObserver;
 - (int32_t)applyModel:(SmSettingsModel *)model;
-- (void)showSettingsFromMenu:(id)sender;
-- (void)quitFromMenu:(id)sender;
 @end
 
 static SmSettingsController *g_settings_controller = nil;
 
-static void sm_settings_install_main_menu(SmSettingsController *controller) {
+/* Dedicated singleton target for the shared app menu so Cmd+, and Cmd+Q work even
+ * when the Setup Tour opens before `SmSettingsController` has been created. */
+@interface SmAppMenuTarget : NSObject
+- (void)showSettingsFromMenu:(id)sender;
+- (void)quitFromMenu:(id)sender;
+@end
+
+@implementation SmAppMenuTarget
+
+- (void)showSettingsFromMenu:(id)sender {
+    SM_SETTINGS_UNUSED(sender);
+    SmSettingsController *controller = g_settings_controller;
+    NSWindow *win = controller != nil ? controller.window : nil;
+    if (win == nil || !(win.isVisible || win.isMiniaturized)) {
+        /* Closed or not yet created: ask Blood to open Settings so the window gets a fresh model. */
+        const uint8_t payload[2] = { (uint8_t)SM_STATUS_CMD_OPEN_SETTINGS, (uint8_t)SM_WORKSPACE_NONE };
+        (void)sm_event_push((uint16_t)SM_EVENT_STATUS_ACTION, 0, payload, (uint32_t)sizeof payload, true);
+        return;
+    }
+    [win makeKeyAndOrderFront:nil];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    }
+}
+
+- (void)quitFromMenu:(id)sender {
+    SM_SETTINGS_UNUSED(sender);
+    (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_QUIT);
+}
+
+@end
+
+void sm_install_app_main_menu(void) {
     static BOOL installed = NO;
+    static SmAppMenuTarget *target = nil;
     NSApplication *app = NSApp;
     if (installed || app == nil) {
         return;
@@ -2370,6 +2402,9 @@ static void sm_settings_install_main_menu(SmSettingsController *controller) {
     if (app.mainMenu != nil && app.mainMenu.numberOfItems > 0) {
         return;
     }
+    if (target == nil) {
+        target = [[SmAppMenuTarget alloc] init];
+    }
     NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"Main"];
 
     NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"Spaceman" action:NULL keyEquivalent:@""];
@@ -2377,7 +2412,7 @@ static void sm_settings_install_main_menu(SmSettingsController *controller) {
     [appMenu addItemWithTitle:@"About Spaceman" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *settings = [appMenu addItemWithTitle:@"Settings…" action:@selector(showSettingsFromMenu:) keyEquivalent:@","];
-    settings.target = controller;
+    settings.target = target;
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Hide Spaceman" action:@selector(hide:) keyEquivalent:@"h"];
     NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
@@ -2387,7 +2422,7 @@ static void sm_settings_install_main_menu(SmSettingsController *controller) {
     /* Blood owns shutdown (it restores parked windows first), so Quit asks it instead of
      * calling `terminate:`, which the app delegate cancels. */
     NSMenuItem *quit = [appMenu addItemWithTitle:@"Quit Spaceman" action:@selector(quitFromMenu:) keyEquivalent:@"q"];
-    quit.target = controller;
+    quit.target = target;
     appItem.submenu = appMenu;
     [mainMenu addItem:appItem];
 
@@ -2486,7 +2521,7 @@ static void sm_settings_install_main_menu(SmSettingsController *controller) {
             if (NSApp == nil) {
                 return SM_ERR_UNAVAILABLE;
             }
-            sm_settings_install_main_menu(self);
+            sm_install_app_main_menu();
             [self ensureWindow];
             if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) {
                 [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -2524,32 +2559,12 @@ static void sm_settings_install_main_menu(SmSettingsController *controller) {
     }
 }
 
-- (void)showSettingsFromMenu:(id)sender {
-    SM_SETTINGS_UNUSED(sender);
-    NSWindow *win = self.window;
-    if (win == nil || !(win.isVisible || win.isMiniaturized)) {
-        /* Closed: ask Blood to open Settings so the window gets a fresh model. */
-        const uint8_t payload[2] = { (uint8_t)SM_STATUS_CMD_OPEN_SETTINGS, (uint8_t)SM_WORKSPACE_NONE };
-        (void)sm_event_push((uint16_t)SM_EVENT_STATUS_ACTION, 0, payload, (uint32_t)sizeof payload, true);
-        return;
-    }
-    [win makeKeyAndOrderFront:nil];
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-    }
-}
-
-- (void)quitFromMenu:(id)sender {
-    SM_SETTINGS_UNUSED(sender);
-    (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_QUIT);
-}
-
 - (void)windowWillClose:(NSNotification *)notification {
     SM_SETTINGS_UNUSED(notification);
     self.pendingMakeKey = NO;
     [self.root resetForClose];
     (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_CLOSED);
-    if (NSApp.activationPolicy != NSApplicationActivationPolicyAccessory) {
+    if (!sm_onboarding_is_visible() && NSApp.activationPolicy != NSApplicationActivationPolicyAccessory) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     }
 }
@@ -2587,6 +2602,17 @@ int32_t spaceman_mac_settings_apply(const uint8_t *payload, uint64_t payload_len
         }
         return [g_settings_controller applyModel:model];
     }
+}
+
+bool sm_settings_is_visible(void) {
+    if (!sm_is_main_thread()) {
+        return false;
+    }
+    SmSettingsController *controller = g_settings_controller;
+    if (controller == nil || controller.window == nil) {
+        return false;
+    }
+    return controller.window.isVisible || controller.window.isMiniaturized;
 }
 
 void sm_settings_cancel_tracking(void) {

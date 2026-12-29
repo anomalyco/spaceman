@@ -325,3 +325,70 @@ test "write_atomic_preserves_special_mode_bits" {
         assert (meta.mode & 0o7777u16) == 0o1600u16
     }
 }
+
+test "apply_absent_app_wide_rules_at_inserts_only_absent_and_preserves_existing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-absent-rules")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let initial = "# Keep comment.\nversion = 1\n\n[[rules]]\nbundle_id = \"COM.EXAMPLE.ROUTED\"\naction = \"route\"\nworkspace = 2\n\n[[rules]]\nbundle_id = \"com.example.Pinned\"\naction = \"pin\"\n\n[[rules]]\nbundle_id = \"com.example.Notes\"\ntitle_contains = \"Scratch\"\naction = \"float\"\n"
+        std.sys.write_text(path, initial)?
+
+        let batch: Vec<spaceman.OnboardingRule> = [
+            spaceman.OnboardingRule { bundle_id: "com.example.routed", kind: .Float },
+            spaceman.OnboardingRule { bundle_id: "COM.EXAMPLE.PINNED", kind: .Tile },
+            spaceman.OnboardingRule { bundle_id: "com.example.Notes", kind: .Float },
+            spaceman.OnboardingRule { bundle_id: "COM.EXAMPLE.NOTES", kind: .Tile },
+            spaceman.OnboardingRule { bundle_id: "com.apple.calculator", kind: .Tile },
+        ]
+        let edited = apply_absent_app_wide_rules_at(path, batch.view_of())?
+        assert edited.changed
+        assert edited.revision == spaceman.config.source_revision(edited.source)
+        let written = std.sys.Fs.read_text(path)?
+        assert written == edited.source
+        assert std.text.starts_with(written, "# Keep comment.\n")
+        assert spaceman.config.read_app_wide_rule(written, "com.example.routed")
+            == .Some(.Route { workspace: spaceman.WorkspaceId.two() })
+        assert spaceman.config.read_app_wide_rule(written, "com.example.Pinned") == .Some(.Pin)
+        assert spaceman.config.read_app_wide_rule(written, "com.example.Notes") == .Some(.Float)
+        assert spaceman.config.read_app_wide_rule(written, "com.apple.calculator") == .Some(.Tile)
+
+        // Re-applying when every bundle already has an app-wide rule skips writing.
+        let before_noop = stat_follow(path)?
+        let noop = apply_absent_app_wide_rules_at(path, batch.view_of())?
+        assert !noop.changed
+        assert noop.source == written
+        assert stat_follow(path)?.file_id() == before_noop.file_id()
+
+        // Missing file is created only when at least one rule is inserted.
+        let missing = std.path.join(tmp.path(), "missing.toml")
+        let empty = apply_absent_app_wide_rules_at(missing, [])?
+        assert !empty.changed
+        assert empty.revision == spaceman.config.MISSING_CONFIG_REVISION
+        assert read_config_source_at(missing)? == .None
+
+        let seed_rules: Vec<spaceman.OnboardingRule> = [
+            spaceman.OnboardingRule { bundle_id: "com.example.Notes", kind: .Float },
+        ]
+        let seeded = apply_absent_app_wide_rules_at(missing, seed_rules.view_of())?
+        assert seeded.changed
+        assert seeded.revision != spaceman.config.MISSING_CONFIG_REVISION
+        assert spaceman.config.read_app_wide_rule(std.sys.Fs.read_text(missing)?, "com.example.Notes")
+            == .Some(.Float)
+
+        // Invalid existing file is rejected with `<path>: ` and left untouched.
+        let invalid_path = std.path.join(tmp.path(), "invalid.toml")
+        let invalid_text = "version = 99\n"
+        std.sys.write_text(invalid_path, invalid_text)?
+        let before_invalid = stat_follow(invalid_path)?
+        match try apply_absent_app_wide_rules_at(invalid_path, batch.view_of()) {
+            .Err(error) => {
+                assert error.kind == .Invalid
+                assert std.text.starts_with(error.message, "$invalid_path: ")
+            }
+            .Ok(_) => assert false
+        }
+        assert stat_follow(invalid_path)?.file_id() == before_invalid.file_id()
+        assert std.sys.Fs.read_text(invalid_path)? == invalid_text
+    }
+}

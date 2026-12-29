@@ -157,15 +157,30 @@ priv fn ShortcutCatalog.running_only_rows(
 
 /// Compact keycap string (for example `"⌥0"` or `"⌥M"`) for the first chord that switches to
 /// `workspace`, or `.None` when no shortcut switches to it.
+/// Individual keycap legends (for example `["⌥", "1"]`) for the first chord that switches to
+/// `workspace`, or an empty list when no shortcut switches to it.
+pub fn ShortcutCatalog.workspace_switch_keycaps(
+    shortcuts: Shortcuts,
+    workspace: WorkspaceId,
+) -> Vec<str> {
+    let chords = ShortcutCatalog.workspace_active_chords(shortcuts, .Switch, workspace)
+    if chords.is_empty() {
+        return []
+    }
+    chords[0].keycaps()
+}
+
+/// Compact keycap string (for example `"⌥0"` or `"⌥M"`) for the first chord that switches to
+/// `workspace`, or `.None` when no shortcut switches to it.
 pub fn ShortcutCatalog.workspace_switch_hint(
     shortcuts: Shortcuts,
     workspace: WorkspaceId,
 ) -> Option<str> {
-    let chords = ShortcutCatalog.workspace_active_chords(shortcuts, .Switch, workspace)
-    if chords.is_empty() {
+    let keycaps = ShortcutCatalog.workspace_switch_keycaps(shortcuts, workspace)
+    if keycaps.is_empty() {
         return .None
     }
-    .Some(std.text.join(chords[0].keycaps(), ""))
+    .Some(std.text.join(keycaps, ""))
 }
 
 /// Resolves a single physical key press during shortcut recording.
@@ -280,6 +295,31 @@ priv fn ShortcutCatalog.workspace_command(
         .Switch => .Switch(canonical)
         .Move => .Move(canonical)
     }
+}
+
+/// Package-internal helper returning the first active chord switching to `workspace`.
+priv fn shortcut_catalog_first_switch_chord(
+    shortcuts: Shortcuts,
+    workspace: WorkspaceId,
+) -> Option<Chord> {
+    let active = ShortcutCatalog.workspace_active_chords(shortcuts, .Switch, workspace)
+    if active.is_empty() { .None } else { .Some(active[0]) }
+}
+
+/// Package-internal helper returning the first active chord bound to `command_name`.
+priv fn shortcut_catalog_first_action_chord(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    command_name: str,
+) -> Option<Chord> {
+    let parsed = ShortcutCatalog.parse_command(command_name)
+    let (active, _) = ShortcutCatalog.action_active_chords(
+        shortcuts,
+        named_workspaces,
+        command_name,
+        parsed,
+    )
+    if active.is_empty() { .None } else { .Some(active[0]) }
 }
 
 priv fn ShortcutCatalog.workspace_active_chords(

@@ -71,6 +71,9 @@ uint32_t sm_own_key_window_id(void);
 void sm_status_item_cancel_tracking(void);
 void sm_hud_cancel_menu_tracking(void);
 void sm_settings_cancel_tracking(void);
+void sm_install_app_main_menu(void);
+bool sm_settings_is_visible(void);
+bool sm_onboarding_is_visible(void);
 void sm_focus_activate_own_window(CGWindowID window_id);
 
 /* ------------------------------------------------------------------------- */
@@ -204,6 +207,7 @@ NSView *sm_preview_build_window_overlay(const uint8_t *payload, size_t len, CGSi
 NSView *sm_preview_build_drag_outline(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_permission_guide(bool protected_mode, CGSize size);
 NSView *sm_preview_build_settings(const uint8_t *payload, size_t len, CGSize size);
+NSView *sm_preview_build_onboarding(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_ghost_slots(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_focus_border(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_focus_dim(const uint8_t *payload, size_t len, CGSize size);

@@ -532,6 +532,12 @@ static void sm_settings_build_general(SmSettingsPaneView *v) {
     sm_b_row_text(v, cfgRow, @"doc.text", @"config.toml", cfgPath, SmSettingsInkSecondary, cfgW + 12.0);
     sm_b_anchor(v, @"config", cfgRow);
 
+    NSRect tourRow = sm_b_row(v, SM_DS_ROW_H);
+    CGFloat tourW = sm_b_row_buttons(v, tourRow, @"general.setup-tour", @[ @"Run" ], @[ @"" ],
+        SmSettingsButtonStandard, SM_EMIT_BUTTON_BLOCK(SM_SETTINGS_CMD_RUN_SETUP));
+    sm_b_row_text(v, tourRow, @"sparkles", @"Setup tour", nil, SmSettingsInkSecondary, tourW + 12.0);
+    sm_b_anchor(v, @"setup-tour", tourRow);
+
     NSRect quitRow = sm_b_row(v, SM_DS_DESC_ROW_H);
     CGFloat quitW = sm_b_row_buttons(v, quitRow, @"general.quit", @[ @"Quit" ], @[ @"" ], SmSettingsButtonDanger,
         SM_EMIT_BUTTON_BLOCK(SM_SETTINGS_CMD_QUIT));

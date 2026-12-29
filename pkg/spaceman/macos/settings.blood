@@ -463,6 +463,7 @@ pub enum SettingsWindow.Action {
     DownloadUpdate
     SetUpdateChannel { channel: SettingsWindow.UpdateChannel }
     ConfirmUpdateSwitch { sha256: str }
+    RunSetup
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,6 +1064,8 @@ priv fn settings_decode_action(payload: [u8]) -> SettingsWindow.Action fails { E
     } else if cmd == SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH {
         let sha256 = wire_read_str(payload, mut cursor)?
         .ConfirmUpdateSwitch { sha256 }
+    } else if cmd == SM_SETTINGS_CMD_RUN_SETUP {
+        .RunSetup
     } else {
         fail Error.wire("unknown settings action command $cmd")
     }

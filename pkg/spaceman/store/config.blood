@@ -216,6 +216,107 @@ pub fn apply_config_edit_at(
     apply_config_edit_with_policy(path, edit, .IfChanged)?
 }
 
+priv fn has_bundle_id(bundles: [str], candidate: str) -> bool {
+    for existing in bundles {
+        if spaceman.same_bundle_id(existing, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Atomically inserts each `float` or `tile` rule in `rules` whose `bundle_id` has no existing
+/// app-wide `[[rules]]` entry (ASCII case-insensitive, ignoring title-filtered rules) in `path`.
+///
+/// Acquires `ConfigLock` once, validates any existing file up front (failing with
+/// `<path>: <error>` without modifying it), never overwrites an existing app-wide rule (including
+/// a concurrently added `route` rule), deduplicates repeated bundle IDs within `rules` (first
+/// wins), and writes at most once when the rendered TOML changes.
+pub fn apply_absent_app_wide_rules_at(
+    path: str,
+    rules: [spaceman.OnboardingRule],
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
+    let lock = try {
+        ConfigLock.acquire(path)?
+    } catch {
+        error => fail Error { kind: .Lock, message: "failed to lock $path: ${format_config_error(error)}" }
+    }
+    defer ConfigLock.release(move lock)
+
+    let maybe_source = read_config_source_at(path)?
+    let (current_source, current_config, was_missing) = match move maybe_source {
+        .Some(text) => {
+            // Validate the existing file up front so invalid configs fail with the oracle's
+            // `<path>: <error>` message rather than being edited or reported as a write refusal.
+            let parsed = parse_config_for_path(path, text)?
+            (text, parsed, false)
+        }
+        .None => ("version = 1\n", spaceman.config.Config.default(), true)
+    }
+
+    let existing = try {
+        spaceman.config.inspect_rules(current_source)?
+    } catch {
+        error => fail Error { kind: .Invalid, message: error.to_str() }
+    }
+    let inserted: Vec<str> = []
+    let changed = false
+    for rule in rules {
+        if spaceman.config.app_wide_rule(existing.view_of(), rule.bundle_id).is_some()
+            || has_bundle_id(inserted.view_of(), rule.bundle_id)
+        {
+            continue
+        }
+        let action = rule.action()
+        let edit = spaceman.config.Edit.SetAppWideRule {
+            bundle_id: rule.bundle_id.clone()
+            action: .Some(action)
+        }
+        let edited = try {
+            spaceman.config.apply_edit(current_source, edit)?
+        } catch {
+            error => fail Error { kind: .Invalid, message: error.to_str() }
+        }
+        if edited.changed {
+            changed = true
+        }
+        match move edited {
+            spaceman.config.EditedConfig { source: next_source, config: next_config, .. } => {
+                current_source = move next_source
+                current_config = move next_config
+            }
+        }
+        inserted.push(rule.bundle_id.clone())
+    }
+
+    if changed {
+        let rendered_bytes = std.bytes.of_str(current_source)
+        try {
+            write_config_atomic(path, rendered_bytes)?
+        } catch {
+            error => fail Error { kind: .Write, message: "failed to write $path: ${format_config_error(error)}" }
+        }
+        let revision = spaceman.config.source_revision(current_source)
+        return spaceman.config.EditedConfig {
+            source: move current_source
+            config: move current_config
+            revision
+            changed: true
+        }
+    }
+    let revision = if was_missing {
+        spaceman.config.MISSING_CONFIG_REVISION
+    } else {
+        spaceman.config.source_revision(current_source)
+    }
+    spaceman.config.EditedConfig {
+        source: move current_source
+        config: move current_config
+        revision
+        changed: false
+    }
+}
+
 /// Atomically updates `workspace`'s display assignment in `path` under an exclusive `ConfigLock`,
 /// preserving comments and formatting and always writing the file (creating `version = 1\n` when
 /// `path` is missing, even for a built-in default assignment).

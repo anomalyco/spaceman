@@ -49,6 +49,7 @@ pub struct MainHostState {
     priv focus_cues_failure_logged: bool
     priv stop_signal_queued: bool
     priv settings: SettingsHostState
+    priv onboarding: OnboardingController
 }
 
 /// Summary returned by `ingest_host_events` so the pump loop knows whether to run the fast path.
@@ -78,6 +79,8 @@ priv fn main_host_state_new(
             flow: spaceman.macos.Hud.Flow.new(hud_state)
         })
     }
+    let initial_trust: spaceman.AccessibilityTrust =
+        if status.trusted { .Trusted } else { .Untrusted }
     MainHostState {
         actions: []
         probes: []
@@ -110,6 +113,7 @@ priv fn main_host_state_new(
         focus_cues_failure_logged: false
         stop_signal_queued: false
         settings: settings_host_state_new(build_version, now)
+        onboarding: onboarding_controller_new(launch_status, initial_trust)
     }
 }
 
@@ -988,6 +992,17 @@ priv fn ingest_host_events(
                 has_fast_action = true
             }
             .Key { event: key_event } => {
+                if key_event is .OptionChord { key_code, modifiers } {
+                    let dispatch = handle_onboarding_option_chord(
+                        state,
+                        paths,
+                        key_code,
+                        modifiers,
+                    )
+                    if !(dispatch.sound is .None) {
+                        spaceman.macos.Host.play_onboarding_sound(dispatch.sound)
+                    }
+                }
                 push_host_action(state, .Key { event: key_event })
                 has_fast_action = true
             }
@@ -1062,6 +1077,15 @@ priv fn ingest_host_events(
             }
             .SettingsAction { action } => {
                 if handle_settings_action(state, paths, move action) {
+                    has_fast_action = true
+                }
+            }
+            .OnboardingAction { action } => {
+                let dispatch = handle_onboarding_action(state, paths, move action)
+                if !(dispatch.sound is .None) {
+                    spaceman.macos.Host.play_onboarding_sound(dispatch.sound)
+                }
+                if dispatch.has_fast_action {
                     has_fast_action = true
                 }
             }
@@ -1853,9 +1877,11 @@ pub layer LoopHost.Live(
         _config_change: spaceman.runtime.ConfigChange,
     ) {
         // `drain_host_probes` is the single home for reloading `config.toml` into `Hud.Config`.
-        let hud_toggle: spaceman.ToggleState = if snapshot.hud { .On } else { .Off }
+        let filtered = filter_onboarding_agent_snapshot(state, move snapshot)
+        let hud_toggle: spaceman.ToggleState = if filtered.hud { .On } else { .Off }
         set_hud_flows_enabled(state, hud_toggle)
-        note_settings_agent_snapshot(state, paths, move snapshot)
+        note_settings_agent_snapshot(state, paths, move filtered)
+        let _ = tick_onboarding_if_open(state, paths, monotonic_now())
     }
 
     fn publish_hud(move event: spaceman.runtime.UiHudEvent) {
@@ -2007,8 +2033,8 @@ pub layer LoopHost.Live(
         }
     }
 
-    fn publish_inventory(move _inventory: spaceman.OnboardingPlan.Inventory) {
-        // Deferred to Phase 5B/6 (Setup Tour window).
+    fn publish_inventory(move inventory: spaceman.OnboardingPlan.Inventory) {
+        note_onboarding_inventory(state, paths, move inventory)
     }
 
     fn open_settings_pane() -> Option<spaceman.DeepLink.Pane> {
@@ -2018,10 +2044,17 @@ pub layer LoopHost.Live(
     }
 
     fn open_settings() fails { spaceman.runtime.LoopHost.Error } {
+        // Match the oracle's single-window `open_settings`: while a setup tour is open (including
+        // on return from System Settings after granting Accessibility), bring the active tour
+        // forward preserving its state instead of opening a separate Settings window over it.
+        if bring_onboarding_forward_if_open(state, paths)? {
+            return
+        }
         open_settings_window(state, paths, .None, .None)?
     }
 
     fn open_target(target: spaceman.DeepLink.Target) fails { spaceman.runtime.LoopHost.Error } {
+        dismiss_onboarding_window(state, paths)
         let pane: spaceman.DeepLink.Pane = target.pane ?? .General
         let highlight: Option<str> = if target.highlight_lab.is_some() {
             target.highlight_lab.clone()
@@ -2032,18 +2065,11 @@ pub layer LoopHost.Live(
     }
 
     fn open_setup() fails { spaceman.runtime.LoopHost.Error } {
-        if !spaceman.macos.Platform.accessibility_trusted() {
-            push_host_action(state, .Ui { action: .OpenAccessibility })
-        } else {
-            open_settings_window(state, paths, .None, .None)?
-        }
+        open_onboarding_manual(state, paths)?
     }
 
     fn open_arrange() fails { spaceman.runtime.LoopHost.Error } {
-        // The onboarding Arrange preview window is deferred; finish setup directly so resuming from
-        // a persisted `paused-after-skip` marker clears the marker and starts automatic tiling
-        // instead of soft-locking in setup-in-progress.
-        push_host_action(state, .Ui { action: .FinishSetup })
+        open_onboarding_arrange(state, paths)?
     }
 
     fn save_hud(toggle: spaceman.ToggleState) fails { spaceman.runtime.LoopHost.Error } {

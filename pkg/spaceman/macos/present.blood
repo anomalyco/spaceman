@@ -25,6 +25,7 @@ pub enum PreviewScene {
     GhostSlots { displays: Vec<spaceman.runtime.UiGhostDisplay>, motion: MotionPolicy }
     FocusBorder { cues: spaceman.runtime.UiFocusCues, motion: MotionPolicy }
     FocusDim { cues: spaceman.runtime.UiFocusCues, motion: MotionPolicy }
+    Onboarding { snapshot: OnboardingWindow.Snapshot }
 }
 
 /// Encodes a `StatusItem.Snapshot` as `SM_WIRE_STATUS_ITEM`.
@@ -404,5 +405,6 @@ priv fn present_encode_preview(scene: PreviewScene) -> (u32, Vec<u8>) {
             SM_PREVIEW_FOCUS_DIM,
             present_encode_focus_cues(cues, motion),
         )
+        .Onboarding { snapshot } => (SM_PREVIEW_ONBOARDING, onboarding_encode_preview(snapshot))
     }
 }

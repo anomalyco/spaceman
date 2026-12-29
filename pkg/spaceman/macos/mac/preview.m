@@ -20,7 +20,7 @@ static void sm_preview_draw_backdrop(CGContextRef cg, CGColorSpaceRef srgb, CGSi
         CGContextFillRect(cg, full);
         return;
     }
-    if (scene == SM_PREVIEW_SETTINGS) {
+    if (scene == SM_PREVIEW_SETTINGS || scene == SM_PREVIEW_ONBOARDING) {
         /* Matches dark `window_bg` (0x131315) in settings/theme.m; root view overpaints. */
         CGContextSetRGBFillColor(cg, 19.0 / 255.0, 19.0 / 255.0, 21.0 / 255.0, 1.0);
         CGContextFillRect(cg, full);
@@ -296,6 +296,9 @@ int32_t spaceman_mac_render_preview_png(
                 break;
             case SM_PREVIEW_SETTINGS:
                 sceneView = sm_preview_build_settings(payload, (size_t)payload_len, size);
+                break;
+            case SM_PREVIEW_ONBOARDING:
+                sceneView = sm_preview_build_onboarding(payload, (size_t)payload_len, size);
                 break;
             case SM_PREVIEW_GHOST_SLOTS:
                 sceneView = sm_preview_build_ghost_slots(payload, (size_t)payload_len, size);

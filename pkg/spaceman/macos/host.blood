@@ -85,6 +85,11 @@ pub service Host {
         motion: MotionPolicy,
     ) fails { Error }
     fn apply_settings(command: SettingsWindow.Command) fails { Error }
+    fn apply_onboarding(command: OnboardingWindow.Command) fails { Error }
+    fn onboarding_is_key() -> bool
+    fn read_onboarding_conflicts() -> Vec<OnboardingWindow.Conflict> fails { Error }
+    fn resolve_onboarding_conflict(conflict: OnboardingWindow.Conflict) fails { Error }
+    fn play_onboarding_sound(cue: OnboardingWindow.SoundCue)
     fn show_permission_guide()
     fn close_permission_guide()
     fn permission_guide_active() -> bool
@@ -592,6 +597,50 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
         let payload = settings_encode(command)
         let rc = MainNative.settings_apply(payload)
         if rc != SM_OK { fail error_from_status(rc, "settings_apply") }
+    }
+
+    fn apply_onboarding(command: OnboardingWindow.Command) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = onboarding_encode(command)
+        let rc = MainNative.onboarding_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "onboarding_apply") }
+    }
+
+    fn onboarding_is_key() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        MainNative.onboarding_is_key() != 0u8
+    }
+
+    fn read_onboarding_conflicts() -> Vec<OnboardingWindow.Conflict> fails { Error } {
+        if !(std.os.target() is .MacOs) { return [] }
+        provide { std.mem.Arena } {
+            let buffer: [u8] = std.slice.new<u8>(HOST_DEFAULT_BUFFER_BYTES, 0u8)
+            let out_len: u64 = 0
+            let rc = MainNative.onboarding_read_conflicts(mut buffer, mut out_len)
+            if rc == SM_OK {
+                if out_len > HOST_DEFAULT_BUFFER_BYTES {
+                    fail Error.wire("onboarding_read_conflicts exceeded buffer capacity")
+                }
+                return onboarding_decode_conflicts(buffer[0u64..out_len])?
+            }
+            if rc == SM_ERR_BUFFER_TOO_SMALL {
+                let raw = platform_copy_pending_plain(out_len, "onboarding_read_conflicts")?
+                return onboarding_decode_conflicts(raw)?
+            }
+            fail error_from_status(rc, "onboarding_read_conflicts")
+        }
+    }
+
+    fn resolve_onboarding_conflict(conflict: OnboardingWindow.Conflict) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let rc = MainNative.onboarding_resolve_conflict(conflict.kind_tag(), conflict.target_pid())
+        if rc != SM_OK { fail error_from_status(rc, "onboarding_resolve_conflict") }
+    }
+
+    fn play_onboarding_sound(cue: OnboardingWindow.SoundCue) {
+        if !(std.os.target() is .MacOs) { return }
+        if cue is .None { return }
+        MainNative.onboarding_play_sound(cue.to_wire())
     }
 
     fn show_permission_guide() {

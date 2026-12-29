@@ -1,0 +1,478 @@
+/// Pure-Blood (Linux-runnable) tests for `SM_WIRE_ONBOARDING` encoding, conflict-probe decoding,
+/// and `SM_EVENT_ONBOARDING_ACTION` decoding.
+namespace spaceman.macos
+
+priv fn onboarding_test_full_snapshot() -> OnboardingWindow.Snapshot {
+    let ws1 = spaceman.WorkspaceId.one()
+    let ws6 = spaceman.WorkspaceId.six()
+    OnboardingWindow.Snapshot {
+        appearance: .Light
+        step: .Arrange
+        direction: .Forward
+        step_index: 2u8
+        step_count: 4u8
+        accessibility: .Granted
+        reduce_motion: true
+        ready: true
+        tiling: false
+        can_go_back: true
+        manual: true
+        launch_at_login: true
+        float_window: true
+        nothing_to_arrange: false
+        login_status: .Failed { message: "not bundled" }
+        permission_list_name: "System & App Protection Override"
+        permission_waiting_hint: "Add Spaceman in System Settings."
+        undo_notice: .Some("One window could not be restored.")
+        conflicts: [
+            .StageManager,
+            .EdgeTiling,
+            .WindowManager { pid: 4242i32, bundle_id: "bobko.aerospace", name: "AeroSpace" },
+        ]
+        workspaces: [
+            OnboardingWindow.WorkspaceCard {
+                workspace: ws1
+                screen: .Main
+                label: "1"
+                keycaps: ["\u{2325}", "1"]
+                tiles: ["com.apple.Safari", "com.apple.Terminal"]
+            },
+            OnboardingWindow.WorkspaceCard {
+                workspace: ws6
+                screen: .Secondary
+                label: "6"
+                keycaps: ["\u{2325}", "6"]
+                tiles: ["com.apple.Notes"]
+            },
+        ]
+        floating: ["com.apple.calculator"]
+        try_it: OnboardingWindow.TryIt {
+            workspace: .Second
+            first_desk: OnboardingWindow.DemoDesk { mode: .Floated, focus: .Second }
+            second_desk: OnboardingWindow.DemoDesk { mode: .Fullscreen, focus: .First }
+            learned_count: 3u8
+            lesson_count: 7u8
+            prompt_kind: .LessonLearned
+            prompt_index: 2u8
+            prompt_title: "Float this window"
+            prompt_keycaps: [
+                OnboardingWindow.Keycap { legend: "\u{2325}", down: true },
+                OnboardingWindow.Keycap { legend: "\u{21e7}", down: true },
+                OnboardingWindow.Keycap { legend: "F", down: false },
+            ]
+            show_modifier_picker: true
+            shortcut_modifier: "ctrl+alt"
+        }
+    }
+}
+
+test "onboarding_encode_close_ends_immediately_after_op" {
+    let bytes = onboarding_encode(.Close)
+    assert bytes.len() == 9u64
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_ONBOARDING)?
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_OP_CLOSE
+    wire_expect_end(bytes, cursor)?
+}
+
+test "onboarding_encode_open_and_preview_match_wire_layout" {
+    let snapshot = onboarding_test_full_snapshot()
+    let preview = onboarding_encode_preview(onboarding_test_full_snapshot())
+    let bytes = onboarding_encode(.Open { snapshot })
+    assert bytes == preview
+
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_ONBOARDING)?
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_OP_OPEN
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_APPEARANCE_LIGHT
+    assert wire_read_u8(bytes, mut cursor)? == 2u8
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_u8(bytes, mut cursor)? == 2u8
+    assert wire_read_u8(bytes, mut cursor)? == 4u8
+    assert wire_read_u8(bytes, mut cursor)? == 2u8
+    let expected_f0 = ONBOARDING_F0_REDUCE_MOTION |
+        ONBOARDING_F0_READY |
+        ONBOARDING_F0_CAN_GO_BACK |
+        ONBOARDING_F0_MANUAL |
+        ONBOARDING_F0_LAUNCH_AT_LOGIN |
+        ONBOARDING_F0_FLOAT_WINDOW
+    assert wire_read_u8(bytes, mut cursor)? == expected_f0
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_F1_SHOW_MODIFIER_PICKER
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_LOGIN_FAILED
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("not bundled")
+    assert wire_read_str(bytes, mut cursor)? == "System & App Protection Override"
+    assert wire_read_str(bytes, mut cursor)? == "Add Spaceman in System Settings."
+    assert wire_read_optional_str(bytes, mut cursor)? == .Some("One window could not be restored.")
+
+    // Conflicts
+    assert wire_read_u16(bytes, mut cursor)? == 3u16
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_CONFLICT_STAGE_MANAGER
+    assert wire_read_i32(bytes, mut cursor)? == 0i32
+    assert wire_read_str(bytes, mut cursor)? == ""
+    assert wire_read_str(bytes, mut cursor)? == ""
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_CONFLICT_EDGE_TILING
+    assert wire_read_i32(bytes, mut cursor)? == 0i32
+    assert wire_read_str(bytes, mut cursor)? == ""
+    assert wire_read_str(bytes, mut cursor)? == ""
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_CONFLICT_WINDOW_MANAGER
+    assert wire_read_i32(bytes, mut cursor)? == 4242i32
+    assert wire_read_str(bytes, mut cursor)? == "bobko.aerospace"
+    assert wire_read_str(bytes, mut cursor)? == "AeroSpace"
+
+    // Workspaces (bundle IDs only; no window title or AXDocument fields)
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    assert wire_decode_workspace(wire_read_u8(bytes, mut cursor)?)? == spaceman.WorkspaceId.one()
+    assert wire_read_u8(bytes, mut cursor)? == 0u8
+    assert wire_read_str(bytes, mut cursor)? == "1"
+    assert wire_read_u8(bytes, mut cursor)? == 2u8
+    assert wire_read_str(bytes, mut cursor)? == "\u{2325}"
+    assert wire_read_str(bytes, mut cursor)? == "1"
+    assert wire_read_u16(bytes, mut cursor)? == 2u16
+    assert wire_read_str(bytes, mut cursor)? == "com.apple.Safari"
+    assert wire_read_str(bytes, mut cursor)? == "com.apple.Terminal"
+
+    assert wire_decode_workspace(wire_read_u8(bytes, mut cursor)?)? == spaceman.WorkspaceId.six()
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_str(bytes, mut cursor)? == "6"
+    assert wire_read_u8(bytes, mut cursor)? == 2u8
+    assert wire_read_str(bytes, mut cursor)? == "\u{2325}"
+    assert wire_read_str(bytes, mut cursor)? == "6"
+    assert wire_read_u16(bytes, mut cursor)? == 1u16
+    assert wire_read_str(bytes, mut cursor)? == "com.apple.Notes"
+
+    // Floating
+    assert wire_read_u16(bytes, mut cursor)? == 1u16
+    assert wire_read_str(bytes, mut cursor)? == "com.apple.calculator"
+
+    // Try-it
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_u8(bytes, mut cursor)? == 2u8
+    assert wire_read_u8(bytes, mut cursor)? == 0u8
+    assert wire_read_u8(bytes, mut cursor)? == 3u8
+    assert wire_read_u8(bytes, mut cursor)? == 7u8
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_u8(bytes, mut cursor)? == 2u8
+    assert wire_read_str(bytes, mut cursor)? == "Float this window"
+    assert wire_read_u8(bytes, mut cursor)? == 3u8
+    assert wire_read_str(bytes, mut cursor)? == "\u{2325}"
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_str(bytes, mut cursor)? == "\u{21e7}"
+    assert wire_read_u8(bytes, mut cursor)? == 1u8
+    assert wire_read_str(bytes, mut cursor)? == "F"
+    assert wire_read_u8(bytes, mut cursor)? == 0u8
+    assert wire_read_str(bytes, mut cursor)? == "ctrl+alt"
+    wire_expect_end(bytes, cursor)?
+}
+
+test "onboarding_encode_enforces_count_caps_and_clamps_bounds" {
+    let conflicts: Vec<OnboardingWindow.Conflict> = []
+    for _ in 0..24 {
+        conflicts.push(.StageManager)
+    }
+    let many_caps: Vec<str> = []
+    for _ in 0..12 {
+        many_caps.push("A")
+    }
+    let many_tiles: Vec<str> = []
+    for _ in 0..40 {
+        many_tiles.push("com.apple.Safari")
+    }
+    let workspaces: Vec<OnboardingWindow.WorkspaceCard> = []
+    for _ in 0..20 {
+        workspaces.push(OnboardingWindow.WorkspaceCard {
+            workspace: spaceman.WorkspaceId.one()
+            label: "1"
+            keycaps: many_caps.clone()
+            tiles: many_tiles.clone()
+        })
+    }
+    let floating: Vec<str> = []
+    for _ in 0..40 {
+        floating.push("com.apple.calculator")
+    }
+    let prompt_caps: Vec<OnboardingWindow.Keycap> = []
+    for _ in 0..12 {
+        prompt_caps.push(OnboardingWindow.Keycap { legend: "K", down: false })
+    }
+    let snapshot = OnboardingWindow.Snapshot {
+        step_index: 9u8
+        step_count: 9u8
+        conflicts: move conflicts
+        workspaces: move workspaces
+        floating: move floating
+        try_it: OnboardingWindow.TryIt {
+            learned_count: 99u8
+            lesson_count: 99u8
+            prompt_index: 99u8
+            prompt_keycaps: move prompt_caps
+            show_modifier_picker: false
+        }
+    }
+    let bytes = onboarding_encode(.Update { snapshot })
+    let cursor = wire_cursor_new()
+    wire_read_header(bytes, mut cursor, SM_WIRE_ONBOARDING)?
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_OP_UPDATE
+    let _ = wire_read_u8(bytes, mut cursor)? // appearance
+    let _ = wire_read_u8(bytes, mut cursor)? // step
+    let _ = wire_read_u8(bytes, mut cursor)? // direction
+    assert wire_read_u8(bytes, mut cursor)? == 3u8 // clamped step_index
+    assert wire_read_u8(bytes, mut cursor)? == 4u8 // clamped step_count
+    let _ = wire_read_u8(bytes, mut cursor)? // accessibility
+    let _ = wire_read_u8(bytes, mut cursor)? // flags0
+    assert wire_read_u8(bytes, mut cursor)? == 0u8 // flags1
+    assert wire_read_u8(bytes, mut cursor)? == SM_LOGIN_DISABLED.to_u8()
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+    let _ = wire_read_str(bytes, mut cursor)?
+    let _ = wire_read_str(bytes, mut cursor)?
+    assert wire_read_optional_str(bytes, mut cursor)?.is_none()
+
+    let conflict_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    assert conflict_n == ONBOARDING_MAX_CONFLICTS
+    for _ in 0..conflict_n {
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_i32(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+    }
+
+    let ws_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    assert ws_n == ONBOARDING_MAX_WORKSPACES
+    for _ in 0..ws_n {
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let cap_n = wire_read_u8(bytes, mut cursor)?.to_u64()
+        assert cap_n == ONBOARDING_MAX_KEYCAPS
+        for _ in 0..cap_n {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+        let tile_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+        assert tile_n == ONBOARDING_MAX_TILES
+        for _ in 0..tile_n {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
+    }
+
+    let float_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    assert float_n == ONBOARDING_MAX_FLOATING
+    for _ in 0..float_n {
+        let _ = wire_read_str(bytes, mut cursor)?
+    }
+
+    for _ in 0..5 {
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_MAX_LESSONS
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_MAX_LESSONS
+    let _ = wire_read_u8(bytes, mut cursor)?
+    assert wire_read_u8(bytes, mut cursor)? == ONBOARDING_MAX_LESSONS
+    let _ = wire_read_str(bytes, mut cursor)?
+    let prompt_cap_n = wire_read_u8(bytes, mut cursor)?.to_u64()
+    assert prompt_cap_n == ONBOARDING_MAX_KEYCAPS
+    for _ in 0..prompt_cap_n {
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+    }
+    assert wire_read_str(bytes, mut cursor)? == "alt"
+    wire_expect_end(bytes, cursor)?
+}
+
+test "onboarding_decode_conflicts_round_trip_and_rejection" {
+    let reply = wire_begin(SM_WIRE_ONBOARDING, 64u64)
+    wire_write_u8(mut reply, ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut reply, ONBOARDING_CONFLICT_FLAG_STAGE_MANAGER | ONBOARDING_CONFLICT_FLAG_EDGE_TILING)
+    wire_write_u16(mut reply, 2u16)
+    wire_write_i32(mut reply, 501i32)
+    wire_write_str(mut reply, "bobko.aerospace")
+    wire_write_str(mut reply, "AeroSpace")
+    wire_write_i32(mut reply, 777i32)
+    wire_write_str(mut reply, "")
+    wire_write_str(mut reply, "yabai")
+
+    let decoded = onboarding_decode_conflicts(reply)?
+    assert decoded.len() == 4u64
+    assert decoded[0] == .StageManager
+    assert decoded[1] == .EdgeTiling
+    assert decoded[2] == .WindowManager { pid: 501i32, bundle_id: "bobko.aerospace", name: "AeroSpace" }
+    assert decoded[3] == .WindowManager { pid: 777i32, bundle_id: "", name: "yabai" }
+    assert decoded[0].kind_tag() == 0u8
+    assert decoded[0].target_pid() == 0i32
+    assert decoded[2].kind_tag() == 2u8
+    assert decoded[2].target_pid() == 501i32
+
+    // Trailing byte rejected
+    let trailing = reply.clone()
+    trailing.push(0u8)
+    assert (try onboarding_decode_conflicts(trailing)).is_err()
+
+    // Truncated rejected
+    assert (try onboarding_decode_conflicts(reply[0u64..reply.len() - 1u64])).is_err()
+
+    // Wrong op rejected
+    assert (try onboarding_decode_conflicts(onboarding_encode(.Close))).is_err()
+
+    // Unknown flags rejected
+    let bad_flags = wire_begin(SM_WIRE_ONBOARDING, 16u64)
+    wire_write_u8(mut bad_flags, ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut bad_flags, 4u8)
+    wire_write_u16(mut bad_flags, 0u16)
+    assert (try onboarding_decode_conflicts(bad_flags)).is_err()
+
+    // Count above cap rejected
+    let bad_count = wire_begin(SM_WIRE_ONBOARDING, 16u64)
+    wire_write_u8(mut bad_count, ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut bad_count, 0u8)
+    wire_write_u16(mut bad_count, 17u16)
+    assert (try onboarding_decode_conflicts(bad_count)).is_err()
+
+    // PID <= 1 rejected
+    let bad_pid = wire_begin(SM_WIRE_ONBOARDING, 32u64)
+    wire_write_u8(mut bad_pid, ONBOARDING_OP_CONFLICTS)
+    wire_write_u8(mut bad_pid, 0u8)
+    wire_write_u16(mut bad_pid, 1u16)
+    wire_write_i32(mut bad_pid, 1i32)
+    wire_write_str(mut bad_pid, "bobko.aerospace")
+    wire_write_str(mut bad_pid, "AeroSpace")
+    assert (try onboarding_decode_conflicts(bad_pid)).is_err()
+}
+
+test "onboarding_decode_action_accepts_all_15_commands" {
+    assert onboarding_decode_action([1u8])? == .Closed
+    assert onboarding_decode_action([2u8])? == .Dismiss
+    assert onboarding_decode_action([3u8])? == .Continue
+    assert onboarding_decode_action([4u8])? == .Back
+    assert onboarding_decode_action([5u8])? == .Skip
+    assert onboarding_decode_action([6u8])? == .Undo
+    assert onboarding_decode_action([7u8])? == .GrantAccessibility
+    assert onboarding_decode_action([8u8])? == .ToggleLaunchAtLogin
+
+    let resolve_stage: Vec<u8> = [9u8]
+    wire_write_u8(mut resolve_stage, ONBOARDING_CONFLICT_STAGE_MANAGER)
+    wire_write_i32(mut resolve_stage, 0i32)
+    wire_write_str(mut resolve_stage, "")
+    wire_write_str(mut resolve_stage, "")
+    assert onboarding_decode_action(resolve_stage)? == .ResolveConflict { conflict: .StageManager }
+
+    let resolve_wm: Vec<u8> = [9u8]
+    wire_write_u8(mut resolve_wm, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+    wire_write_i32(mut resolve_wm, 314i32)
+    wire_write_str(mut resolve_wm, "com.knollsoft.Rectangle")
+    wire_write_str(mut resolve_wm, "Rectangle")
+    assert onboarding_decode_action(resolve_wm)? == .ResolveConflict {
+        conflict: .WindowManager {
+            pid: 314i32
+            bundle_id: "com.knollsoft.Rectangle"
+            name: "Rectangle"
+        }
+    }
+
+    let cycle: Vec<u8> = [10u8, 1u8]
+    wire_write_u32(mut cycle, 2u32)
+    assert onboarding_decode_action(cycle)? == .CycleTile {
+        from: spaceman.WorkspaceId.one()
+        index: 2u32
+    }
+
+    let moved: Vec<u8> = [11u8, 1u8]
+    wire_write_u32(mut moved, 0u32)
+    wire_write_u8(mut moved, 6u8)
+    assert onboarding_decode_action(moved)? == .MoveTile {
+        from: spaceman.WorkspaceId.one()
+        index: 0u32
+        to: spaceman.WorkspaceId.six()
+    }
+
+    let float_on: Vec<u8> = [12u8]
+    wire_write_str(mut float_on, "com.apple.calculator")
+    wire_write_u8(mut float_on, 1u8)
+    assert onboarding_decode_action(float_on)? == .SetFloating {
+        bundle_id: "com.apple.calculator"
+        placement: .Floating
+    }
+
+    let float_off: Vec<u8> = [12u8]
+    wire_write_str(mut float_off, "com.apple.calculator")
+    wire_write_u8(mut float_off, 0u8)
+    assert onboarding_decode_action(float_off)? == .SetFloating {
+        bundle_id: "com.apple.calculator"
+        placement: .Tiled
+    }
+
+    let set_mod: Vec<u8> = [13u8]
+    wire_write_str(mut set_mod, "ctrl+alt+cmd")
+    assert onboarding_decode_action(set_mod)? == .SetShortcutModifier { modifier: "ctrl+alt+cmd" }
+
+    let key: Vec<u8> = [14u8]
+    wire_write_u16(mut key, 19u16)
+    wire_write_u8(mut key, SM_SETTINGS_MOD_OPTION | SM_SETTINGS_MOD_SHIFT)
+    wire_write_str(mut key, "2")
+    assert onboarding_decode_action(key)? == .KeyPressed {
+        key_code: 19u16
+        modifiers: spaceman.Modifiers { control: false, option: true, shift: true, command: false }
+        characters: "2"
+    }
+
+    assert onboarding_decode_action([15u8, SM_SETTINGS_MOD_CONTROL])? == .ModifiersChanged {
+        modifiers: spaceman.Modifiers { control: true, option: false, shift: false, command: false }
+    }
+}
+
+test "onboarding_decode_action_rejects_malformed_truncated_and_trailing" {
+    assert (try onboarding_decode_action([])).is_err()
+    assert (try onboarding_decode_action([0u8])).is_err()
+    assert (try onboarding_decode_action([16u8])).is_err()
+    assert (try onboarding_decode_action([255u8])).is_err()
+
+    // Trailing bytes on zero-arg commands
+    assert (try onboarding_decode_action([1u8, 0u8])).is_err()
+    assert (try onboarding_decode_action([3u8, 1u8])).is_err()
+    assert (try onboarding_decode_action([15u8, 0u8, 0u8])).is_err()
+
+    // Truncated payloads
+    assert (try onboarding_decode_action([9u8, 0u8])).is_err()
+    assert (try onboarding_decode_action([10u8, 1u8, 0u8])).is_err()
+    assert (try onboarding_decode_action([11u8, 1u8, 0u8, 0u8, 0u8, 0u8])).is_err()
+    assert (try onboarding_decode_action([12u8])).is_err()
+    assert (try onboarding_decode_action([13u8])).is_err()
+    assert (try onboarding_decode_action([14u8, 19u8, 0u8])).is_err()
+    assert (try onboarding_decode_action([15u8])).is_err()
+
+    // Invalid workspace, bool, modifier mask, and conflict fields
+    assert (try onboarding_decode_action([10u8, 0u8, 0u8, 0u8, 0u8, 0u8])).is_err()
+    assert (try onboarding_decode_action([10u8, 200u8, 0u8, 0u8, 0u8, 0u8])).is_err()
+    assert (try onboarding_decode_action([15u8, 0x10u8])).is_err()
+
+    let bad_float: Vec<u8> = [12u8]
+    wire_write_str(mut bad_float, "com.apple.Safari")
+    wire_write_u8(mut bad_float, 2u8)
+    assert (try onboarding_decode_action(bad_float)).is_err()
+
+    let empty_float: Vec<u8> = [12u8]
+    wire_write_str(mut empty_float, "")
+    wire_write_u8(mut empty_float, 1u8)
+    assert (try onboarding_decode_action(empty_float)).is_err()
+
+    let empty_mod: Vec<u8> = [13u8]
+    wire_write_str(mut empty_mod, "")
+    assert (try onboarding_decode_action(empty_mod)).is_err()
+
+    let bad_stage: Vec<u8> = [9u8]
+    wire_write_u8(mut bad_stage, ONBOARDING_CONFLICT_STAGE_MANAGER)
+    wire_write_i32(mut bad_stage, 99i32)
+    wire_write_str(mut bad_stage, "")
+    wire_write_str(mut bad_stage, "")
+    assert (try onboarding_decode_action(bad_stage)).is_err()
+
+    let bad_wm: Vec<u8> = [9u8]
+    wire_write_u8(mut bad_wm, ONBOARDING_CONFLICT_WINDOW_MANAGER)
+    wire_write_i32(mut bad_wm, 99i32)
+    wire_write_str(mut bad_wm, "")
+    wire_write_str(mut bad_wm, "")
+    assert (try onboarding_decode_action(bad_wm)).is_err()
+
+    // Oversized payload rejected (> 4096 bytes)
+    let huge = Vec.filled<u8>(SM_EVENT_MAX_PAYLOAD + 1u64, 0u8)
+    assert (try onboarding_decode_action(huge)).is_err()
+}

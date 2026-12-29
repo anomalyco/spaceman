@@ -1,0 +1,648 @@
+/// The Try it step's miniature desktop as plain state: two workspaces of two windows each, the
+/// four shortcuts that move it, the seven lessons taught one at a time, and the key-press / tick
+/// beat timers. It is a sandbox: nothing here touches a real window or plays audio.
+namespace spaceman
+
+/// How long a pressed key stays down in the Try it prompt, in milliseconds.
+pub const ONBOARDING_KEY_BEAT_MS: u64 = 140
+
+/// How long a learned lesson keeps its tick before the next one is asked for, in milliseconds.
+pub const ONBOARDING_TICK_BEAT_MS: u64 = 720
+
+/// The windows on the two miniature workspaces, by bundle ID in tile order: the first tiles on
+/// the left and has focus to begin with.
+pub const ONBOARDING_DEMO_APPS: [[str; 2]; 2] = [
+    ["com.apple.Safari", "com.apple.Terminal"],
+    ["com.apple.Notes", "com.apple.mail"],
+]
+
+/// All four moves in chord-table order.
+pub const ONBOARDING_DEMO_MOVES: [OnboardingDemo.Move; 4] = [
+    .There,
+    .Back,
+    .Float,
+    .Fullscreen,
+]
+
+/// The seven lessons in the exact order they are asked for. Float and Fullscreen Layout are each
+/// pressed twice (once to apply and once to undo), and in between the workspace's own number,
+/// pressed again, brings the window behind forward.
+pub const ONBOARDING_DEMO_LESSONS: [OnboardingDemo.Lesson; 7] = [
+    OnboardingDemo.Lesson { action: .There, title: "Switch to workspace 2" },
+    OnboardingDemo.Lesson { action: .Back, title: "Switch back to workspace 1" },
+    OnboardingDemo.Lesson { action: .Float, title: "Float this window" },
+    OnboardingDemo.Lesson { action: .Float, title: "Tile it again" },
+    OnboardingDemo.Lesson { action: .Fullscreen, title: "Fill the screen" },
+    OnboardingDemo.Lesson { action: .Back, title: "Cycle to the window behind" },
+    OnboardingDemo.Lesson { action: .Fullscreen, title: "Back to tiles" },
+]
+
+/// Index in `ONBOARDING_DEMO_LESSONS` that cycles the windows of a Fullscreen Layout workspace.
+priv const ONBOARDING_DEMO_CYCLE_INDEX: u64 = 5
+
+/// A shortcut the Try it step listens for.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingDemo.Move {
+    /// Switch to workspace 2, or, on it already, focus its next window.
+    There
+    /// Switch to workspace 1, or, on it already, focus its next window.
+    Back
+    /// Toggle the focused window's floating.
+    Float
+    /// Toggle Fullscreen Layout.
+    Fullscreen
+}
+
+/// Slot index of `action` in the 4-element chord and press arrays.
+pub fn OnboardingDemo.Move.index(action: OnboardingDemo.Move) -> u64 {
+    match action {
+        .There => 0
+        .Back => 1
+        .Float => 2
+        .Fullscreen => 3
+    }
+}
+
+/// One thing to try: a move, and what pressing it now does.
+@derive(Eq, Show)
+pub struct OnboardingDemo.Lesson {
+    pub action: OnboardingDemo.Move
+    pub title: str
+}
+
+/// How a miniature workspace's focused window sits.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingDemo.Mode {
+    /// Both windows share the screen.
+    Tiled
+    /// The focused window floats over the other, which takes the whole screen.
+    Floated
+    /// Fullscreen Layout: the focused window fills the screen with the other behind it.
+    Fullscreen
+}
+
+/// One miniature workspace: how it is laid out and which of its two windows has focus.
+@derive(Copy, Eq, Show)
+pub struct OnboardingDemo.Desk {
+    pub mode: OnboardingDemo.Mode = .Tiled
+    /// The focused window's index in `ONBOARDING_DEMO_APPS[workspace]`.
+    pub focus: u64 = 0
+}
+
+/// How a miniature window sits in its frame.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingDemo.Pose {
+    Tiled
+    /// Floating above the tiles.
+    Lifted
+    /// Behind the window that fills the screen.
+    Behind
+}
+
+/// A miniature window's place on its workspace, in unit space.
+@derive(Copy, Eq, Show)
+pub struct OnboardingDemo.Frame {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+    pub pose: OnboardingDemo.Pose
+}
+
+/// Sound cue emitted when a lesson is learned. Only a live user-facing setup window may play it
+/// (`.Lesson` -> Tink at volume 0.3, `.Complete` -> Glass at volume 0.3); tests and headless
+/// previews must stay silent.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OnboardingDemo.SoundCue {
+    None
+    Lesson
+    Complete
+}
+
+/// Outcome of one shortcut press on the miniature desktop.
+@derive(Copy, Eq, Show)
+pub struct OnboardingDemo.Pressed {
+    /// The miniature desktop changed.
+    pub moved: bool = false
+    /// The press satisfied the lesson being asked for, advancing to the next.
+    pub learned: bool = false
+    /// Sound cue for a live window (never played in tests or headless previews).
+    pub sound: OnboardingDemo.SoundCue = .None
+}
+
+/// One resolved shortcut as the macOS key tap reports it: virtual key code and Carbon modifiers.
+@derive(Copy, Eq, Show)
+pub struct OnboardingDemo.KeyPress {
+    pub key_code: u32
+    pub modifiers: u32
+}
+
+/// Where a workspace's two windows sit, in `ONBOARDING_DEMO_APPS` order. Tiles keep their places
+/// whichever has focus; floating lifts the focused one, and Fullscreen Layout puts it in front.
+pub fn OnboardingDemo.frames(desk: OnboardingDemo.Desk) -> [OnboardingDemo.Frame; 2] {
+    let whole = OnboardingDemo.Frame { x: 0.0, y: 0.0, width: 1.0, height: 1.0, pose: .Tiled }
+    let (focused, other) = match desk.mode {
+        .Tiled => return [
+            OnboardingDemo.Frame { x: 0.0, y: 0.0, width: 0.5, height: 1.0, pose: .Tiled },
+            OnboardingDemo.Frame { x: 0.5, y: 0.0, width: 0.5, height: 1.0, pose: .Tiled },
+        ]
+        .Floated => (
+            OnboardingDemo.Frame { x: 0.2, y: 0.13, width: 0.6, height: 0.7, pose: .Lifted },
+            whole,
+        )
+        .Fullscreen => (
+            whole,
+            OnboardingDemo.Frame { x: 0.0, y: 0.0, width: 1.0, height: 1.0, pose: .Behind },
+        )
+    }
+    if desk.focus == 0 {
+        [focused, other]
+    } else {
+        [other, focused]
+    }
+}
+
+/// The miniature desktop and how many lessons have been learned on it.
+@derive(Copy, Eq, Show)
+pub struct OnboardingDemo {
+    /// The workspace showing: 0 or 1.
+    priv workspace: u64
+    priv desks: [OnboardingDemo.Desk; 2]
+    priv learned: u64
+}
+
+/// Fresh miniature desktop on workspace 1, both workspaces tiled, zero lessons learned.
+pub fn OnboardingDemo.new() -> OnboardingDemo {
+    OnboardingDemo {
+        workspace: 0
+        desks: [OnboardingDemo.Desk {}, OnboardingDemo.Desk {}]
+        learned: 0
+    }
+}
+
+impl std.Default for OnboardingDemo {
+    fn default() -> OnboardingDemo { OnboardingDemo.new() }
+}
+
+/// Index of the visible miniature workspace (`0` or `1`).
+pub fn OnboardingDemo.workspace(demo: OnboardingDemo) -> u64 {
+    demo.workspace
+}
+
+/// Layout mode and focused window of miniature `workspace` (`0` or `1`).
+pub fn OnboardingDemo.desk(demo: OnboardingDemo, workspace: u64) -> OnboardingDemo.Desk {
+    demo.desks[workspace]
+}
+
+/// Layout mode of miniature `workspace` (`0` or `1`).
+pub fn OnboardingDemo.mode(demo: OnboardingDemo, workspace: u64) -> OnboardingDemo.Mode {
+    demo.desks[workspace].mode
+}
+
+/// How many lessons are done: the index in `ONBOARDING_DEMO_LESSONS` of the one being asked for.
+pub fn OnboardingDemo.learned(demo: OnboardingDemo) -> u64 {
+    demo.learned
+}
+
+/// Whether all seven lessons have been learned (or skipped as unbound).
+pub fn OnboardingDemo.is_complete(demo: OnboardingDemo) -> bool {
+    demo.learned == ONBOARDING_DEMO_LESSONS.len()
+}
+
+/// Which workspace's number shortcut cycles in the Fullscreen cycle lesson: the workspace
+/// currently in Fullscreen Layout (preferring the visible one), or the visible workspace.
+priv fn OnboardingDemo.cycle_move(demo: OnboardingDemo) -> OnboardingDemo.Move {
+    let other: u64 = 1 - demo.workspace
+    let target = if demo.desks[demo.workspace].mode is .Fullscreen {
+        demo.workspace
+    } else if demo.desks[other].mode is .Fullscreen {
+        other
+    } else {
+        demo.workspace
+    }
+    if target == 1 { .There } else { .Back }
+}
+
+/// Lesson `index`, with the Fullscreen cycle lesson asking for whichever workspace is in
+/// Fullscreen Layout rather than hardcoding workspace 1.
+pub fn OnboardingDemo.lesson(demo: OnboardingDemo, index: u64) -> OnboardingDemo.Lesson {
+    let action = if index == ONBOARDING_DEMO_CYCLE_INDEX {
+        demo.cycle_move()
+    } else {
+        ONBOARDING_DEMO_LESSONS[index].action
+    }
+    OnboardingDemo.Lesson {
+        action
+        title: ONBOARDING_DEMO_LESSONS[index].title.clone()
+    }
+}
+
+/// The lesson currently being asked for, or `.None` once complete.
+pub fn OnboardingDemo.next(demo: OnboardingDemo) -> Option<OnboardingDemo.Lesson> {
+    if demo.learned < ONBOARDING_DEMO_LESSONS.len() {
+        .Some(demo.lesson(demo.learned))
+    } else {
+        .None
+    }
+}
+
+priv fn OnboardingDemo.is_completable(demo: OnboardingDemo, chords: [Option<Chord>; 4]) -> bool {
+    let .Some(lesson) = demo.next() else {
+        return true
+    }
+    if chords[lesson.action.index()].is_none() {
+        return false
+    }
+    if demo.learned == 0 {
+        demo.workspace != 1 || chords[OnboardingDemo.Move.index(.Back)].is_some()
+    } else if demo.learned == 1 {
+        demo.workspace != 0 || chords[OnboardingDemo.Move.index(.There)].is_some()
+    } else if demo.learned == ONBOARDING_DEMO_CYCLE_INDEX {
+        chords[OnboardingDemo.Move.index(.Fullscreen)].is_some()
+            || (demo.desks[0].mode is .Fullscreen)
+            || (demo.desks[1].mode is .Fullscreen)
+    } else {
+        true
+    }
+}
+
+/// Advances past any lesson whose shortcut is unbound (or unreachable without an unbound
+/// shortcut), so Try it never asks for a missing chord. Returns whether any lesson was skipped.
+pub fn OnboardingDemo.skip_unbound(mut demo: OnboardingDemo, chords: [Option<Chord>; 4]) -> bool {
+    let before = demo.learned
+    while !demo.is_completable(chords) {
+        demo.learned += 1
+    }
+    demo.learned != before
+}
+
+priv fn OnboardingDemo.set_desk(
+    mut demo: OnboardingDemo,
+    workspace: u64,
+    desk: OnboardingDemo.Desk,
+) {
+    if workspace == 0 {
+        demo.desks = [desk, demo.desks[1]]
+    } else {
+        demo.desks = [demo.desks[0], desk]
+    }
+}
+
+priv fn OnboardingDemo.switch_to(mut demo: OnboardingDemo, workspace: u64) {
+    if demo.workspace != workspace {
+        demo.workspace = workspace
+        return
+    }
+    let desk = demo.desks[workspace]
+    if !(desk.mode is .Floated) {
+        let count = ONBOARDING_DEMO_APPS[workspace].len()
+        demo.set_desk(workspace, OnboardingDemo.Desk {
+            mode: desk.mode
+            focus: (desk.focus + 1) % count
+        })
+    }
+}
+
+priv fn OnboardingDemo.toggle_mode(mut demo: OnboardingDemo, target: OnboardingDemo.Mode) {
+    let workspace = demo.workspace
+    let desk = demo.desks[workspace]
+    let next_mode: OnboardingDemo.Mode = if desk.mode == target { .Tiled } else { target }
+    demo.set_desk(workspace, OnboardingDemo.Desk { mode: next_mode, focus: desk.focus })
+}
+
+/// Applies `action` to the miniature desktop. A switch to the workspace already showing focuses
+/// its next window unless a window floats there. Float and Fullscreen toggle, each taking over
+/// from the other. Every shortcut moves the desktop regardless of the active lesson (including
+/// during free play after completion); the lesson is learned when its own shortcut does what it
+/// asks for.
+pub fn OnboardingDemo.press(
+    mut demo: OnboardingDemo,
+    action: OnboardingDemo.Move,
+) -> OnboardingDemo.Pressed {
+    let before = demo
+    match action {
+        .There => demo.switch_to(1)
+        .Back => demo.switch_to(0)
+        .Float => demo.toggle_mode(.Floated)
+        .Fullscreen => demo.toggle_mode(.Fullscreen)
+    }
+    let moved = demo != before
+    let was = before.desks[before.workspace]
+    let now = demo.desks[demo.workspace]
+    let cycled = before.workspace == demo.workspace && was.focus != now.focus
+    let matches_lesson = match demo.next() {
+        .Some(lesson) => lesson.action == action
+        .None => false
+    }
+    let satisfied = if demo.learned == 0 || demo.learned == 1 {
+        demo.workspace != before.workspace
+    } else if demo.learned == 2 {
+        now.mode is .Floated
+    } else if demo.learned == 3 {
+        // Coming back out of each layout is its own lesson.
+        (was.mode is .Floated) && (now.mode is .Tiled)
+    } else if demo.learned == 4 {
+        now.mode is .Fullscreen
+    } else if demo.learned == ONBOARDING_DEMO_CYCLE_INDEX {
+        cycled && (now.mode is .Fullscreen)
+    } else {
+        (was.mode is .Fullscreen) && (now.mode is .Tiled)
+    }
+    let learned = moved && matches_lesson && satisfied
+    if learned {
+        demo.learned += 1
+    }
+    let sound: OnboardingDemo.SoundCue = if !learned {
+        .None
+    } else if demo.is_complete() {
+        .Complete
+    } else {
+        .Lesson
+    }
+    OnboardingDemo.Pressed { moved, learned, sound }
+}
+
+priv fn OnboardingDemo.first_switch_chord(
+    shortcuts: Shortcuts,
+    workspace: WorkspaceId,
+) -> Option<Chord> {
+    shortcut_catalog_first_switch_chord(shortcuts, workspace)
+}
+
+priv fn OnboardingDemo.first_action_chord(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+    command_name: str,
+) -> Option<Chord> {
+    shortcut_catalog_first_action_chord(shortcuts, named_workspaces, command_name)
+}
+
+/// Resolves the chord each move asks for from the live `shortcuts` table and enabled
+/// `named_workspaces`, in `ONBOARDING_DEMO_MOVES` order (`[There, Back, Float, Fullscreen]`).
+pub fn OnboardingDemo.chords(
+    shortcuts: Shortcuts,
+    named_workspaces: [WorkspaceId],
+) -> [Option<Chord>; 4] {
+    [
+        OnboardingDemo.first_switch_chord(shortcuts, WorkspaceId.two()),
+        OnboardingDemo.first_switch_chord(shortcuts, WorkspaceId.one()),
+        OnboardingDemo.first_action_chord(shortcuts, named_workspaces, "float"),
+        OnboardingDemo.first_action_chord(shortcuts, named_workspaces, "fullscreen"),
+    ]
+}
+
+/// The move `chord` asks for, if it matches one of `chords`.
+pub fn OnboardingDemo.asked(
+    chords: [Option<Chord>; 4],
+    chord: Chord,
+) -> Option<OnboardingDemo.Move> {
+    for action in ONBOARDING_DEMO_MOVES {
+        if chords[action.index()] == .Some(chord) {
+            return .Some(action)
+        }
+    }
+    .None
+}
+
+priv fn OnboardingDemo.resolve_press(
+    entry: Option<Chord>,
+    on_layout: Chord -> Option<OnboardingDemo.KeyPress>,
+) -> Option<OnboardingDemo.KeyPress> {
+    let .Some(chord) = entry else {
+        return .None
+    }
+    let key_code: u32 = match chord.key {
+        .Number { number } => {
+            if number == 0 || number.to_u64() > WORKSPACE_NUMBER_ROW.len() {
+                return .None
+            }
+            WORKSPACE_NUMBER_ROW[(number - 1).to_u64()]
+        }
+        .Code { code } => code.to_u32()
+        .Character => return on_layout(chord)
+    }
+    .Some(OnboardingDemo.KeyPress {
+        key_code
+        modifiers: hotkey_carbon_modifiers(chord.modifiers)
+    })
+}
+
+/// Maps each chord in `chords` to its physical key press. Number-row and named keys have fixed
+/// virtual key codes; character keys depend on the active keyboard layout via `on_layout`.
+pub fn OnboardingDemo.presses(
+    chords: [Option<Chord>; 4],
+    on_layout: Chord -> Option<OnboardingDemo.KeyPress>,
+) -> [Option<OnboardingDemo.KeyPress>; 4] {
+    [
+        OnboardingDemo.resolve_press(chords[0], on_layout),
+        OnboardingDemo.resolve_press(chords[1], on_layout),
+        OnboardingDemo.resolve_press(chords[2], on_layout),
+        OnboardingDemo.resolve_press(chords[3], on_layout),
+    ]
+}
+
+/// Whether the passive key tap can hear `press`: it reports only presses with Option held.
+pub fn OnboardingDemo.is_hearable(press: Option<OnboardingDemo.KeyPress>) -> bool {
+    match press {
+        .Some(value) => (value.modifiers & OPTION_KEY) != 0
+        .None => false
+    }
+}
+
+/// The move a press reported by the key tap asks for, if it matches one of `presses`.
+pub fn OnboardingDemo.heard(
+    presses: [Option<OnboardingDemo.KeyPress>; 4],
+    key_code: u32,
+    modifiers: u32,
+) -> Option<OnboardingDemo.Move> {
+    let wanted = OnboardingDemo.KeyPress { key_code, modifiers }
+    for action in ONBOARDING_DEMO_MOVES {
+        if presses[action.index()] == .Some(wanted) {
+            return .Some(action)
+        }
+    }
+    .None
+}
+
+/// What the prompt card under the miniature desktop is showing.
+@derive(Copy, Eq, Show)
+pub enum OnboardingDemo.Card {
+    /// A lesson: being asked for, or just learned and wearing its tick.
+    Lesson { index: u64, learned: bool }
+    /// Every lesson is learned.
+    Ready
+}
+
+/// One rendered keycap in the Try it prompt, with whether it is currently pressed down.
+@derive(Eq, Show)
+pub struct OnboardingDemo.HeldCap {
+    pub id: str
+    pub legend: str
+    pub down: bool
+}
+
+/// The miniature desktop plus its 140 ms key-press flash, held modifiers, and 720 ms learned-tick
+/// beat. Intentionally non-`Copy` because it exceeds 64 bytes.
+@derive(Eq, Show)
+pub struct OnboardingDemo.Play {
+    pub demo: OnboardingDemo
+    /// The move whose keys are down, and when it was pressed.
+    priv down: Option<(OnboardingDemo.Move, std.time.Instant)>
+    /// The modifier keys held while the stage has keyboard focus.
+    priv held: Modifiers
+    /// The lesson just learned, the move that satisfied it, and when its tick began.
+    priv ticked: Option<(u64, OnboardingDemo.Move, std.time.Instant)>
+}
+
+/// Fresh Try it play state at rest.
+pub fn OnboardingDemo.Play.new() -> OnboardingDemo.Play {
+    OnboardingDemo.Play {
+        demo: OnboardingDemo.new()
+        down: .None
+        held: Modifiers.default()
+        ticked: .None
+    }
+}
+
+impl std.Default for OnboardingDemo.Play {
+    fn default() -> OnboardingDemo.Play { OnboardingDemo.Play.new() }
+}
+
+/// Presses `action`'s keys at `now`: moves the miniature desktop and starts the tick beat when
+/// the active lesson is learned.
+pub fn OnboardingDemo.Play.press(
+    mut play: OnboardingDemo.Play,
+    action: OnboardingDemo.Move,
+    now: std.time.Instant,
+) -> OnboardingDemo.Pressed {
+    let asked = play.demo.learned()
+    let pressed = play.demo.press(action)
+    play.down = .Some((action, now))
+    if pressed.learned {
+        play.ticked = .Some((asked, action, now))
+    }
+    pressed
+}
+
+/// Skips any lesson whose shortcut is currently unbound. Returns whether the lesson changed.
+pub fn OnboardingDemo.Play.sync_chords(
+    mut play: OnboardingDemo.Play,
+    chords: [Option<Chord>; 4],
+) -> bool {
+    play.demo.skip_unbound(chords)
+}
+
+/// The lesson shown at `index`, preserving the move just learned during its tick beat.
+pub fn OnboardingDemo.Play.lesson(
+    play: OnboardingDemo.Play,
+    index: u64,
+) -> OnboardingDemo.Lesson {
+    let lesson = play.demo.lesson(index)
+    if play.ticked is .Some((ticked_index, action, _)) {
+        if ticked_index == index {
+            return OnboardingDemo.Lesson { action, title: lesson.title.clone() }
+        }
+    }
+    lesson
+}
+
+/// Releases a pressed key and clears a learned tick once each beat has elapsed at `now`.
+/// Returns whether anything changed.
+pub fn OnboardingDemo.Play.settle(mut play: OnboardingDemo.Play, now: std.time.Instant) -> bool {
+    let changed = false
+    let clear_down = match play.down {
+        .Some((_, at)) => instant_ge(now, instant_add(at, duration_from_ms(ONBOARDING_KEY_BEAT_MS)))
+        .None => false
+    }
+    if clear_down {
+        play.down = .None
+        changed = true
+    }
+    let clear_ticked = match play.ticked {
+        .Some((_, _, at)) => instant_ge(now, instant_add(at, duration_from_ms(ONBOARDING_TICK_BEAT_MS)))
+        .None => false
+    }
+    if clear_ticked {
+        play.ticked = .None
+        changed = true
+    }
+    changed
+}
+
+/// Earliest instant when an active key-press or tick beat finishes, or `.None` when at rest.
+pub fn OnboardingDemo.Play.due(play: OnboardingDemo.Play) -> Option<std.time.Instant> {
+    let key_due: Option<std.time.Instant> = match play.down {
+        .Some((_, at)) => .Some(instant_add(at, duration_from_ms(ONBOARDING_KEY_BEAT_MS)))
+        .None => .None
+    }
+    let tick_due: Option<std.time.Instant> = match play.ticked {
+        .Some((_, _, at)) => .Some(instant_add(at, duration_from_ms(ONBOARDING_TICK_BEAT_MS)))
+        .None => .None
+    }
+    instant_optional_min(key_due, tick_due)
+}
+
+/// Clears pressed keys, active tick, and held modifiers (for static preview scenes).
+pub fn OnboardingDemo.Play.rest(mut play: OnboardingDemo.Play) {
+    play.down = .None
+    play.ticked = .None
+    play.held = Modifiers.default()
+}
+
+/// Prompt card currently shown under the miniature desktop.
+pub fn OnboardingDemo.Play.card(play: OnboardingDemo.Play) -> OnboardingDemo.Card {
+    match play.ticked {
+        .Some((index, _, _)) => .Lesson { index, learned: true }
+        .None => {
+            if play.demo.is_complete() {
+                .Ready
+            } else {
+                .Lesson { index: play.demo.learned(), learned: false }
+            }
+        }
+    }
+}
+
+/// Updates the modifier keys currently held. Returns whether that changed.
+pub fn OnboardingDemo.Play.hold(mut play: OnboardingDemo.Play, held: Modifiers) -> bool {
+    let changed = play.held != held
+    play.held = held
+    changed
+}
+
+/// Keycaps of `chord` for `action`, each marked `down` while `action`'s press beat is active or
+/// while that modifier key is physically held.
+pub fn OnboardingDemo.Play.caps(
+    play: OnboardingDemo.Play,
+    action: OnboardingDemo.Move,
+    chord: Chord,
+) -> Vec<OnboardingDemo.HeldCap> {
+    let pressed = match play.down {
+        .Some((down_action, _)) => down_action == action
+        .None => false
+    }
+    let modifier_count = chord.modifiers.keycaps().len()
+    let legends = chord.keycaps()
+    let out = Vec.with_capacity<OnboardingDemo.HeldCap>(legends.len())
+    let index: u64 = 0
+    for legend in move legends {
+        let (id, held) = if index >= modifier_count {
+            ("action", false)
+        } else {
+            match legend {
+                "⌃" => ("control", play.held.control)
+                "⌥" => ("option", play.held.option)
+                "⇧" => ("shift", play.held.shift)
+                "⌘" => ("command", play.held.command)
+                _ => ("modifier", false)
+            }
+        }
+        out.push(OnboardingDemo.HeldCap {
+            id
+            legend: move legend
+            down: pressed || held
+        })
+        index += 1
+    }
+    out
+}

@@ -3180,3 +3180,45 @@ test "app_loop: encodes snapshot as control settings JSON with approval, checkin
     let encoded = snapshot.to_settings_json("0.3.11")
     assert encoded == "{\"accessibility\":true,\"active_workspaces\":[3,\"M\"],\"automatic\":false,\"hud\":false,\"last_error\":\"Hotkeys unavailable\",\"launch_at_login\":\"requires-approval\",\"update\":\"checking\",\"update_version\":null,\"version\":\"0.3.11\"}"
 }
+
+test "app_loop: ToggleAutomatic during setup_tour_open opens arrange while ctl resume starts tiling" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.setup_tour_open = true
+        init.paused_after_skip = false
+        let agent = AppLoop.new(move init)
+        assert !agent.automatic
+        assert tiling_startup_is_held(agent.startup_tiling)
+        assert !tiling_startup_is_paused_after_skip(agent.startup_tiling)
+
+        // While the initial restore is in flight, UI resume waits instead of opening or starting.
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert LoopHost.TestControl.current_status_text() == .Some("Restoring windows...")
+        assert LoopHost.TestControl.snapshot_host().opened_arrange == 0
+
+        let _ = LoopHost.TestControl.take_worker_commands()
+        LoopHost.TestControl.push_worker_result(.Restored { failed: 0 })
+        assert agent.tick() == .Continue
+
+        // UI ToggleAutomatic routes to open_arrange and preserves the first-run hold.
+        LoopHost.TestControl.push_action(.Ui { action: .ToggleAutomatic })
+        assert agent.tick() == .Continue
+        assert !agent.automatic
+        assert tiling_startup_is_held(agent.startup_tiling)
+        assert !tiling_startup_is_paused_after_skip(agent.startup_tiling)
+        let after_ui = LoopHost.TestControl.snapshot_host()
+        assert after_ui.opened_arrange == 1
+        assert after_ui.paused_after_skip_cleared == 0
+
+        // `spaceman ctl resume` remains the direct resume that clears the hold.
+        LoopHost.TestControl.push_control(1, .Resume)
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.control_response(1) == .Some(.Ok("resume queued"))
+        assert agent.automatic
+        assert !tiling_startup_is_held(agent.startup_tiling)
+        assert !tiling_startup_prevents_startup(agent.startup_tiling)
+        assert LoopHost.TestControl.snapshot_host().opened_arrange == 1
+    }
+}

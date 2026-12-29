@@ -423,6 +423,100 @@ test "paused_after_skip_marker_round_trips_as_owner_only_and_clears_idempotently
     }
 }
 
+test "onboarding_step_and_complete_markers_round_trip_owner_only_and_map_legacy_steps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-onboarding-markers")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let step_path = onboarding_step_path_at(dir)
+        let complete_path = onboarding_complete_path_at(dir)
+
+        assert read_onboarding_step_at(dir) == .None
+        assert !is_onboarding_complete_at(dir)
+        clear_onboarding_step_at(dir)
+
+        // Write and read back each tour step; "welcome" intentionally parses as .None.
+        for step in spaceman.ONBOARDING_TOUR_STEPS {
+            write_onboarding_step_at(dir, step)?
+            assert sample_store_mode(step_path)? == 0o600u16
+            assert std.sys.Fs.read_text(step_path)? == step.key()
+            let expected: Option<spaceman.OnboardingStep> = match step {
+                .Welcome => .None
+                .Setup => .Some(.Setup)
+                .Arrange | .TryIt => .Some(.Arrange)
+            }
+            assert read_onboarding_step_at(dir) == expected
+        }
+
+        // Legacy removed steps ("rules", "done") and whitespace-padded values resume at Arrange.
+        let legacy: [str; 4] = ["rules", "done", "  arrange\n", "try\n"]
+        for raw in legacy {
+            std.sys.write_text(step_path, raw)?
+            assert read_onboarding_step_at(dir) == .Some(.Arrange)
+        }
+
+        // Invalid UTF-8 and unknown strings return .None cleanly.
+        std.sys.Fs.write(step_path, [0xffu8, 0xfeu8])?
+        assert read_onboarding_step_at(dir) == .None
+        std.sys.write_text(step_path, "bogus")?
+        assert read_onboarding_step_at(dir) == .None
+
+        // A directory named onboarding-complete does not count as a completion file.
+        let dir_case = std.path.join(dir, "dir-case")
+        std.sys.Fs.make_dir_all(onboarding_complete_path_at(dir_case))?
+        assert !is_onboarding_complete_at(dir_case)
+
+        // Marking complete writes "1\n" as 0600 and removes onboarding-step.
+        write_onboarding_step_at(dir, .Setup)?
+        assert read_onboarding_step_at(dir) == .Some(.Setup)
+        mark_onboarding_complete_at(dir)?
+        assert is_onboarding_complete_at(dir)
+        assert sample_store_mode(complete_path)? == 0o600u16
+        assert std.sys.Fs.read_text(complete_path)? == "1\n"
+        assert !std.sys.Fs.exists(step_path)?
+        assert read_onboarding_step_at(dir) == .None
+        clear_onboarding_step_at(dir)
+    }
+}
+
+test "onboarding_launch_step_at_silently_completes_existing_trusted_install" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        // Fresh untrusted launch opens Welcome without writing onboarding-complete.
+        let fresh = std.r#test.TempDir.with_prefix("spaceman-onboarding-fresh")?
+        defer std.r#test.TempDir.close_quiet(move fresh)
+        assert onboarding_launch_step_at(fresh.path(), .Untrusted) == .Some(.Welcome)
+        assert !is_onboarding_complete_at(fresh.path())
+
+        // Existing trusted install with no saved step and no paused-after-skip marks complete
+        // silently and returns .None; later untrusted launches stay closed.
+        let trusted = std.r#test.TempDir.with_prefix("spaceman-onboarding-trusted")?
+        defer std.r#test.TempDir.close_quiet(move trusted)
+        assert onboarding_launch_step_at(trusted.path(), .Trusted) == .None
+        assert is_onboarding_complete_at(trusted.path())
+        assert sample_store_mode(onboarding_complete_path_at(trusted.path()))? == 0o600u16
+        assert std.sys.Fs.read_text(onboarding_complete_path_at(trusted.path()))? == "1\n"
+        assert onboarding_launch_step_at(trusted.path(), .Untrusted) == .None
+
+        // Saved setup or legacy step resumes even when trusted, without marking complete.
+        let resume = std.r#test.TempDir.with_prefix("spaceman-onboarding-resume")?
+        defer std.r#test.TempDir.close_quiet(move resume)
+        write_onboarding_step_at(resume.path(), .Setup)?
+        assert onboarding_launch_step_at(resume.path(), .Trusted) == .Some(.Setup)
+        assert !is_onboarding_complete_at(resume.path())
+        std.sys.write_text(onboarding_step_path_at(resume.path()), "rules")?
+        assert onboarding_launch_step_at(resume.path(), .Trusted) == .Some(.Arrange)
+        assert !is_onboarding_complete_at(resume.path())
+
+        // paused-after-skip suppresses the tour without writing onboarding-complete.
+        let skipped = std.r#test.TempDir.with_prefix("spaceman-onboarding-skipped")?
+        defer std.r#test.TempDir.close_quiet(move skipped)
+        record_paused_after_skip_at(skipped.path())?
+        assert onboarding_launch_step_at(skipped.path(), .Trusted) == .None
+        assert onboarding_launch_step_at(skipped.path(), .Untrusted) == .None
+        assert !is_onboarding_complete_at(skipped.path())
+    }
+}
+
 test "command_tab_marker_reads_valid_rejects_invalid_and_removes_idempotently" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("spaceman-command-tab-marker")?

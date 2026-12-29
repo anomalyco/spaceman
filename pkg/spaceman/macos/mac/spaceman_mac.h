@@ -70,6 +70,7 @@ extern "C" {
 #define SM_WIRE_SETTINGS          14u /* user-authored config.toml matchers only; never live titles */
 #define SM_WIRE_GHOST_OVERLAY     15u
 #define SM_WIRE_FOCUS_CUES        16u
+#define SM_WIRE_ONBOARDING        17u
 
 /* `WorkspaceId` wire encoding: `1..=106` (`WorkspaceId.unique_key()`); `0` = none. */
 #define SM_WORKSPACE_NONE         0u
@@ -188,6 +189,7 @@ extern "C" {
 #define SM_PREVIEW_GHOST_SLOTS     8u
 #define SM_PREVIEW_FOCUS_BORDER    9u
 #define SM_PREVIEW_FOCUS_DIM       10u
+#define SM_PREVIEW_ONBOARDING      11u
 
 /* ------------------------------------------------------------------------- */
 /* Sticky atomic bitmask & framed event-ring kinds                           */
@@ -216,7 +218,8 @@ extern "C" {
 #define SM_EVENT_OPEN_URL         5u  /* str url */
 #define SM_EVENT_HUD              6u  /* u8 sub, u8 slot, u8 ws_raw, u8 val, f32 x, f32 y, opt_str bundle_id */
 #define SM_EVENT_OVERLAY_ACTION   7u  /* u8 cmd, win_id, u8 arg (ws_raw or SM_DIR_*) */
-#define SM_EVENT_SETTINGS_ACTION  8u  /* u8 cmd (SM_SETTINGS_CMD_*), cmd-specific LE fields */
+#define SM_EVENT_SETTINGS_ACTION    8u  /* u8 cmd (SM_SETTINGS_CMD_*), cmd-specific LE fields */
+#define SM_EVENT_ONBOARDING_ACTION  9u  /* u8 cmd, cmd-specific LE fields */
 
 /* `SM_EVENT_KEY` sub-kinds. */
 #define SM_KEY_SUB_OPTION_CHORD         0u
@@ -439,6 +442,16 @@ extern "C" {
 #define SM_SETTINGS_CMD_DOWNLOAD_UPDATE        38u /* (none) */
 #define SM_SETTINGS_CMD_SET_UPDATE_CHANNEL     39u /* u8 channel (1=Beta,2=Stable,3=Dev) */
 #define SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH  40u /* str sha256 (displayed switch offer digest) */
+#define SM_SETTINGS_CMD_RUN_SETUP              41u /* (none) */
+
+/* `SM_WIRE_ONBOARDING` conflict kinds and live-only sound cues. */
+#define SM_ONBOARDING_CONFLICT_STAGE_MANAGER   0u
+#define SM_ONBOARDING_CONFLICT_EDGE_TILING     1u
+#define SM_ONBOARDING_CONFLICT_WINDOW_MANAGER  2u
+
+#define SM_ONBOARDING_SOUND_NONE               0u
+#define SM_ONBOARDING_SOUND_TICK               1u
+#define SM_ONBOARDING_SOUND_CHIME              2u
 
 /* ------------------------------------------------------------------------- */
 /* Flat `@repr(C)` structs (all <= 56 bytes, zero implicit padding)          */
@@ -651,6 +664,11 @@ int32_t spaceman_mac_status_item_apply(const uint8_t *payload, uint64_t payload_
 int32_t spaceman_mac_hud_apply(const uint8_t *payload, uint64_t payload_len);
 int32_t spaceman_mac_window_overlay_apply(const uint8_t *payload, uint64_t payload_len);
 int32_t spaceman_mac_settings_apply(const uint8_t *payload, uint64_t payload_len);
+int32_t spaceman_mac_onboarding_apply(const uint8_t *data, uint64_t len);
+uint8_t spaceman_mac_onboarding_is_key(void);
+int32_t spaceman_mac_onboarding_read_conflicts(uint8_t *out, uint64_t out_cap, uint64_t *out_len);
+int32_t spaceman_mac_onboarding_resolve_conflict(uint8_t kind, int32_t pid);
+void spaceman_mac_onboarding_play_sound(uint8_t cue);
 int32_t spaceman_mac_drag_overlay_apply(
     const uint8_t *display_id, uint64_t display_id_len,
     const SmDragOutline *outline

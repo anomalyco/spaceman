@@ -1,0 +1,975 @@
+/// Tests for the pure setup tour state machine, Arrange board, rule generation, Try it miniature
+/// desktop, and conflict model. Ported from the Rust oracle (`onboarding/flow.rs`,
+/// `onboarding/tests.rs`, `onboarding/demo/tests.rs`, and `onboarding/conflicts.rs`).
+namespace spaceman
+
+priv const ONBOARDING_TEST_SAFARI: str = "com.apple.Safari"
+priv const ONBOARDING_TEST_TERMINAL: str = "com.apple.Terminal"
+priv const ONBOARDING_TEST_STICKIES: str = "com.apple.Stickies"
+priv const ONBOARDING_TEST_CALCULATOR: str = "com.apple.calculator"
+
+priv fn sample_tour_instant(ms: u64) -> std.time.Instant {
+    instant_add(std.time.Instant { ns: 0u64 }, duration_from_ms(ms))
+}
+
+priv fn sample_tour_state(
+    accessibility: ToggleState,
+    launch_at_login: ToggleState,
+    tiling: ToggleState,
+) -> OnboardingSetupState {
+    OnboardingSetupState {
+        accessibility: accessibility.is_on()
+        launch_at_login: launch_at_login.is_on()
+        tiling: tiling.is_on()
+    }
+}
+
+priv fn sample_tour_flow_at(step: OnboardingStep) -> OnboardingFlow {
+    let flow = OnboardingFlow.new(.Welcome, sample_tour_state(.On, .Off, .Off), .FirstRun)
+    while flow.step() != step {
+        let _ = flow.apply(.Continue)
+    }
+    flow
+}
+
+priv fn sample_tour_open_app(
+    bundle_id: str,
+    count: u64,
+    width: i32,
+    height: i32,
+) -> OnboardingPlan.App {
+    OnboardingPlan.App {
+        bundle_id: bundle_id.clone()
+        category: .None
+        windows: Vec.filled<OnboardingPlan.Window>(
+            count,
+            OnboardingPlan.Window { resizable: true, width, height },
+        )
+    }
+}
+
+priv fn sample_tour_laptop_board() -> OnboardingBoard {
+    let all = WorkspaceId.numbered()
+    let workspaces: Vec<WorkspaceId> = []
+    for index in 0..5 {
+        workspaces.push(all[index])
+    }
+    let inventory = OnboardingPlan.Inventory {
+        apps: [
+            sample_tour_open_app(ONBOARDING_TEST_SAFARI, 4, 1100, 760),
+            sample_tour_open_app(ONBOARDING_TEST_TERMINAL, 1, 1100, 760),
+            sample_tour_open_app("com.apple.mail", 1, 1100, 760),
+            sample_tour_open_app("com.apple.MobileSMS", 1, 1100, 760),
+            sample_tour_open_app("com.apple.Notes", 1, 1100, 760),
+            sample_tour_open_app(ONBOARDING_TEST_CALCULATOR, 1, 230, 408),
+            sample_tour_open_app(ONBOARDING_TEST_STICKIES, 2, 300, 220),
+        ]
+        main: OnboardingPlan.Lane { width: 1512, workspaces: move workspaces }
+        secondary: .None
+    }
+    let board = OnboardingBoard.new()
+    board.set_inventory(move inventory)
+    board
+}
+
+priv fn sample_tour_tiles_on(board: OnboardingBoard, workspace: WorkspaceId) -> Vec<str> {
+    for planned in board.plan.workspaces {
+        if planned.workspace == workspace {
+            return [tile.clone() for tile in planned.tiles]
+        }
+    }
+    []
+}
+
+priv fn sample_tour_us_key(chord: Chord) -> Option<OnboardingDemo.KeyPress> {
+    if chord.key is .Character { character } && character == std.text.Char('f') {
+        .Some(OnboardingDemo.KeyPress {
+            key_code: 3u32
+            modifiers: hotkey_carbon_modifiers(chord.modifiers)
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn sample_tour_no_key(_chord: Chord) -> Option<OnboardingDemo.KeyPress> {
+    .None
+}
+
+priv fn sample_tour_cap_down(
+    play: OnboardingDemo.Play,
+    action: OnboardingDemo.Move,
+    chord: Chord,
+) -> Vec<bool> {
+    let caps = play.caps(action, chord)
+    [cap.down for cap in caps]
+}
+
+priv fn sample_tour_cap_ids(play: OnboardingDemo.Play, chord: Chord) -> Vec<str> {
+    let caps = play.caps(.There, chord)
+    [cap.id.clone() for cap in caps]
+}
+
+priv fn sample_tour_pressed_moved() -> OnboardingDemo.Pressed {
+    OnboardingDemo.Pressed { moved: true, learned: false, sound: .None }
+}
+
+priv fn sample_tour_pressed_lesson() -> OnboardingDemo.Pressed {
+    OnboardingDemo.Pressed { moved: true, learned: true, sound: .Lesson }
+}
+
+priv fn sample_tour_pressed_complete() -> OnboardingDemo.Pressed {
+    OnboardingDemo.Pressed { moved: true, learned: true, sound: .Complete }
+}
+
+priv fn sample_tour_pressed_nothing() -> OnboardingDemo.Pressed {
+    OnboardingDemo.Pressed { moved: false, learned: false, sound: .None }
+}
+
+// --- Flow & launch policy ---
+
+test "onboarding flow: launch_step policy and legacy saved step mapping" {
+    assert OnboardingStep.parse_saved("setup") == .Some(.Setup)
+    assert OnboardingStep.parse_saved("  setup\n") == .Some(.Setup)
+    assert OnboardingStep.parse_saved("rules") == .Some(.Arrange)
+    assert OnboardingStep.parse_saved("done") == .Some(.Arrange)
+    assert OnboardingStep.parse_saved("arrange") == .Some(.Arrange)
+    assert OnboardingStep.parse_saved("try") == .Some(.Arrange)
+    assert OnboardingStep.parse_saved("welcome") == .None
+    assert OnboardingStep.parse_saved("unknown") == .None
+    assert OnboardingStep.parse_saved("") == .None
+
+    for step in ONBOARDING_TOUR_STEPS {
+        assert OnboardingStep.parse_saved(step.key()).is_some() == (step != .Welcome)
+    }
+
+    // Fresh untrusted launch opens Welcome.
+    assert OnboardingFlow.launch_step(OnboardingLaunchState { trust: .Untrusted })
+        == .Open { step: .Welcome }
+
+    // Existing trusted install with no saved step and not paused-after-skip marks complete silently.
+    assert OnboardingFlow.launch_step(OnboardingLaunchState { trust: .Trusted })
+        == .MarkComplete
+
+    // Already completed or paused-after-skip never opens the tour or re-marks complete.
+    assert OnboardingFlow.launch_step(OnboardingLaunchState {
+        completed: true
+        trust: .Untrusted
+    }) == .Skip
+    assert OnboardingFlow.launch_step(OnboardingLaunchState {
+        paused_after_skip: true
+        trust: .Trusted
+    }) == .Skip
+    assert OnboardingFlow.launch_step(OnboardingLaunchState {
+        paused_after_skip: true
+        saved_step: .Some(.Arrange)
+        trust: .Untrusted
+    }) == .Skip
+
+    // Saved in-progress step resumes even once Accessibility is trusted.
+    assert OnboardingFlow.launch_step(OnboardingLaunchState {
+        saved_step: .Some(.Setup)
+        trust: .Trusted
+    }) == .Open { step: .Setup }
+    assert OnboardingFlow.launch_step(OnboardingLaunchState {
+        saved_step: .Some(.Arrange)
+        trust: .Trusted
+    }) == .Open { step: .Arrange }
+}
+
+test "onboarding flow: fresh untrusted launch walks all four steps and blocks until granted" {
+    let flow = OnboardingFlow.new(.Welcome, sample_tour_state(.Off, .Off, .Off), .FirstRun)
+    let initial = flow.snapshot()
+    assert initial.step == .Welcome
+    assert initial.direction == 0
+    assert initial.count == 4
+    assert !initial.can_go_back
+    assert !initial.manual
+
+    assert flow.apply(.Continue) == .None
+    let setup = flow.snapshot()
+    assert setup.step == .Setup
+    assert setup.direction == 1
+    assert setup.index == 1
+    assert setup.accessibility == .Allow
+    assert !setup.ready
+
+    // Continue stays blocked while Accessibility is missing.
+    assert flow.apply(.Continue) == .None
+    assert flow.step() == .Setup
+
+    // Asking opens Accessibility and enters Waiting.
+    assert flow.apply(.GrantAccessibility) == .OpenAccessibility
+    assert flow.snapshot().accessibility == .Waiting
+
+    // Granting triggers AdvanceSoon so the checkmark settles before advancing.
+    assert flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .AdvanceSoon
+    assert flow.snapshot().accessibility == .Allowed { animated: true }
+    assert flow.snapshot().ready
+
+    // Repeated granted status does not re-emit AdvanceSoon.
+    assert flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .None
+
+    // Advance to Arrange, then Arrange & start -> TryIt, then Done -> Finish.
+    assert flow.apply(.Continue) == .None
+    let arrange = flow.snapshot()
+    assert arrange.step == .Arrange
+    assert arrange.index == 2
+    assert arrange.launch_at_login
+    assert arrange.can_go_back
+
+    assert flow.apply(.Continue) == .Arrange { launch_at_login: .On }
+    let try_it = flow.snapshot()
+    assert try_it.step == .TryIt
+    assert try_it.index == 3
+    assert try_it.launch_at_login
+    assert !try_it.can_go_back
+
+    assert flow.apply(.Continue) == .Finish {
+        apply_launch_at_login: .None
+        start_tiling: false
+    }
+}
+
+test "onboarding flow: first-run resume from Setup after grant lands on Arrange" {
+    let resumed = OnboardingFlow.new(.Setup, sample_tour_state(.On, .Off, .Off), .FirstRun)
+    assert resumed.step() == .Arrange
+
+    // Manual start on Setup stays on Setup even when already trusted.
+    let manual = OnboardingFlow.new(.Setup, sample_tour_state(.On, .Off, .Off), .Manual)
+    assert manual.step() == .Setup
+
+    // Steps past Setup clamp back to Setup when Accessibility is missing.
+    let clamped = OnboardingFlow.new(.Arrange, sample_tour_state(.Off, .Off, .Off), .FirstRun)
+    assert clamped.step() == .Setup
+    let clamped_try = OnboardingFlow.new(.TryIt, sample_tour_state(.Off, .Off, .Off), .Manual)
+    assert clamped_try.step() == .Setup
+}
+
+test "onboarding flow: resumed_arrange falls back to Setup when Accessibility is missing" {
+    let flow = OnboardingFlow.resumed_arrange(sample_tour_state(.Off, .Off, .Off))
+    assert flow.step() == .Setup
+    assert !flow.snapshot().can_go_back
+    assert flow.apply(.Continue) == .None
+    assert flow.step() == .Setup
+
+    // Granting advances back onto Arrange, and Back stops at Setup (never Welcome).
+    assert flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .AdvanceSoon
+    assert flow.apply(.Continue) == .None
+    assert flow.step() == .Arrange
+    assert flow.snapshot().can_go_back
+    assert flow.apply(.Back) == .None
+    assert flow.step() == .Setup
+    assert !flow.snapshot().can_go_back
+}
+
+test "onboarding flow: losing Accessibility mid-Arrange steps back to Setup and blocks Arrange" {
+    let flow = OnboardingFlow.resumed_arrange(sample_tour_state(.On, .Off, .Off))
+    assert flow.step() == .Arrange
+    assert !flow.snapshot().can_go_back
+
+    assert flow.apply(.Status { state: sample_tour_state(.Off, .Off, .Off) }) == .None
+    assert flow.step() == .Setup
+    assert flow.snapshot().direction == -1
+    assert !flow.snapshot().can_go_back
+    assert flow.apply(.Continue) == .None
+
+    // Guard on Continue and Skip also steps back if Arrange lacks Accessibility.
+    let unguarded_continue = OnboardingFlow.resumed_arrange(sample_tour_state(.On, .Off, .Off))
+    unguarded_continue.status.accessibility = false
+    assert unguarded_continue.apply(.Continue) == .None
+    assert unguarded_continue.step() == .Setup
+    assert !unguarded_continue.snapshot().can_go_back
+
+    let unguarded_skip = OnboardingFlow.resumed_arrange(sample_tour_state(.On, .Off, .Off))
+    unguarded_skip.status.accessibility = false
+    assert unguarded_skip.apply(.Skip) == .None
+    assert unguarded_skip.step() == .Setup
+}
+
+test "onboarding flow: manual tour walks all steps, keeps login state, and reverts on undo" {
+    let manual = OnboardingFlow.new(.Welcome, sample_tour_state(.On, .Off, .On), .Manual)
+    assert manual.is_manual()
+    assert !manual.snapshot().launch_at_login
+    assert manual.apply(.Continue) == .None
+    assert manual.step() == .Setup
+    assert manual.snapshot().ready
+    assert manual.apply(.Continue) == .None
+    assert manual.step() == .Arrange
+    assert manual.apply(.Back) == .None
+    assert manual.step() == .Setup
+    assert manual.snapshot().direction == -1
+    assert manual.apply(.Continue) == .None
+    assert manual.step() == .Arrange
+
+    // Checking Launch at login on manual Arrange then undoing on Try it reverts cleanly.
+    assert manual.apply(.ToggleLaunchAtLogin) == .None
+    assert manual.snapshot().launch_at_login
+    assert manual.apply(.Continue) == .Arrange { launch_at_login: .On }
+    assert manual.apply(.Undo) == .Undo { revert_launch_at_login: true }
+    assert manual.step() == .Arrange
+    assert manual.snapshot().launch_at_login
+
+    // Manual Skip while tiling moves to Try it, and Undo reverts freshly enabled login.
+    let skip_flow = OnboardingFlow.new(.Arrange, sample_tour_state(.On, .Off, .On), .Manual)
+    assert skip_flow.apply(.ToggleLaunchAtLogin) == .None
+    assert skip_flow.apply(.Skip) == .SetLaunchAtLogin { state: .On }
+    assert skip_flow.step() == .TryIt
+    assert skip_flow.apply(.Undo) == .Undo { revert_launch_at_login: true }
+    assert skip_flow.step() == .Arrange
+
+    assert manual.apply(.Dismiss) == .Finish {
+        apply_launch_at_login: .None
+        start_tiling: false
+    }
+}
+
+test "onboarding flow: launch_at_login toggles and Skip/Undo semantics" {
+    // Permission steps ignore ToggleLaunchAtLogin.
+    let welcome = sample_tour_flow_at(.Welcome)
+    assert welcome.apply(.ToggleLaunchAtLogin) == .None
+    let setup = sample_tour_flow_at(.Setup)
+    assert setup.apply(.ToggleLaunchAtLogin) == .None
+
+    // First-run Skip on Arrange starts tiling in place (#898).
+    let first_run = sample_tour_flow_at(.Arrange)
+    assert first_run.apply(.Skip) == .Finish {
+        apply_launch_at_login: .Some(.On)
+        start_tiling: true
+    }
+
+    // Unchecking on Arrange commits Off on Skip.
+    let unchecked = sample_tour_flow_at(.Arrange)
+    assert unchecked.apply(.ToggleLaunchAtLogin) == .None
+    assert !unchecked.snapshot().launch_at_login
+    assert unchecked.apply(.Skip) == .Finish {
+        apply_launch_at_login: .Some(.Off)
+        start_tiling: true
+    }
+
+    // Manual tour while paused leaves tiling paused on Skip.
+    let manual_paused = OnboardingFlow.new(.Arrange, sample_tour_state(.On, .Off, .Off), .Manual)
+    assert manual_paused.apply(.Skip) == .Finish {
+        apply_launch_at_login: .Some(.Off)
+        start_tiling: false
+    }
+
+    // Manual tour while tiling advances to Try it on Skip.
+    let manual_tiling = OnboardingFlow.new(.Arrange, sample_tour_state(.On, .Off, .On), .Manual)
+    assert manual_tiling.apply(.Skip) == .None
+    assert manual_tiling.step() == .TryIt
+
+    // Skip and Undo do nothing on other steps.
+    let on_setup = sample_tour_flow_at(.Setup)
+    assert on_setup.apply(.Skip) == .None
+    let on_arrange = sample_tour_flow_at(.Arrange)
+    assert on_arrange.apply(.Undo) == .None
+
+    // Try it toggles Launch at login live and never advances by itself.
+    let on_try = sample_tour_flow_at(.TryIt)
+    assert on_try.apply(.ToggleLaunchAtLogin) == .SetLaunchAtLogin { state: .Off }
+    assert !on_try.snapshot().launch_at_login
+    assert on_try.apply(.ToggleLaunchAtLogin) == .SetLaunchAtLogin { state: .On }
+    assert on_try.snapshot().launch_at_login
+    // After an explicit toggle on Try it, Undo does not revert it.
+    assert on_try.apply(.Status { state: sample_tour_state(.Off, .On, .On) }) == .None
+    assert on_try.apply(.Status { state: sample_tour_state(.On, .On, .On) }) == .None
+    assert on_try.step() == .TryIt
+    assert on_try.apply(.Back) == .None
+    assert on_try.step() == .TryIt
+    assert on_try.apply(.Undo) == .Undo { revert_launch_at_login: false }
+    assert on_try.step() == .Arrange
+    assert on_try.snapshot().direction == -1
+}
+
+test "onboarding flow: undo clears tiling synchronously and ignores stale true snapshot" {
+    let flow = OnboardingFlow.new(.Arrange, sample_tour_state(.On, .Off, .Off), .FirstRun)
+    assert flow.apply(.Continue) == .Arrange { launch_at_login: .On }
+    assert flow.step() == .TryIt
+    let _ = flow.apply(.Status { state: sample_tour_state(.On, .On, .On) })
+    assert flow.snapshot().tiling
+
+    assert flow.apply(.Undo) == .Undo { revert_launch_at_login: true }
+    assert flow.step() == .Arrange
+    assert !flow.snapshot().tiling
+
+    // Stale in-flight snapshot carrying tiling: true must not re-set snapshot.tiling.
+    let _ = flow.apply(.Status { state: sample_tour_state(.On, .Off, .On) })
+    assert !flow.snapshot().tiling
+
+    assert flow.apply(.Skip) == .Finish {
+        apply_launch_at_login: .Some(.On)
+        start_tiling: true
+    }
+}
+
+// --- Tour coordination, timers, undo_ack clamp, board, and rules ---
+
+test "onboarding tour: stale undo_ack clamp, wraparound, and finish_outcome" {
+    let tour = OnboardingTour.from_launch(.Arrange, sample_tour_state(.On, .Off, .Off))
+    let chords = OnboardingDemo.chords(Shortcuts.default(), [])
+    assert tour.flow.apply(.Continue) == .Arrange { launch_at_login: .On }
+    tour.note_arranged(chords)
+    let _ = tour.flow.apply(.Status { state: sample_tour_state(.On, .On, .On) })
+
+    // Live Undo expects undo_ack == 1.
+    assert tour.flow.apply(.Undo) == .Undo { revert_launch_at_login: true }
+    tour.note_undo(.Some(1u64))
+
+    // Optimistic false poll must NOT disarm pending_undo_ack snapshot clamping.
+    let _ = tour.flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) })
+    assert !tour.filter_snapshot_automatic(0u64, .On)
+    // Dismiss while undo_ack is still pending stays paused even if raw live_tiling says On.
+    assert tour.finish_outcome(.Off, .On) == .PauseAfterSkip
+    // Explicit Skip (start_tiling = On) starts tiling in place.
+    assert tour.finish_outcome(.On, .Off) == .StartTiling
+
+    // Coalesced post-Undo ack at undo_ack == 1 passes through unclamped and clears awaiting_pause.
+    assert tour.filter_snapshot_automatic(1u64, .On)
+    let _ = tour.flow.apply(.Status { state: sample_tour_state(.On, .Off, .On) })
+    assert tour.flow.snapshot().tiling
+    assert tour.finish_outcome(.Off, .On) == .StartTiling
+
+    // Wrapping u64 sequence numbers: expected == MAX, actual == MAX - 1 is stale, 0 is reached.
+    tour.note_undo(.Some(std.u64.MAX))
+    assert !tour.filter_snapshot_automatic(std.u64.MAX - 1u64, .On)
+    assert tour.filter_snapshot_automatic(0u64, .On)
+
+    // Manual tour always returns .Manual on finish.
+    let manual = OnboardingTour.manual(sample_tour_state(.On, .Off, .Off))
+    assert manual.finish_outcome(.Off, .Off) == .Manual
+    assert !manual.should_persist_step(.Setup)
+}
+
+test "onboarding tour: finish_outcome after Arrange preserves in-flight start and later pause" {
+    let tour = OnboardingTour.from_launch(.Arrange, sample_tour_state(.On, .Off, .Off))
+    let chords = OnboardingDemo.chords(Shortcuts.default(), [])
+    assert tour.flow.apply(.Continue) == .Arrange { launch_at_login: .On }
+    tour.note_arranged(chords)
+
+    // Closing Try it before the first automatic = true snapshot arrives must neither cancel the
+    // queued Arrange (PauseAfterSkip) nor enqueue a redundant FinishSetup (StartTiling).
+    assert tour.finish_outcome(.Off, .Off) == .AlreadyStarted
+
+    // While tiling is live, closing Try it leaves tiling running untouched.
+    let _ = tour.flow.apply(.Status { state: sample_tour_state(.On, .On, .On) })
+    assert tour.finish_outcome(.Off, .On) == .AlreadyStarted
+
+    // After an explicit pause while Try it is open, closing Try it preserves the pause.
+    let _ = tour.flow.apply(.Status { state: sample_tour_state(.On, .On, .Off) })
+    assert tour.finish_outcome(.Off, .Off) == .AlreadyStarted
+
+    // Undo & restore clears started, so a later dismiss pauses again while Skip starts tiling.
+    assert tour.flow.apply(.Undo) == .Undo { revert_launch_at_login: true }
+    tour.note_undo(.Some(1u64))
+    assert tour.finish_outcome(.Off, .Off) == .PauseAfterSkip
+    assert tour.finish_outcome(.On, .Off) == .StartTiling
+}
+
+test "onboarding tour: 700ms advance beat, 450ms conflict recheck, and step sync" {
+    let tour = OnboardingTour.from_launch(.Welcome, sample_tour_state(.Off, .Off, .Off))
+    let chords = OnboardingDemo.chords(Shortcuts.default(), [])
+    let t0 = sample_tour_instant(1000)
+
+    let first_sync = tour.sync_step(chords)
+    assert first_sync == .Some(OnboardingTour.StepSync {
+        step: .Welcome
+        refresh_conflicts: false
+        request_inventory: false
+        listen_shortcuts: false
+    })
+    assert tour.sync_step(chords) == .None
+
+    let before = tour.flow.step()
+    let _ = tour.flow.apply(.Continue)
+    assert tour.should_persist_step(before)
+    assert tour.sync_step(chords) == .Some(OnboardingTour.StepSync {
+        step: .Setup
+        refresh_conflicts: true
+        request_inventory: false
+        listen_shortcuts: false
+    })
+
+    // Grant arms 700ms advance beat.
+    assert tour.flow.apply(.Status { state: sample_tour_state(.On, .Off, .Off) }) == .AdvanceSoon
+    tour.arm_advance(t0)
+    assert tour.next_deadline() == .Some(sample_tour_instant(1700))
+    assert !tour.take_due_advance(sample_tour_instant(1699))
+    assert tour.take_due_advance(sample_tour_instant(1700))
+    assert !tour.take_due_advance(sample_tour_instant(2000))
+    let _ = tour.flow.apply(.Continue)
+    assert tour.sync_step(chords) == .Some(OnboardingTour.StepSync {
+        step: .Arrange
+        refresh_conflicts: true
+        request_inventory: true
+        listen_shortcuts: false
+    })
+
+    // Conflict still present after resolve arms 450ms recheck beat.
+    tour.conflicts = [.StageManager, .EdgeTiling]
+    let still = tour.note_conflict_refresh(
+        "stage-manager",
+        [.StageManager, .EdgeTiling],
+        sample_tour_instant(2000),
+    )
+    assert still
+    assert tour.conflicts.len() == 2
+    assert tour.next_deadline() == .Some(sample_tour_instant(2450))
+    assert !tour.take_due_conflict_recheck(sample_tour_instant(2449))
+    assert tour.take_due_conflict_recheck(sample_tour_instant(2450))
+
+    // Once cleared, row is gone and no recheck is armed.
+    let cleared = tour.note_conflict_refresh(
+        "stage-manager",
+        [.EdgeTiling],
+        sample_tour_instant(3000),
+    )
+    assert !cleared
+    assert tour.conflicts == [.EdgeTiling]
+    assert tour.next_deadline() == .None
+
+    // Undo notice clears when leaving Arrange.
+    tour.undo_notice = .Some("2 windows kept their tiled size")
+    let _ = tour.flow.apply(.Continue)
+    assert tour.sync_step(chords) == .Some(OnboardingTour.StepSync {
+        step: .TryIt
+        refresh_conflicts: false
+        request_inventory: false
+        listen_shortcuts: true
+    })
+    assert tour.undo_notice == .None
+}
+
+test "onboarding board and arrange_rules: float/tile only, skips existing, never route" {
+    let empty = OnboardingBoard.new()
+    assert !empty.has_inventory()
+    assert !empty.is_nothing_to_arrange()
+    assert empty.arrange_rules([]).is_empty()
+
+    let single = OnboardingBoard.new()
+    single.set_inventory(OnboardingPlan.Inventory {
+        apps: [sample_tour_open_app(ONBOARDING_TEST_SAFARI, 1, 1100, 760)]
+        main: OnboardingPlan.Lane {
+            width: 1512
+            workspaces: [WorkspaceId.one(), WorkspaceId.two()]
+        }
+        secondary: .None
+    })
+    assert single.has_inventory()
+    assert single.is_nothing_to_arrange()
+
+    let board = sample_tour_laptop_board()
+    assert !board.is_nothing_to_arrange()
+    assert sample_tour_tiles_on(board, WorkspaceId.one())
+        == [ONBOARDING_TEST_SAFARI, ONBOARDING_TEST_SAFARI]
+    assert sample_tour_tiles_on(board, WorkspaceId.two()) == [ONBOARDING_TEST_TERMINAL]
+    assert board.plan.floating == [ONBOARDING_TEST_CALCULATOR, ONBOARDING_TEST_STICKIES]
+    assert board.bundle_ids().len() == 7
+
+    // Default-float utilities (Calculator, Stickies) need no rules; no app gets a route rule.
+    assert board.arrange_rules([]).is_empty()
+
+    // Click moves a tile to the next workspace.
+    assert board.click(WorkspaceId.one(), 1)
+    assert sample_tour_tiles_on(board, WorkspaceId.one()) == [ONBOARDING_TEST_SAFARI]
+    assert sample_tour_tiles_on(board, WorkspaceId.two())
+        == [ONBOARDING_TEST_TERMINAL, ONBOARDING_TEST_SAFARI]
+
+    // Floating Terminal (resizable, normally tiled) emits Float; tiling Stickies (default float)
+    // emits Tile.
+    board.set_floating(ONBOARDING_TEST_TERMINAL, .Floating)
+    board.set_floating(ONBOARDING_TEST_STICKIES, .Tiled)
+    let rules = board.arrange_rules([])
+    assert rules == [
+        OnboardingRule { bundle_id: ONBOARDING_TEST_TERMINAL, kind: .Float },
+        OnboardingRule { bundle_id: ONBOARDING_TEST_STICKIES, kind: .Tile },
+    ]
+    assert rules[0].action() == .Float
+    assert rules[1].action() == .Tile
+
+    // Existing app-wide rule skips the bundle (ASCII case-insensitive).
+    let existing: Vec<str> = ["COM.APPLE.TERMINAL"]
+    assert board.arrange_rules(existing) == [
+        OnboardingRule { bundle_id: ONBOARDING_TEST_STICKIES, kind: .Tile },
+    ]
+
+    // Tiling Terminal back restores it and removes its float rule.
+    board.set_floating(ONBOARDING_TEST_TERMINAL, .Tiled)
+    assert board.arrange_rules([]) == [
+        OnboardingRule { bundle_id: ONBOARDING_TEST_STICKIES, kind: .Tile },
+    ]
+}
+
+// --- Try it demo & play ---
+
+test "onboarding demo: seven lessons in exact oracle order and sound cues" {
+    let demo = OnboardingDemo.new()
+    let titles = [lesson.title.clone() for lesson in ONBOARDING_DEMO_LESSONS]
+    assert titles == [
+        "Switch to workspace 2",
+        "Switch back to workspace 1",
+        "Float this window",
+        "Tile it again",
+        "Fill the screen",
+        "Cycle to the window behind",
+        "Back to tiles",
+    ]
+    let moves: [OnboardingDemo.Move; 7] = [
+        .There,
+        .Back,
+        .Float,
+        .Float,
+        .Fullscreen,
+        .Back,
+        .Fullscreen,
+    ]
+    for index in 0..moves.len() {
+        let action = moves[index]
+        assert demo.learned() == index
+        assert !demo.is_complete()
+        let .Some(next_lesson) = demo.next() else {
+            assert false
+            return
+        }
+        assert next_lesson.action == action
+        let expected = if index == 6 {
+            sample_tour_pressed_complete()
+        } else {
+            sample_tour_pressed_lesson()
+        }
+        assert demo.press(action) == expected
+    }
+    assert demo.is_complete()
+    assert demo.next() == .None
+    assert demo.workspace() == 0
+    assert demo.mode(0) == .Tiled
+    assert demo.mode(1) == .Tiled
+    assert demo.desk(0).focus == 1
+}
+
+test "onboarding demo: switching, focus cycling, floating, fullscreen, and free play" {
+    let demo = OnboardingDemo.new()
+    // Repeat press on current workspace cycles focus without learning lesson 0.
+    assert demo.press(.Back) == sample_tour_pressed_moved()
+    assert demo.workspace() == 0
+    assert demo.desk(0).focus == 1
+    assert demo.press(.Back) == sample_tour_pressed_moved()
+    assert demo.desk(0).focus == 0
+    assert demo.learned() == 0
+
+    // Tiles keep their places as focus moves; floating lifts the focused window and locks focus.
+    let tiled = OnboardingDemo.frames(demo.desk(0))
+    let _ = demo.press(.Back)
+    assert OnboardingDemo.frames(demo.desk(0)) == tiled
+    let _ = demo.press(.Float)
+    let floated_frames = OnboardingDemo.frames(demo.desk(0))
+    assert floated_frames[0].pose == .Tiled
+    assert floated_frames[1].pose == .Lifted
+    assert floated_frames[1].x > 0.0 && floated_frames[1].y > 0.0
+    assert floated_frames[1].x + floated_frames[1].width < 1.0
+    assert floated_frames[1].y + floated_frames[1].height < 1.0
+    assert demo.press(.Back) == sample_tour_pressed_nothing()
+    assert demo.desk(0).focus == 1
+
+    // Fullscreen takes over from Float without advancing lesson 0.
+    assert demo.press(.Fullscreen) == sample_tour_pressed_moved()
+    assert demo.mode(0) == .Fullscreen
+    assert demo.learned() == 0
+
+    // Cycle lesson is learned only while in Fullscreen Layout.
+    let cycle = OnboardingDemo.new()
+    let _ = cycle.press(.There)
+    assert cycle.press(.There) == sample_tour_pressed_moved()
+    assert cycle.desk(1).focus == 1
+    let _ = cycle.press(.Back)
+    assert cycle.desk(0).focus == 0
+    assert cycle.desk(1).focus == 1
+    assert cycle.press(.Float) == sample_tour_pressed_lesson()
+    // Floating workspace 2 is not tiling workspace 1 again; tiling workspace 2 completes lesson 3.
+    let _ = cycle.press(.There)
+    assert cycle.press(.Float) == sample_tour_pressed_moved()
+    assert cycle.learned() == 3
+    assert cycle.press(.Float) == sample_tour_pressed_lesson()
+    assert cycle.learned() == 4
+    let _ = cycle.press(.Back)
+    let _ = cycle.press(.Float)
+    assert cycle.press(.Fullscreen) == sample_tour_pressed_lesson()
+    let fs_frames = OnboardingDemo.frames(cycle.desk(0))
+    assert fs_frames[0].pose == .Tiled
+    assert fs_frames[1].pose == .Behind
+    // Leaving Fullscreen before cycling does not learn lesson 5.
+    assert cycle.press(.Fullscreen) == sample_tour_pressed_moved()
+    assert cycle.press(.Back) == sample_tour_pressed_moved()
+    assert cycle.learned() == 5
+    let _ = cycle.press(.Fullscreen)
+    assert cycle.press(.Back) == sample_tour_pressed_lesson()
+    assert cycle.desk(0).focus == 0
+    assert cycle.press(.Fullscreen) == sample_tour_pressed_complete()
+    assert cycle.is_complete()
+
+    // Free play keeps moving the desktop after completion with no sound cues.
+    assert cycle.press(.Float) == sample_tour_pressed_moved()
+    assert cycle.press(.There) == sample_tour_pressed_moved()
+    assert cycle.press(.Fullscreen) == sample_tour_pressed_moved()
+    assert cycle.mode(0) == .Floated
+    assert cycle.mode(1) == .Fullscreen
+    assert cycle.learned() == ONBOARDING_DEMO_LESSONS.len()
+    assert cycle.is_complete()
+}
+
+test "onboarding demo: cycle lesson tracks workspace 2 when workspace 2 is fullscreen" {
+    let play = OnboardingDemo.Play.new()
+    assert play.press(.There, sample_tour_instant(0)) == sample_tour_pressed_lesson()
+    assert play.press(.Back, sample_tour_instant(1000)) == sample_tour_pressed_lesson()
+    assert play.press(.Float, sample_tour_instant(2000)) == sample_tour_pressed_lesson()
+    assert play.press(.Float, sample_tour_instant(3000)) == sample_tour_pressed_lesson()
+    assert play.press(.There, sample_tour_instant(4000)) == sample_tour_pressed_moved()
+    assert play.press(.Fullscreen, sample_tour_instant(5000)) == sample_tour_pressed_lesson()
+    assert play.demo.learned() == 5
+    assert play.demo.workspace() == 1
+    assert play.demo.mode(1) == .Fullscreen
+
+    play.rest()
+    assert play.lesson(5).action == .There
+    // Wandering to workspace 1 (tiled) still asks for workspace 2.
+    assert play.press(.Back, sample_tour_instant(6000)) == sample_tour_pressed_moved()
+    assert play.lesson(5).action == .There
+    assert play.press(.There, sample_tour_instant(7000)) == sample_tour_pressed_moved()
+    assert play.demo.learned() == 5
+
+    // Repeat press on workspace 2 cycles its Fullscreen stack and completes lesson 5.
+    assert play.press(.There, sample_tour_instant(8000)) == sample_tour_pressed_lesson()
+    assert play.demo.desk(1).focus == 1
+    assert play.lesson(5).action == .There
+    assert play.press(.Fullscreen, sample_tour_instant(9000)) == sample_tour_pressed_complete()
+    assert play.demo.is_complete()
+}
+
+test "onboarding demo: chords, custom modifier, key tap presses, and unbound skipping" {
+    let defaults = Shortcuts.default()
+    let chords = OnboardingDemo.chords(defaults, [])
+    assert chords[0] == .Some(Chord.parse("alt+2")?)
+    assert chords[1] == .Some(Chord.parse("alt+1")?)
+    assert chords[2] == .Some(Chord.parse("alt+shift+space")?)
+    assert chords[3] == .Some(Chord.parse("alt+shift+f")?)
+
+    let presses = OnboardingDemo.presses(chords, sample_tour_us_key)
+    assert OnboardingDemo.is_hearable(presses[0])
+    assert OnboardingDemo.is_hearable(presses[1])
+    assert OnboardingDemo.is_hearable(presses[2])
+    assert OnboardingDemo.is_hearable(presses[3])
+    assert OnboardingDemo.heard(presses, 19u32, OPTION_KEY) == .Some(.There)
+    assert OnboardingDemo.heard(presses, 18u32, OPTION_KEY) == .Some(.Back)
+    assert OnboardingDemo.heard(presses, 49u32, OPTION_KEY | SHIFT_KEY) == .Some(.Float)
+    assert OnboardingDemo.heard(presses, 3u32, OPTION_KEY | SHIFT_KEY) == .Some(.Fullscreen)
+    assert OnboardingDemo.heard(presses, 19u32, OPTION_KEY | SHIFT_KEY) == .None
+    assert OnboardingDemo.heard(presses, 49u32, OPTION_KEY) == .None
+    assert OnboardingDemo.heard(presses, 3u32, OPTION_KEY) == .None
+    assert OnboardingDemo.heard(presses, 20u32, OPTION_KEY) == .None
+
+    let unmapped = OnboardingDemo.presses(chords, sample_tour_no_key)
+    assert OnboardingDemo.is_hearable(unmapped[0])
+    assert OnboardingDemo.is_hearable(unmapped[1])
+    assert OnboardingDemo.is_hearable(unmapped[2])
+    assert !OnboardingDemo.is_hearable(unmapped[3])
+
+    // Control-only base modifier is not hearable by the Option key tap.
+    let ctrl_shortcuts = Shortcuts {
+        defaults: true
+        modifier: Modifiers { control: true }
+        option_click_keep_visible: true
+        bindings: []
+        scratchpad: false
+    }
+    let ctrl_chords = OnboardingDemo.chords(ctrl_shortcuts, [])
+    assert OnboardingDemo.asked(ctrl_chords, Chord.parse("ctrl+2")?) == .Some(.There)
+    assert OnboardingDemo.asked(ctrl_chords, Chord.parse("ctrl+shift+f")?) == .Some(.Fullscreen)
+    assert OnboardingDemo.asked(ctrl_chords, Chord.parse("alt+2")?) == .None
+    let ctrl_presses = OnboardingDemo.presses(ctrl_chords, sample_tour_us_key)
+    assert ctrl_presses[0] == .Some(OnboardingDemo.KeyPress { key_code: 19u32, modifiers: CONTROL_KEY })
+    assert !OnboardingDemo.is_hearable(ctrl_presses[0])
+
+    // Unbinding Float skips lessons 2 and 3.
+    let no_float: [Option<Chord>; 4] = [chords[0], chords[1], .None, chords[3]]
+    let d1 = OnboardingDemo.new()
+    assert !d1.skip_unbound(no_float)
+    assert d1.press(.There) == sample_tour_pressed_lesson()
+    assert d1.press(.Back) == sample_tour_pressed_lesson()
+    assert d1.skip_unbound(no_float)
+    assert d1.learned() == 4
+
+    // Unbinding Fullscreen skips lessons 4, 5 (Cycle), and 6; Tour.press upgrades sound to Complete.
+    let no_fullscreen: [Option<Chord>; 4] = [chords[0], chords[1], chords[2], .None]
+    let tour = OnboardingTour.from_launch(.Arrange, sample_tour_state(.On, .Off, .Off))
+    assert tour.press(.There, no_fullscreen, sample_tour_instant(0)) == .None
+    let _ = tour.flow.apply(.Continue)
+    tour.note_arranged(no_fullscreen)
+    assert tour.press(.There, no_fullscreen, sample_tour_instant(0)) == .Some(sample_tour_pressed_lesson())
+    assert tour.press(.Back, no_fullscreen, sample_tour_instant(100)) == .Some(sample_tour_pressed_lesson())
+    assert tour.press(.Float, no_fullscreen, sample_tour_instant(200)) == .Some(sample_tour_pressed_lesson())
+    assert tour.press(.Float, no_fullscreen, sample_tour_instant(300)) == .Some(sample_tour_pressed_complete())
+    assert tour.play.demo.is_complete()
+
+    // Unbinding workspace 2 skips Switch to 2 and Switch back to 1 (cannot leave workspace 1).
+    let no_ws2: [Option<Chord>; 4] = [.None, chords[1], chords[2], chords[3]]
+    let d2 = OnboardingDemo.new()
+    assert d2.skip_unbound(no_ws2)
+    assert d2.learned() == 2
+}
+
+test "onboarding demo play: 140ms key press flash, held modifiers, and 720ms tick beat" {
+    let play = OnboardingDemo.Play.new()
+    let there = Chord.parse("alt+2")?
+    let float_chord = Chord.parse("alt+shift+space")?
+    assert sample_tour_cap_ids(play, there) == ["option", "action"]
+    assert sample_tour_cap_ids(play, float_chord) == ["option", "shift", "action"]
+    assert sample_tour_cap_ids(play, Chord.parse("ctrl+alt+cmd+f")?)
+        == ["control", "option", "command", "action"]
+    assert sample_tour_cap_down(play, .There, there) == [false, false]
+
+    assert play.hold(Modifiers.OPTION)
+    assert !play.hold(Modifiers.OPTION)
+    assert sample_tour_cap_down(play, .There, there) == [true, false]
+    assert sample_tour_cap_down(play, .Float, float_chord) == [true, false, false]
+
+    // Non-lesson press keeps card on lesson 0.
+    let _ = play.press(.Float, sample_tour_instant(1000))
+    let _ = play.press(.Float, sample_tour_instant(1100))
+    assert play.card() == .Lesson { index: 0, learned: false }
+
+    // Lesson press flashes keys for 140ms and holds tick for 720ms.
+    let _ = play.press(.There, sample_tour_instant(10_000))
+    assert play.demo.workspace() == 1
+    assert sample_tour_cap_down(play, .There, there) == [true, true]
+    assert sample_tour_cap_down(play, .Float, float_chord) == [true, false, false]
+    assert play.card() == .Lesson { index: 0, learned: true }
+    assert play.due() == .Some(sample_tour_instant(10_140))
+
+    assert !play.settle(sample_tour_instant(10_139))
+    assert play.settle(sample_tour_instant(10_140))
+    assert !play.settle(sample_tour_instant(10_140))
+    assert sample_tour_cap_down(play, .There, there) == [true, false]
+    // Tick outlasts the key flash.
+    assert play.card() == .Lesson { index: 0, learned: true }
+    assert play.due() == .Some(sample_tour_instant(10_720))
+    assert !play.settle(sample_tour_instant(10_719))
+    assert play.settle(sample_tour_instant(10_720))
+    assert play.card() == .Lesson { index: 1, learned: false }
+    assert play.due() == .None
+
+    assert play.hold(Modifiers.default())
+    assert sample_tour_cap_down(play, .There, there) == [false, false]
+
+    // Quick second press moves the tick to its own lesson; finishing + rest shows Ready.
+    let _ = play.press(.Back, sample_tour_instant(15_000))
+    let _ = play.press(.Float, sample_tour_instant(15_100))
+    assert play.card() == .Lesson { index: 2, learned: true }
+    let _ = play.press(.Float, sample_tour_instant(16_000))
+    let _ = play.press(.Fullscreen, sample_tour_instant(17_000))
+    let _ = play.press(.Back, sample_tour_instant(17_000))
+    let _ = play.press(.Fullscreen, sample_tour_instant(17_000))
+    assert play.card() == .Lesson { index: 6, learned: true }
+    play.rest()
+    assert play.card() == .Ready
+    let _ = play.press(.Fullscreen, sample_tour_instant(20_000))
+    let _ = play.settle(sample_tour_instant(30_000))
+    assert play.card() == .Ready
+}
+
+// --- Conflicts ---
+
+test "onboarding conflicts: switches, edge tiling, known window managers, and labels" {
+    assert !OnboardingConflict.switch_on(.None, .Off)
+    assert OnboardingConflict.switch_on(.Some(true), .Off)
+    assert !OnboardingConflict.switch_on(.Some(false), .Off)
+    assert OnboardingConflict.switch_on(.None, .On)
+    assert !OnboardingConflict.switch_on(.Some(false), .On)
+
+    assert OnboardingConflict.edge_tiling_on([.None, .None, .None])
+    assert OnboardingConflict.edge_tiling_on([.Some(false), .None, .Some(false)])
+    assert OnboardingConflict.edge_tiling_on([.Some(false), .Some(false), .Some(true)])
+    assert !OnboardingConflict.edge_tiling_on([.Some(false), .Some(false), .Some(false)])
+
+    assert OnboardingConflict.window_manager_name(.Some("bobko.aerospace"), .None)
+        == .Some("AeroSpace")
+    assert OnboardingConflict.window_manager_name(.Some("BOBKO.AEROSPACE"), .None)
+        == .Some("AeroSpace")
+    assert OnboardingConflict.window_manager_name(.Some("com.knollsoft.Rectangle"), .None)
+        == .Some("Rectangle")
+    assert OnboardingConflict.window_manager_name(.Some("com.knollsoft.Hookshot"), .None)
+        == .Some("Rectangle Pro")
+    assert OnboardingConflict.window_manager_name(.Some("co.soffes.Swish"), .None)
+        == .Some("Swish")
+    assert OnboardingConflict.window_manager_name(.Some("com.highlyopinionated.swish"), .None)
+        == .Some("Swish")
+    assert OnboardingConflict.window_manager_name(.None, .Some("yabai")) == .Some("yabai")
+    assert OnboardingConflict.window_manager_name(.None, .Some("YABAI")) == .Some("yabai")
+    assert OnboardingConflict.window_manager_name(.Some("com.apple.Safari"), .Some("Safari"))
+        == .None
+
+    assert OnboardingConflict.label(.StageManager) == "Stage Manager is on"
+    assert OnboardingConflict.action(.StageManager) == "Turn off"
+    assert OnboardingConflict.key(.StageManager) == "stage-manager"
+    assert OnboardingConflict.label(.EdgeTiling) == "macOS edge tiling is on"
+    assert OnboardingConflict.action(.EdgeTiling) == "Turn off"
+    assert OnboardingConflict.key(.EdgeTiling) == "edge-tiling"
+
+    let other = OnboardingConflict.OtherWindowManager {
+        bundle_id: "bobko.aerospace"
+        name: "AeroSpace"
+        pid: 4242
+    }
+    assert other.label() == "AeroSpace is running"
+    assert other.action() == "Quit"
+    assert other.key() == "wm-aerospace"
+
+    // Probe orders Stage Manager, Edge Tiling (macOS 15+ only), then sorted/deduped WMs.
+    let found = OnboardingConflict.from_probe(OnboardingConflict.Probe {
+        stage_manager: .Some(true)
+        edge_tiling: [.Some(false), .None, .Some(false)]
+        macos_major_version: 15
+        running_apps: [
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("co.soffes.Swish")
+                executable: .None
+                pid: 200
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("com.highlyopinionated.swish")
+                executable: .None
+                pid: 201
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("bobko.aerospace")
+                executable: .None
+                pid: 100
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .None
+                executable: .Some("yabai")
+                pid: 300
+            },
+            OnboardingConflict.RunningApp {
+                bundle_id: .Some("com.apple.Safari")
+                executable: .Some("Safari")
+                pid: 400
+            },
+        ]
+    })
+    assert found == [
+        .StageManager,
+        .EdgeTiling,
+        .OtherWindowManager { bundle_id: "bobko.aerospace", name: "AeroSpace", pid: 100 },
+        .OtherWindowManager { bundle_id: "co.soffes.Swish", name: "Swish", pid: 200 },
+        .OtherWindowManager { bundle_id: "", name: "yabai", pid: 300 },
+    ]
+
+    // macOS 14 does not report edge tiling.
+    let older = OnboardingConflict.from_probe(OnboardingConflict.Probe {
+        stage_manager: .None
+        edge_tiling: [.None, .None, .None]
+        macos_major_version: 14
+        running_apps: []
+    })
+    assert older.is_empty()
+}

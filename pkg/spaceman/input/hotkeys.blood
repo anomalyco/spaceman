@@ -387,6 +387,11 @@ priv fn HotkeyPlan.logical_key(key: Key) -> LogicalKey {
     }
 }
 
+/// Package-internal helper converting `Modifiers` into Carbon hotkey modifier bits.
+priv fn hotkey_carbon_modifiers(modifiers: Modifiers) -> u32 {
+    HotkeyPlan.carbon_modifiers(modifiers)
+}
+
 priv fn HotkeyPlan.carbon_modifiers(modifiers: Modifiers) -> u32 {
     let bits: u32 = 0
     if modifiers.command { bits |= COMMAND_KEY }

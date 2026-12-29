@@ -1,0 +1,656 @@
+/// Linux-runnable tests for `spaceman-agent`'s `OnboardingController`, marker persistence,
+/// `Arrange & start` rule saving, `undo_ack` clamping, timers, and Try-it shortcut handling.
+///
+/// Zero `Host` calls and zero audio playback: sound cues are asserted purely as returned data.
+namespace spaceman_agent
+
+priv fn onboarding_test_context() -> OnboardingContext {
+    OnboardingContext {
+        shortcuts: spaceman.Shortcuts.default()
+        named_workspaces: []
+        existing_app_wide_bundles: []
+        key_tap: .Inactive
+    }
+}
+
+priv fn onboarding_test_snapshot_options(
+    shortcuts: spaceman.Shortcuts,
+) -> OnboardingSnapshotOptions {
+    OnboardingSnapshotOptions {
+        appearance: .Dark
+        reduce_motion: true
+        permission_list_name: "Accessibility"
+        permission_waiting_hint: "Add Spaceman in System Settings."
+        shortcuts: shortcuts.clone()
+        named_workspaces: []
+    }
+}
+
+priv fn onboarding_test_inventory() -> spaceman.OnboardingPlan.Inventory {
+    let normal = spaceman.OnboardingPlan.Window {
+        resizable: true
+        width: 1200
+        height: 800
+    }
+    let small_resizable = spaceman.OnboardingPlan.Window {
+        resizable: true
+        width: 320
+        height: 360
+    }
+    spaceman.OnboardingPlan.Inventory {
+        apps: [
+            spaceman.OnboardingPlan.App {
+                bundle_id: "com.apple.Safari"
+                windows: [normal]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: "com.apple.Terminal"
+                windows: [normal]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: "com.example.Notes"
+                windows: [small_resizable]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: "com.example.AlreadyFloated"
+                windows: [small_resizable]
+            },
+            spaceman.OnboardingPlan.App {
+                bundle_id: "com.apple.calculator"
+                windows: [normal]
+            },
+        ]
+        main: spaceman.OnboardingPlan.Lane {
+            width: 1512
+            workspaces: [preview_ws(1u8), preview_ws(2u8), preview_ws(3u8), preview_ws(4u8)]
+        }
+        secondary: .None
+    }
+}
+
+test "onboarding_launch_step_and_silent_completion_on_trusted_install" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let fresh = std.r#test.TempDir.with_prefix("sm-onb-fresh")?
+        defer std.r#test.TempDir.close_quiet(move fresh)
+        assert spaceman.store.onboarding_launch_step_at(fresh.path(), .Untrusted)
+            == .Some(.Welcome)
+        assert !spaceman.store.is_onboarding_complete_at(fresh.path())
+
+        // Existing trusted install with no saved step silently writes onboarding-complete and
+        // stays windowless.
+        let trusted = std.r#test.TempDir.with_prefix("sm-onb-trusted")?
+        defer std.r#test.TempDir.close_quiet(move trusted)
+        assert spaceman.store.onboarding_launch_step_at(trusted.path(), .Trusted).is_none()
+        assert spaceman.store.is_onboarding_complete_at(trusted.path())
+
+        // Saved step resumes even after Accessibility becomes trusted.
+        let resumed = std.r#test.TempDir.with_prefix("sm-onb-resume")?
+        defer std.r#test.TempDir.close_quiet(move resumed)
+        spaceman.store.write_onboarding_step_at(resumed.path(), .Arrange)?
+        assert spaceman.store.onboarding_launch_step_at(resumed.path(), .Trusted)
+            == .Some(.Arrange)
+        assert !spaceman.store.is_onboarding_complete_at(resumed.path())
+
+        // A paused-after-skip install stays windowless until the user manually resumes.
+        let skipped = std.r#test.TempDir.with_prefix("sm-onb-skipped")?
+        defer std.r#test.TempDir.close_quiet(move skipped)
+        spaceman.store.record_paused_after_skip_at(skipped.path())?
+        assert spaceman.store.onboarding_launch_step_at(skipped.path(), .Trusted).is_none()
+    }
+}
+
+test "onboarding_arrange_and_start_saves_deduped_float_and_tile_rules_with_zero_routes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-arrange")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let config_path = std.path.join(dir, "config.toml")
+        let initial_config = "version = 1\n\n[[rules]]\nbundle_id = \"COM.EXAMPLE.ALREADYFLOATED\"\naction = \"float\"\n\n[[rules]]\nbundle_id = \"com.example.Notes\"\ntitle_contains = \"Scratch\"\naction = \"float\"\n"
+        std.sys.Fs.write(config_path, std.bytes.of_str(initial_config))?
+        spaceman.store.record_paused_after_skip_at(dir)?
+
+        let existing_rules = spaceman.config.inspect_rules(initial_config)?
+        let app_wide = onboarding_app_wide_bundles(existing_rules.view_of())
+        assert app_wide == ["COM.EXAMPLE.ALREADYFLOATED"]
+
+        let context = OnboardingContext {
+            shortcuts: spaceman.Shortcuts.default()
+            named_workspaces: []
+            existing_app_wide_bundles: app_wide
+            key_tap: .Inactive
+        }
+        let now = std.time.Instant { ns: 1_000_000_000u64 }
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let opened = onboarding_controller_open_launch(mut controller, .Arrange, .Trusted, context)
+        assert opened.refresh_conflicts
+        assert opened.ui_actions == [.PlanSetup]
+
+        assert onboarding_controller_note_inventory(mut controller, onboarding_test_inventory())
+        // Explicitly float com.example.Notes and com.example.AlreadyFloated, and tile Calculator.
+        let _ = onboarding_controller_handle_action(mut controller,
+            dir,
+            context,
+            .None,
+            .SetFloating { bundle_id: "com.example.Notes", placement: .Floating },
+            now,
+        )
+        let _ = onboarding_controller_handle_action(mut controller,
+            dir,
+            context,
+            .None,
+            .SetFloating { bundle_id: "com.example.AlreadyFloated", placement: .Floating },
+            now,
+        )
+        let _ = onboarding_controller_handle_action(mut controller,
+            dir,
+            context,
+            .None,
+            .SetFloating { bundle_id: "com.apple.calculator", placement: .Tiled },
+            now,
+        )
+
+        let outcome = onboarding_controller_handle_action(mut controller, dir, context, .None, .Continue, now)
+        assert onboarding_controller_is_in_try_it(controller)
+        assert outcome.listen_shortcuts == .Some(.On)
+        assert spaceman.store.is_onboarding_complete_at(dir)
+        assert !spaceman.store.is_paused_after_skip_at(dir)
+        assert spaceman.store.read_onboarding_step_at(dir).is_none()
+
+        // Verify emitted rules: only Float/Tile, never Route, and AlreadyFloated is skipped.
+        assert outcome.config_edits.is_empty()
+        let saw_notes_float = false
+        let saw_calc_tile = false
+        for rule in outcome.arrange_rules {
+            assert !(rule.action() is .Route)
+            assert rule.bundle_id != "com.example.AlreadyFloated"
+            assert rule.bundle_id != "COM.EXAMPLE.ALREADYFLOATED"
+            if rule.bundle_id == "com.example.Notes" {
+                assert rule.kind == .Float
+                saw_notes_float = true
+            }
+            if rule.bundle_id == "com.apple.calculator" {
+                assert rule.kind == .Tile
+                saw_calc_tile = true
+            }
+        }
+        assert saw_notes_float
+        assert saw_calc_tile
+
+        // Persist through the single-lock insert-if-absent helper and verify zero route rules.
+        let applied = spaceman.store.apply_absent_app_wide_rules_at(
+            config_path,
+            outcome.arrange_rules.view_of(),
+        )?
+        assert applied.changed
+        let .Some(saved_source) = spaceman.store.read_config_source_at(config_path)? else {
+            assert false
+            return
+        }
+        let saved_rules = spaceman.config.inspect_rules(saved_source)?
+        for rule in saved_rules {
+            assert !(rule.action is .Route)
+        }
+
+        // SetLaunchAtLogin + Arrange are emitted.
+        assert outcome.ui_actions.len() == 2u64
+        assert outcome.ui_actions[0] == .SetLaunchAtLogin { state: .On }
+        assert outcome.ui_actions[1] is .Arrange
+    }
+}
+
+test "onboarding_skip_on_arrange_starts_tiling_and_clears_paused_after_skip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        spaceman.store.record_paused_after_skip_at(dir)?
+
+        let context = onboarding_test_context()
+        let now = std.time.Instant { ns: 2_000_000_000u64 }
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_arrange(mut controller, .Trusted, context)
+
+        let outcome = onboarding_controller_handle_action(mut controller, dir, context, .None, .Skip, now)
+        assert !onboarding_controller_is_open(controller)
+        assert outcome.close_window
+        assert outcome.listen_shortcuts == .Some(.Off)
+        assert outcome.arrange_rules.is_empty()
+        assert outcome.config_edits.is_empty()
+        assert spaceman.store.is_onboarding_complete_at(dir)
+        assert !spaceman.store.is_paused_after_skip_at(dir)
+        assert outcome.ui_actions.any { action => action is .FinishSetup }
+        assert !(outcome.ui_actions.any { action => action is .SkipSetup })
+
+        // Echoed `.Closed` from AppKit after `.Close` is a no-op.
+        let echo = onboarding_controller_handle_action(mut controller, dir, context, .None, .Closed, now)
+        assert echo == OnboardingOutcome {}
+    }
+}
+
+test "onboarding_undo_restores_and_clamps_stale_undo_ack_snapshots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let context = onboarding_test_context()
+        let now = std.time.Instant { ns: 3_000_000_000u64 }
+
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut controller, .Arrange, .Trusted, context)
+        let _ = onboarding_controller_handle_action(mut controller, dir, context, .None, .Continue, now)
+        assert onboarding_controller_is_in_try_it(controller)
+
+        let live = spaceman.runtime.UiAgentSnapshot {
+            accessibility: true
+            automatic: true
+            launch_at_login: .On
+            undo_ack: 0u64
+        }
+        onboarding_controller_filter_agent_snapshot(mut controller, mut live)
+        assert live.automatic
+
+        let undone = onboarding_controller_handle_action(mut controller, dir, context, .None, .Undo, now)
+        assert !onboarding_controller_is_in_try_it(controller)
+        assert onboarding_controller_is_open(controller)
+        assert undone.clear_cached_automatic
+        assert undone.listen_shortcuts == .Some(.Off)
+        assert undone.ui_actions.any { action => action is .UndoArrangement }
+        assert undone.ui_actions.any { action => action is .SkipSetup }
+        assert undone.ui_actions.any { action => action == .SetLaunchAtLogin { state: .Off } }
+        assert spaceman.store.is_paused_after_skip_at(dir)
+
+        // Strictly older snapshot (undo_ack 0 < expected 1) is clamped to automatic = false.
+        let stale = spaceman.runtime.UiAgentSnapshot {
+            accessibility: true
+            automatic: true
+            launch_at_login: .Off
+            undo_ack: 0u64
+        }
+        onboarding_controller_filter_agent_snapshot(mut controller, mut stale)
+        assert !stale.automatic
+        assert !controller.automatic
+
+        // Snapshot acknowledging undo_ack 1 clears the clamp.
+        let acked = spaceman.runtime.UiAgentSnapshot {
+            accessibility: true
+            automatic: true
+            launch_at_login: .Off
+            undo_ack: 1u64
+        }
+        onboarding_controller_filter_agent_snapshot(mut controller, mut acked)
+        assert acked.automatic
+        assert controller.automatic
+    }
+}
+
+test "onboarding_dismiss_before_arrange_pauses_and_timers_advance" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-dismiss")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let context = onboarding_test_context()
+        let t0 = std.time.Instant { ns: 10_000_000_000u64 }
+
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Untrusted)
+        let _ = onboarding_controller_open_launch(mut controller, .Welcome, .Untrusted, context)
+
+        // Welcome -> Setup persists onboarding-step.
+        let to_setup = onboarding_controller_handle_action(mut controller, dir, context, .None, .Continue, t0)
+        assert to_setup.refresh_conflicts
+        assert spaceman.store.read_onboarding_step_at(dir) == .Some(.Setup)
+
+        // Conflict still present after resolve arms the 450 ms recheck beat.
+        assert onboarding_controller_note_conflict_refresh(mut controller,
+            spaceman.OnboardingConflict.StageManager.key(),
+            [.StageManager],
+            t0,
+        )
+        let t_before_recheck = spaceman.instant_add(t0, spaceman.duration_from_ms(400u64))
+        let early_poll = onboarding_controller_poll(mut controller, dir, context, t_before_recheck)
+        assert !early_poll.refresh_conflicts
+        let t_recheck = spaceman.instant_add(t0, spaceman.duration_from_ms(450u64))
+        let due_poll = onboarding_controller_poll(mut controller, dir, context, t_recheck)
+        assert due_poll.refresh_conflicts
+
+        // Granting Accessibility arms the 700 ms auto-advance beat into Arrange.
+        let granted = spaceman.runtime.UiAgentSnapshot {
+            accessibility: true
+            automatic: false
+        }
+        onboarding_controller_filter_agent_snapshot(mut controller, mut granted)
+        let _ = onboarding_controller_poll(mut controller, dir, context, t_recheck)
+        assert onboarding_controller_next_deadline(controller).is_some()
+        let t_advance = spaceman.instant_add(t_recheck, spaceman.duration_from_ms(700u64))
+        let advanced = onboarding_controller_poll(mut controller, dir, context, t_advance)
+        assert advanced.ui_actions == [.PlanSetup]
+        assert spaceman.store.read_onboarding_step_at(dir) == .Some(.Arrange)
+
+        // Dismissing before arranging marks complete + paused-after-skip and sends SkipSetup.
+        let dismissed = onboarding_controller_dismiss(mut controller, dir, context, t_advance)
+        assert !onboarding_controller_is_open(controller)
+        assert dismissed.close_window
+        assert dismissed.ui_actions == [.SkipSetup]
+        assert spaceman.store.is_onboarding_complete_at(dir)
+        assert spaceman.store.is_paused_after_skip_at(dir)
+
+        // Closing via `.Closed` on a fresh window also pauses without re-sending `.Close`.
+        let closed_dir = std.r#test.TempDir.with_prefix("sm-onb-closed")?
+        defer std.r#test.TempDir.close_quiet(move closed_dir)
+        let second = onboarding_controller_new(.Ok(.Disabled), .Untrusted)
+        let _ = onboarding_controller_open_launch(mut second, .Welcome, .Untrusted, context)
+        let closed = onboarding_controller_handle_action(mut second, closed_dir.path(), context, .None, .Closed, t0)
+        assert !onboarding_controller_is_open(second)
+        assert !closed.close_window
+        assert closed.ui_actions == [.SkipSetup]
+        assert spaceman.store.is_paused_after_skip_at(closed_dir.path())
+    }
+}
+
+test "onboarding_manual_rerun_does_not_persist_step_or_pause_after_skip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-manual")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let context = onboarding_test_context()
+        let now = std.time.Instant { ns: 5_000_000_000u64 }
+
+        let controller = onboarding_controller_new(.Ok(.Enabled), .Trusted)
+        controller.automatic = true
+        let _ = onboarding_controller_open_manual(mut controller, context)
+        let _ = onboarding_controller_handle_action(mut controller, dir, context, .None, .Continue, now)
+        assert spaceman.store.read_onboarding_step_at(dir).is_none()
+
+        let dismissed = onboarding_controller_dismiss(mut controller, dir, context, now)
+        assert !onboarding_controller_is_open(controller)
+        assert dismissed.close_window
+        assert dismissed.ui_actions.is_empty()
+        assert !spaceman.store.is_paused_after_skip_at(dir)
+        assert spaceman.store.is_onboarding_complete_at(dir)
+    }
+}
+
+test "onboarding_try_it_chords_tap_dedup_beats_and_modifier_change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-tryit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let config_path = std.path.join(dir, "config.toml")
+        let t0 = std.time.Instant { ns: 20_000_000_000u64 }
+
+        let context = onboarding_test_context()
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut controller, .Arrange, .Trusted, context)
+        let _ = onboarding_controller_handle_action(mut controller, dir, context, .None, .Continue, t0)
+        assert onboarding_controller_is_in_try_it(controller)
+
+        let chords = spaceman.OnboardingDemo.chords(context.shortcuts, [])
+        let presses = onboarding_resolve_presses(chords, .None)
+        let _ = onboarding_controller_sync_shortcuts(mut controller, chords, presses)
+
+        // Lesson 0: Option+2 (key_code 19) via local keyDown when the passive tap is inactive.
+        let first = onboarding_controller_handle_action(mut controller,
+            dir,
+            context,
+            .None,
+            .KeyPressed {
+                key_code: 19u16
+                modifiers: spaceman.Modifiers.OPTION
+                characters: "2"
+            },
+            t0,
+        )
+        assert first.needs_push
+        assert first.sound == .Tick
+
+        // 140 ms key flash and 720 ms lesson tick beat settle via poll.
+        let t_flash = spaceman.instant_add(t0, spaceman.duration_from_ms(140u64))
+        assert onboarding_controller_poll(mut controller, dir, context, t_flash).needs_push
+        let t_tick = spaceman.instant_add(t0, spaceman.duration_from_ms(720u64))
+        assert onboarding_controller_poll(mut controller, dir, context, t_tick).needs_push
+
+        // When the passive Option key tap is active, local keyDown skips hearable chords so one
+        // press never counts twice; the tap's OptionChord drives lesson 1 (Option+1, key_code 18).
+        let active_context = OnboardingContext {
+            shortcuts: spaceman.Shortcuts.default()
+            named_workspaces: []
+            existing_app_wide_bundles: []
+            key_tap: .Active
+        }
+        let skipped_local = onboarding_controller_handle_action(mut controller,
+            dir,
+            active_context,
+            .None,
+            .KeyPressed {
+                key_code: 18u16
+                modifiers: spaceman.Modifiers.OPTION
+                characters: "1"
+            },
+            t_tick,
+        )
+        assert !skipped_local.needs_push
+        assert skipped_local.sound == .None
+
+        let tapped = onboarding_controller_handle_option_chord(mut controller,
+            active_context,
+            18u32,
+            spaceman.OPTION_KEY,
+            t_tick,
+        )
+        assert tapped.needs_push
+        assert tapped.sound == .Tick
+
+        // Invalid modifier is ignored; valid modifier writes config.toml and updates the snapshot.
+        let bad = onboarding_controller_handle_action(mut controller,
+            dir,
+            context,
+            .None,
+            .SetShortcutModifier { modifier: "not-a-modifier" },
+            t_tick,
+        )
+        assert bad.config_edits.is_empty()
+        assert !bad.log_messages.is_empty()
+
+        let changed = onboarding_controller_handle_action(mut controller,
+            dir,
+            context,
+            .None,
+            .SetShortcutModifier { modifier: "ctrl+alt" },
+            t_tick,
+        )
+        assert changed.resync_shortcuts
+        assert changed.needs_push
+        let .Ok(.Some(edited)) = onboarding_apply_config_edits_at(
+            config_path,
+            changed.config_edits.view_of(),
+        ) else {
+            assert false
+            return
+        }
+        let next_shortcuts = edited.config.shortcuts().clone()
+        assert next_shortcuts.modifier.source() == "ctrl+alt"
+        let next_chords = spaceman.OnboardingDemo.chords(next_shortcuts, [])
+        let next_presses = onboarding_resolve_presses(next_chords, .None)
+        let _ = onboarding_controller_sync_shortcuts(mut controller, next_chords, next_presses)
+
+        let .Some(snapshot) = onboarding_controller_build_snapshot(controller,
+            onboarding_test_snapshot_options(next_shortcuts),
+        ) else {
+            assert false
+            return
+        }
+        assert snapshot.step == .TryIt
+        assert snapshot.float_window
+        assert snapshot.try_it.shortcut_modifier == "ctrl+alt"
+        assert snapshot.try_it.show_modifier_picker
+        assert snapshot.try_it.learned_count == 2u8
+    }
+}
+
+test "onboarding_open_settings_target_and_reopen_preserve_first_run_tour" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-reopen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let context = onboarding_test_context()
+        let now = std.time.Instant { ns: 30_000_000_000u64 }
+
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        assert onboarding_open_settings_target(controller) == .Settings
+
+        let _ = onboarding_controller_open_launch(mut controller, .Arrange, .Trusted, context)
+        assert onboarding_open_settings_target(controller) == .ActiveTour
+        assert onboarding_controller_has_first_run_tour(controller)
+        assert onboarding_controller_note_inventory(mut controller, onboarding_test_inventory())
+
+        // Re-opening Setup Tour manually or via open_arrange reuses the active first-run tour
+        // without resetting its step, inventory, or non-manual startup hold.
+        let reopened_manual = onboarding_controller_open_manual(mut controller, context)
+        assert reopened_manual.needs_push
+        assert reopened_manual.ui_actions.is_empty()
+        assert onboarding_controller_has_first_run_tour(controller)
+        match controller.tour {
+            .Some(tour) => {
+                assert tour.flow.step() == .Arrange
+                assert !tour.flow.is_manual()
+                assert tour.board.has_inventory()
+            }
+            .None => assert false
+        }
+
+        let reopened_arrange = onboarding_controller_open_arrange(mut controller, .Trusted, context)
+        assert reopened_arrange.needs_push
+        assert reopened_arrange.ui_actions.is_empty()
+        assert onboarding_controller_has_first_run_tour(controller)
+
+        // Dismissing still resolves the original first-run hold with SkipSetup.
+        let dismissed = onboarding_controller_dismiss(mut controller, dir, context, now)
+        assert dismissed.ui_actions == [.SkipSetup]
+        assert spaceman.store.is_paused_after_skip_at(dir)
+        assert onboarding_open_settings_target(controller) == .Settings
+
+        // Re-opening an already-open manual tour still restarts it at Welcome.
+        let _ = onboarding_controller_open_manual(mut controller, context)
+        assert onboarding_open_settings_target(controller) == .ActiveTour
+        assert !onboarding_controller_has_first_run_tour(controller)
+        let _ = onboarding_controller_handle_action(mut controller, dir, context, .None, .Continue, now)
+        let _ = onboarding_controller_open_manual(mut controller, context)
+        match controller.tour {
+            .Some(tour) => {
+                assert tour.flow.step() == .Welcome
+                assert tour.flow.is_manual()
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "onboarding_close_after_arrange_preserves_in_flight_start_and_explicit_pause" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let context = onboarding_test_context()
+        let now = std.time.Instant { ns: 40_000_000_000u64 }
+
+        // Closing Try it before the first automatic = true snapshot arrives does not cancel the
+        // queued Arrange or write paused-after-skip, and does not force FinishSetup.
+        let early_tmp = std.r#test.TempDir.with_prefix("sm-onb-early-close")?
+        defer std.r#test.TempDir.close_quiet(move early_tmp)
+        let early_dir = early_tmp.path()
+        let early = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut early, .Arrange, .Trusted, context)
+        let arranged = onboarding_controller_handle_action(mut early, early_dir, context, .None, .Continue, now)
+        assert arranged.ui_actions.any { action => action is .Arrange }
+        let early_close = onboarding_controller_dismiss(mut early, early_dir, context, now)
+        assert early_close.close_window
+        assert early_close.ui_actions.is_empty()
+        assert spaceman.store.is_onboarding_complete_at(early_dir)
+        assert !spaceman.store.is_paused_after_skip_at(early_dir)
+
+        // Pausing explicitly from the menu or ctl while Try it is open stays paused when closing
+        // the tour or following a deep link.
+        let paused_tmp = std.r#test.TempDir.with_prefix("sm-onb-paused-close")?
+        defer std.r#test.TempDir.close_quiet(move paused_tmp)
+        let paused_dir = paused_tmp.path()
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut controller, .Arrange, .Trusted, context)
+        let _ = onboarding_controller_handle_action(mut controller, paused_dir, context, .None, .Continue, now)
+
+        let started_snap = spaceman.runtime.UiAgentSnapshot {
+            accessibility: true
+            automatic: true
+            launch_at_login: .On
+        }
+        onboarding_controller_filter_agent_snapshot(mut controller, mut started_snap)
+        let _ = onboarding_controller_poll(mut controller, paused_dir, context, now)
+
+        let paused_snap = spaceman.runtime.UiAgentSnapshot {
+            accessibility: true
+            automatic: false
+            launch_at_login: .On
+        }
+        onboarding_controller_filter_agent_snapshot(mut controller, mut paused_snap)
+        let _ = onboarding_controller_poll(mut controller, paused_dir, context, now)
+
+        let dismissed = onboarding_controller_dismiss(mut controller, paused_dir, context, now)
+        assert dismissed.close_window
+        assert dismissed.ui_actions.is_empty()
+        assert spaceman.store.is_onboarding_complete_at(paused_dir)
+        assert !spaceman.store.is_paused_after_skip_at(paused_dir)
+    }
+}
+
+test "onboarding_arrange_rules_preserve_concurrent_app_wide_route_rule" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-onb-concurrent-rule")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let config_path = std.path.join(dir, "config.toml")
+        std.sys.Fs.write(config_path, std.bytes.of_str("version = 1\n"))?
+
+        // Stale context captured before a concurrent writer adds a route rule for Notes.
+        let stale_context = onboarding_test_context()
+        let now = std.time.Instant { ns: 50_000_000_000u64 }
+        let controller = onboarding_controller_new(.Ok(.Disabled), .Trusted)
+        let _ = onboarding_controller_open_launch(mut controller, .Arrange, .Trusted, stale_context)
+        assert onboarding_controller_note_inventory(mut controller, onboarding_test_inventory())
+        let _ = onboarding_controller_handle_action(
+            mut controller,
+            dir,
+            stale_context,
+            .None,
+            .SetFloating { bundle_id: "com.example.Notes", placement: .Floating },
+            now,
+        )
+        let _ = onboarding_controller_handle_action(
+            mut controller,
+            dir,
+            stale_context,
+            .None,
+            .SetFloating { bundle_id: "com.apple.calculator", placement: .Tiled },
+            now,
+        )
+        let outcome = onboarding_controller_handle_action(
+            mut controller,
+            dir,
+            stale_context,
+            .None,
+            .Continue,
+            now,
+        )
+
+        // Concurrent writer adds an app-wide route rule (different casing) before save.
+        let concurrent = "version = 1\n\n[[rules]]\nbundle_id = \"COM.EXAMPLE.NOTES\"\naction = \"route\"\nworkspace = 2\n"
+        std.sys.Fs.write(config_path, std.bytes.of_str(concurrent))?
+
+        let edited = spaceman.store.apply_absent_app_wide_rules_at(
+            config_path,
+            outcome.arrange_rules.view_of(),
+        )?
+        assert edited.changed
+        let .Some(saved) = spaceman.store.read_config_source_at(config_path)? else {
+            assert false
+            return
+        }
+        assert spaceman.config.read_app_wide_rule(saved, "com.example.Notes")
+            == .Some(.Route { workspace: spaceman.WorkspaceId.two() })
+        assert spaceman.config.read_app_wide_rule(saved, "com.apple.calculator") == .Some(.Tile)
+    }
+}
