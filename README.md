@@ -63,12 +63,12 @@ in `package.lock` (`diff`, `regex`, `semver`, `toml`, plus `test_only` `verify` 
 
 | Package | Path | `caps` | Role |
 | --- | --- | --- | --- |
-| `spaceman` | `pkg/spaceman` | `[]` | Pure domain core: geometry, model, observation, reconciliation, layout tree, engine, workspace/window state, input specs, journal/doctor, JSON, and replay. |
+| `spaceman` | `pkg/spaceman` | `[]` | Pure domain core: geometry, model, observation, reconciliation, layout tree, engine, workspace/window state, input specs, onboarding, switcher, journal/doctor, JSON, and replay. |
 | `spaceman.config` | `pkg/spaceman/config` | `[]` | Strict TOML v1 config parser, validator, rule matcher, labs, launch config, and comment-preserving CST editor (depends on `toml`). |
 | `spaceman.store` | `pkg/spaceman/store` | `[.Fs, .Env, .Clock]` | Durable atomic persistence (`SyncMode.Ordered`), `parked-windows.json` recovery/salvage, config locking/paths, `window-memory.json`, rotating journal, and `agent.log`. |
 | `spaceman.runtime` | `pkg/spaceman/runtime` | `[]` | Pure, deterministic `WorkspaceRuntime` and main-thread `AppLoop` state machines, `Backend` and `LoopHost` seams, and sealed linear parking tokens. |
 | `spaceman.control` | `pkg/spaceman/control` | `[.Fs, .Env, .Net, .Clock]` | Local Unix-domain `control.sock` and `control.lock` (mode `0600`), bounded 4 KiB newline-framed requests, and `std.sys.Poll` multiplexing (`test_caps: [.Scheduler]`). |
-| `spaceman.macos` | `pkg/spaceman/macos` | `[]` | Sole `ffi:` / `extern service` boundary (`spaceman_mac_*`): `Host`, `Platform`, `SMW1` wire codecs, and 25 ARC Objective-C `.m` files under `mac/` (including `mac/settings/`). |
+| `spaceman.macos` | `pkg/spaceman/macos` | `[]` | Sole `ffi:` / `extern service` boundary (`spaceman_mac_*`): `Host`, `Platform`, `SMW1` wire codecs, and 32 ARC Objective-C `.m` files under `mac/` (including `mac/settings/`). |
 | `release` | `vendor/release` | `[.Clock, .Fs, .Process, .Random]` | Vendored zero-FFI Release v1 client (manifest/decision, archive/ZIP audit, `codesign` verification, atomic `std.sys.Fs.exchange` promotion; `test_caps: [.Env]`). |
 
 `spaceman.control` declares `.Net` solely because `std.sys.Unix` and `std.sys.Net.shutdown_write`
@@ -120,7 +120,7 @@ require `Cap.Net` in Blood `v0.0.26` (see `docs/blood-gaps.md`).
   reply) with zero C-to-Blood callbacks. Sensitive observation and rule-probe buffers are wiped
   with `memset_s` on the C side (including the TLS pending-reply slot on copy, overwrite, and
   thread exit) and `std.mem.volatile_zero` on the Blood side.
-- **Lean native surface, zero `std.Unsafe`, zero `pkg/ui`:** `pkg/spaceman/macos/mac/` contains 25
+- **Lean native surface, zero `std.Unsafe`, zero `pkg/ui`:** `pkg/spaceman/macos/mac/` contains 32
   ARC Objective-C `.m` files (including `mac/overlay_draw.m` and `mac/settings/`) compiled with
   `-std=gnu11 -fobjc-arc -O2 -Wall -Wextra -Werror`. The entire workspace uses zero `std.Unsafe`
   and has zero dependency on `pkg/ui`.
@@ -137,27 +137,52 @@ require `Cap.Net` in Blood `v0.0.26` (see `docs/blood-gaps.md`).
   `spaceman-agent` exits `1` when `HOME` is missing with no overrides). (Unbundled
   and `anomaly.spaceman` CLIs are unchanged.)
 
-## Scope and Deferred Items
+## Scope and Status
 
-Daily-driver tiling, workspaces, multi-display routing, reconciliation, parking/recovery, modal
-rescue, scratchpad, drag/resize, tab detach, hotkeys, Option-click guard, swipe switching, HUD,
-window overlay, drag outline, menu bar status item, Accessibility permission guide, native
-lazily-loaded Settings window (General, Layout, Workspaces, Rules, Shortcuts, Activity, Labs, and
-Cmd+K search, with comment-preserving `config.toml` edits and live shortcut recording),
-`spaceman://` deep links, login item, `control.sock`, and the `spaceman` CLI are implemented. The
-in-app Release v1 auto-updater is wired for stamped builds and pinned to their stamped
-`SpacemanReleaseChannel` (such as `beta`); unstamped and local/dev builds remain source-build
-disabled.
+All planned features, including every previously deferred Wave 5 item, are now shipped in Blood
+Spaceman. Daily-driver tiling, workspaces, multi-display routing, reconciliation, parking/recovery,
+modal rescue, scratchpad, drag/resize, tab detach, hotkeys, Option-click guard, swipe switching,
+interactive swipe picker (`swipe_scrub`), HUD, window overlay, drag outline, Ghost Slots, Focus
+Border and Dim Inactive Displays, Cmd+Tab Desk Switcher, menu bar status item, Accessibility
+permission guide, four-step Setup Tour / onboarding wizard, native lazily-loaded Settings window
+(General, Layout, Workspaces, Rules, Shortcuts, Activity, Labs, and Cmd+K search, with
+comment-preserving `config.toml` edits and live shortcut recording), `spaceman://` deep links, login
+item, `control.sock`, and the `spaceman` CLI are implemented. The in-app Release v1 auto-updater is
+wired for stamped builds with in-app update-channel switching in Settings > General; unstamped and
+local/dev builds remain source-build disabled.
 
-Intentionally deferred items:
+Previously deferred features now shipped (none remain deferred):
 
-- **Cmd+Tab Desk Switcher:** deferred; keeps safety-only `ctl restore-command-tab` and real
-  `symbolic_cmd_tab_override` status reporting in `doctor`.
-- **`swipe_scrub`:** deferred (pure-Blood spec stays in `pkg/spaceman/input/scrub.blood`).
-- **Focus Border/Dim and Ghost Slots native windows:** deferred.
-- **Setup Tour / onboarding wizard:** deferred.
-- **In-app channel switching:** deferred (stamped builds stay pinned to their stamped
-  `SpacemanReleaseChannel`).
+- **Ghost Slots:** native launch-reservation overlay (`pkg/spaceman/macos/mac/ghost_overlay.m`,
+  `SM_WIRE_GHOST_OVERLAY = 15`, `SM_PREVIEW_GHOST_SLOTS = 8`).
+- **Focus Border and Dim Inactive Displays:** native overlays
+  (`pkg/spaceman/macos/mac/focus_overlay.m`, `SM_WIRE_FOCUS_CUES = 16`,
+  `SM_PREVIEW_FOCUS_BORDER = 9`, `SM_PREVIEW_FOCUS_DIM = 10`), enabled in Settings > Labs under
+  Focus.
+- **Interactive swipe picker (`swipe_scrub`):** enabled in Settings > Labs under Switching
+  (pure-Blood spec in `pkg/spaceman/input/scrub.blood`).
+- **In-app update-channel switching:** available in Settings > General; `config.toml` and the CLI
+  stay strictly `stable` | `dev` for backward compatibility, and `beta`-stamped builds stay on
+  `beta` when unset and require explicit confirmation for cross-channel switches.
+- **Four-step Setup Tour / onboarding wizard:** `pkg/spaceman/onboarding.blood` +
+  `pkg/spaceman/onboarding/`, `pkg/spaceman/macos/mac/onboarding.m`, and
+  `pkg/spaceman/macos/mac/onboarding_stage.m` (`SM_WIRE_ONBOARDING = 17`,
+  `SM_EVENT_ONBOARDING_ACTION = 9`, `SM_PREVIEW_ONBOARDING = 11`), also accessible from the
+  Settings > General "Setup tour" row.
+- **Cmd+Tab Desk Switcher:** `[labs] command_tab` (`pkg/spaceman/switcher.blood`,
+  `pkg/spaceman/macos/mac/command_tab.m`, `pkg/spaceman/macos/mac/switcher.m`,
+  `pkg/spaceman/macos/mac/switcher_draw.m`, `SM_WIRE_SWITCHER = 18`,
+  `SM_EVENT_SWITCHER_ACTION = 10`, `SM_EVENT_COMMAND_TAB = 11`, `SM_PREVIEW_SWITCHER = 12`),
+  guarded by `--symbolic-hotkey-watchdog` (alongside `ctl restore-command-tab` and
+  `symbolic_cmd_tab_override` status reporting in `doctor`), enabled in Settings > Labs under
+  Switching.
+
+Verified Wave 5 gate results:
+
+- **macOS tests (`--all-reaching`):** 2,437 passed (0 failed, 0 skipped, 0 refused).
+- **Linux differential parity:** `120/120` replay (103 byte-identical), `200/200` CLI (197
+  byte-identical, 3 allowlisted non-exact).
+- **`blood lint`:** 0 findings.
 
 Intentional additions and visual polish over the oracle:
 

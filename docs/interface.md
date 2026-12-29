@@ -84,18 +84,22 @@ Capability and FFI notes:
   `AppLoop` never depends on `Backend`; it communicates with the worker strictly through
   `send_worker`, `try_recv_worker`, and `set_cancelled`. Covers action/control/probe queues, system
   reads and AX event flags, swipe/Option-click taps, `restore_command_tab`, permission guide, status
-  item, UI publish callbacks, `open_settings` / `open_target`, updater status (Release v1 for
-  stamped builds; source-build disabled when unstamped), and termination coordination.
+  item, UI publish callbacks, `open_settings` / `open_target` / `open_setup` / `open_arrange`,
+  updater status (Release v1 for stamped builds with in-app channel switching; source-build
+  disabled when unstamped), and termination coordination.
 - **`Host` (backed by non-shareable `MainNative`):** main-thread-only AppKit lifecycle and run loop
   (`app_init`, `pump`, `poll_events`, suspended `kAEQuitApplication` termination replies,
   `force_exit`, `bundle_id`, `bundle_path`, `bundle_info_string` (plus the `spaceman.macos.stamped_bundle_version` helper),
   `path_writable`, `os_version`, `redirect_stderr`, `open_url`, `open_file`, `reveal_file`,
   `motion_policy`, stop signals), display `outputs`, AX event monitor, Carbon hotkey registration,
-  TIS keyboard layout, key tap, Option-click guard, swipe monitor, UI surfaces (status item, HUD,
-  window overlay, drag outline, permission guide, and the lazily-loaded Settings window via
-  `apply_settings`), and
-  offscreen PNG preview rendering. Because `MainNative` is non-shareable, Blood statically forbids
-  calling `Host` from any `fork` task.
+  TIS keyboard layout, key tap, Option-click guard, swipe monitor, Cmd+Tab symbolic-hotkey guard and
+  watchdog (`arm_command_tab`, `disarm_command_tab`, `command_tab_watchdog_status`,
+  `set_command_tab_tap`, `recover_command_tab`, `run_symbolic_hotkey_watchdog`), UI surfaces
+  (status item, HUD, window overlay, drag outline, Ghost Slots via `apply_ghost_overlay`, Focus
+  Border and Dim Inactive Displays via `apply_focus_cues`, permission guide, lazily-loaded Settings
+  window via `apply_settings`, four-step Setup Tour via `apply_onboarding` and `onboarding_is_key`,
+  and Cmd+Tab Desk Switcher via `apply_switcher`), and offscreen PNG preview rendering. Because
+  `MainNative` is non-shareable, Blood statically forbids calling `Host` from any `fork` task.
 - **`Platform` (backed by `shareable` `WorkerNative`):** thread-safe macOS service usable from the
   main thread, `fork` workers, and `spaceman-cli`. Covers `wake_main`, monotonic clock/sleep,
   cancellation, Accessibility trust, display/lock/Space state, `secure_input`, symbolic Cmd+Tab
@@ -152,11 +156,75 @@ Defined in `pkg/spaceman/runtime/parking/permit.blood`:
   intrinsic, zero `std.Unsafe`) on the Blood side immediately after decoding via `defer`.
   `SM_WIRE_SETTINGS` (kind `14`) carries only user-authored `config.toml` `[[rules]]` matchers
   (`title` and `title_contains`), never observed window titles, `AXDocument`, or
-  `window-memory.json`.
+  `window-memory.json`. Likewise, `SM_WIRE_GHOST_OVERLAY` (`15`), `SM_WIRE_FOCUS_CUES` (`16`),
+  `SM_WIRE_ONBOARDING` (`17`), and `SM_WIRE_SWITCHER` (`18`) never carry observed window titles or
+  `AXDocument`.
 - **Synchronous `CGEventTap` parity:** `ScrollSuppressor` (`pkg/spaceman/input/suppress.blood`) and
   `OptionClickContext.should_strip_option` (`pkg/spaceman/input/option_click.blood`) stay as
   pure-Blood reference specs; their synchronous C counterparts in `mac/swipes.m` and `mac/input.m`
   are checked in lockstep by `pkg/spaceman/macos/native_tests.blood`.
+
+### `SMW1` Message Kinds (`SM_WIRE_*`)
+
+| Kind | Constant | Direction | Notes |
+| ---: | --- | --- | --- |
+| 1 | `SM_WIRE_DISPLAYS` | C -> Blood | Display outputs and full screen bounds. |
+| 2 | `SM_WIRE_OBSERVATION` | C -> Blood | Sensitive (`title`, `document`); wiped on both sides. |
+| 3 | `SM_WIRE_WINDOW_FRAMES` | C -> Blood | WindowServer frame map. |
+| 4 | `SM_WIRE_MODAL_CANDIDATES` | C -> Blood | Off-screen modal rescue candidates. |
+| 5 | `SM_WIRE_WINDOW_OWNERS` | C -> Blood | Window-to-owner lookup and unresolved PIDs. |
+| 6 | `SM_WIRE_WINDOW_RULE_PROBE` | C -> Blood | Sensitive (`title`); wiped on both sides. |
+| 7 | `SM_WIRE_KEYBOARD_LAYOUT` | C -> Blood | TIS layout fingerprint or full key-output tables. |
+| 8 | `SM_WIRE_SECURE_INPUT` | C -> Blood | Secure Input state and holder PID. |
+| 9 | `SM_WIRE_STATUS_ITEM` | Blood -> C | Menu bar status item snapshot. |
+| 10 | `SM_WIRE_HUD_COMMAND` | Blood -> C | Workspace HUD command (including `swipe_scrub`). |
+| 11 | `SM_WIRE_WINDOW_OVERLAY` | Blood -> C | Window overlay state. |
+| 12 | *(reserved)* | none | Permanently reserved; the event ring uses headerless frames. |
+| 13 | `SM_WIRE_WINDOWS_AT_POINT` | C -> Blood | Ordered windows and frames under a point. |
+| 14 | `SM_WIRE_SETTINGS` | Blood -> C | Settings window snapshot (user-authored `config.toml` matchers only). |
+| 15 | `SM_WIRE_GHOST_OVERLAY` | Blood -> C | Ghost Slots launch-reservation overlay (`mac/ghost_overlay.m`). |
+| 16 | `SM_WIRE_FOCUS_CUES` | Blood -> C | Focus Border and Dim Inactive Displays (`mac/focus_overlay.m`, up to 8 dimmed displays). |
+| 17 | `SM_WIRE_ONBOARDING` | Blood -> C | Four-step Setup Tour window (`mac/onboarding.m`, `mac/onboarding_stage.m`). |
+| 18 | `SM_WIRE_SWITCHER` | Blood -> C | Cmd+Tab Desk Switcher overlay (`mac/switcher.m`, `mac/switcher_draw.m`). |
+
+### Framed Event-Ring Kinds (`SM_EVENT_*`)
+
+`poll_events` returns headerless-envelope records framed as
+`{ u16 kind, u16 flags, u32 len, u8 payload[len] }` (`SM_EVENT_HEADER_SIZE = 8`,
+`SM_EVENT_MAX_PAYLOAD = 4096`, no `SMW1` header):
+
+| Kind | Constant | Payload |
+| ---: | --- | --- |
+| 1 | `SM_EVENT_HOTKEY` | `u32 id` (dense 0-based registered index). |
+| 2 | `SM_EVENT_KEY` | `u8 sub, u32 key_code, u32 modifiers`. |
+| 3 | `SM_EVENT_TOUCH_REPORT` | `f64 at_sec, i32 ptr_x, i32 ptr_y, u8 flags, u8 began, u8 count (<= 16), { f64 x, f64 y, u64 id_hash }[]`. |
+| 4 | `SM_EVENT_STATUS_ACTION` | `u8 cmd, u8 ws_raw`. |
+| 5 | `SM_EVENT_OPEN_URL` | `str url`. |
+| 6 | `SM_EVENT_HUD` | `u8 sub, u8 slot, u8 ws_raw, u8 val, f32 x, f32 y, opt_str bundle_id`. |
+| 7 | `SM_EVENT_OVERLAY_ACTION` | `u8 cmd, win_id, u8 arg` (`ws_raw` or `SM_DIR_*`). |
+| 8 | `SM_EVENT_SETTINGS_ACTION` | `u8 cmd` (`SM_SETTINGS_CMD_*`), cmd-specific LE fields. |
+| 9 | `SM_EVENT_ONBOARDING_ACTION` | `u8 cmd`, cmd-specific LE fields. |
+| 10 | `SM_EVENT_SWITCHER_ACTION` | `u8 cmd`, cmd-specific LE fields. |
+| 11 | `SM_EVENT_COMMAND_TAB` | `u8 sub, u8 arg` (2 bytes, no `SMW1` header). |
+
+### Offscreen Preview Scene IDs (`SM_PREVIEW_*`)
+
+Rendered via `spaceman_mac_render_preview_png` (`mac/preview.m`, `scripts/build-macos.sh --previews`):
+
+| ID | Constant | Surface |
+| ---: | --- | --- |
+| 1 | `SM_PREVIEW_STATUS_ITEM` | Menu bar status item. |
+| 2 | `SM_PREVIEW_HUD` | Workspace HUD. |
+| 3 | `SM_PREVIEW_WINDOW_OVERLAY` | Window overlay. |
+| 4 | `SM_PREVIEW_DRAG_OUTLINE` | Drag outline. |
+| 5 | `SM_PREVIEW_GUIDE_LEGACY` | Accessibility permission guide (legacy). |
+| 6 | `SM_PREVIEW_GUIDE_PROTECTED` | Accessibility permission guide (protected). |
+| 7 | `SM_PREVIEW_SETTINGS` | Settings window. |
+| 8 | `SM_PREVIEW_GHOST_SLOTS` | Ghost Slots overlay. |
+| 9 | `SM_PREVIEW_FOCUS_BORDER` | Focus Border overlay. |
+| 10 | `SM_PREVIEW_FOCUS_DIM` | Dim Inactive Displays overlay. |
+| 11 | `SM_PREVIEW_ONBOARDING` | Four-step Setup Tour window. |
+| 12 | `SM_PREVIEW_SWITCHER` | Cmd+Tab Desk Switcher overlay. |
 
 ## `SpacemanDev.app` Isolation and Control Socket
 
@@ -188,9 +256,9 @@ Defined in `pkg/spaceman/runtime/parking/permit.blood`:
 
 - **`pkg/spaceman` (`namespace spaceman`):** top-level `action`, `choices`, `deep_link`,
   `defaults`, `disposition`, `engine` (+ `engine/`), `geometry`, `json`, `model`, `navigation`,
-  `observation`, `reconcile`, `replay`, `scratchpad`, `spacing`, `text`, `time`, `workspace`
-  (+ `workspace/`), plus plain subfolders `input/`, `journal/`, `layout/`, `observe/`, and
-  `window/` sharing `namespace spaceman`.
+  `observation`, `onboarding` (+ `onboarding/`), `reconcile`, `replay`, `scratchpad`, `spacing`,
+  `switcher`, `text`, `time`, `workspace` (+ `workspace/`), plus plain subfolders `input/`,
+  `journal/`, `layout/`, `observe/`, and `window/` sharing `namespace spaceman`.
 - **`pkg/spaceman/config` (`namespace spaceman.config`):** `config`, `comments`, `edit` (+ `edit/`), `labs`,
   `launch`.
 - **`pkg/spaceman/store` (`namespace spaceman.store`):** `agent_log`, `atomic`, `config`,
@@ -198,17 +266,19 @@ Defined in `pkg/spaceman/runtime/parking/permit.blood`:
 - **`pkg/spaceman/runtime` (`namespace spaceman.runtime`):** `runtime`, `backend`, `types`, `ui`,
   `arrange`, `commands` (+ `commands/`), `core/`, `cycle` (+ `cycle/`), `detach_tab`, `displays`,
   `focus` (+ `focus/`), `hud_event`, `input`, `journal`, `memory`, `move_workspace`, `parking`
-  (+ `parking/`), `pins`, `scratchpad`, `space_transition`, `switching` (+ `switching/`),
-  `window_overlay`, and `app_loop` (+ `app_loop/`).
+  (+ `parking/`), `pins`, `scratchpad`, `space_transition`, `switcher`, `switching`
+  (+ `switching/`), `window_overlay`, and `app_loop` (+ `app_loop/`).
 - **`pkg/spaceman/control` (`namespace spaceman.control`):** `protocol`, `client`, `server`.
-- **`pkg/spaceman/macos` (`namespace spaceman.macos`):** `abi`, `error`, `events`, `host`, `hud`,
-  `observe`, `permission_guide`, `platform`, `present`, `settings`, `status_item`, `swipe_gate`,
-  `wire`, plus `mac/` (25 ARC Objective-C `.m` files including `mac/overlay_draw.m` and
+- **`pkg/spaceman/macos` (`namespace spaceman.macos`):** `abi`, `command_tab`, `error`, `events`,
+  `host`, `hud`, `observe`, `onboarding`, `permission_guide`, `platform`, `present`, `settings`,
+  `status_item`, `swipe_gate`, `switcher`, `wire`, plus `mac/` (32 ARC Objective-C `.m` files
+  including `mac/command_tab.m`, `mac/ghost_overlay.m`, `mac/focus_overlay.m`, `mac/onboarding.m`,
+  `mac/onboarding_stage.m`, `mac/switcher.m`, `mac/switcher_draw.m`, `mac/overlay_draw.m`, and
   `mac/settings.m` + `mac/settings/`, and shared headers).
 - **`apps/spaceman-cli` (`namespace spaceman_cli`):** `main`, `arguments`, `config`, `ctl`,
   `document`, `help`, `live`, `merge`, `outcome`, `rules`, `workspaces`.
 - **`apps/spaceman-agent` (`namespace spaceman_agent`):** `main`, `backend`, `control_task`,
-  `input_port`, `loop_host`, `paths`, `preview`, `settings` (+ `settings/`), `state_writer`,
-  `updater` (+ `updater/`), `worker`.
+  `input_port`, `loop_host`, `onboarding`, `paths`, `preview`, `settings` (+ `settings/`),
+  `state_writer`, `updater` (+ `updater/`), `worker`.
 - **`apps/spaceman-dev` (`namespace spaceman_dev`):** `main`, `canon`, `cli` (+ `cli/`), `harness`,
   `lint`, `replay`.

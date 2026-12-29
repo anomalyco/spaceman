@@ -135,7 +135,7 @@ Inside `src/app` (non-test files, raw lines): `runtime` + `backend` + `input` = 
 | **2 (done)** | `spaceman.config` (`pkg/toml` strict v1 parse + comment-preserving edit) + `spaceman.store` (`std.sys.AtomicFile`, `Fs.lock`, `0600` state files, `parked-windows.json` salvage/quarantine, journal append/rotate, `agent.log`) + CLI `config`, `rules`, `workspaces`, `config-check`, `doctor` | ~5.8k / ~5.0k | Differential CLI parity vs Rust oracle on `config.example.toml`, edit/comment-preservation suite, corrupt-parked salvage, and `EPIPE` |
 | **3 (done)** | `spaceman.runtime` (`caps: []`, platform-neutral!): `service Backend` + `Backend.Memory` (lifting `DisplayOutputs`, `ApplyOutcome`, `WindowAccessError`, etc. out of `macos`), `WorkspaceRuntime` (`cycle`, `switching`, `parking`, `modal_rescue`, `commands`, `drag`, `focus`, `memory`, `arrange`, `detach_tab`, `scratchpad`, `space_transition`, `per_display`, `input`), `InputSupervisor` state machine, and `spaceman.control` (mode-`0600` Unix socket + `ctl` CLI) | ~29k / ~68k | Cross-platform deterministic tests on Linux (porting the `src/app/tests` + `reported/` regressions), 3-tier DST (core chaos with injected persistence/AX faults, interaction bursts, idle drain), and paired `ctl` tests against Rust peer |
 | **4 (done)** | `spaceman.macos` (sole FFI package, built on macOS): thin ARC ObjC/C boundary for AX observe/apply/observer thread, CGWindow/CGDisplay/CGEventTap, Carbon hotkeys (>32) + TIS, IOKit Secure Input, SkyLight (single-window focus + watchdog-guarded `Cmd+Tab`), `NSStatusItem`, `SMAppService`, app icons/catalog, `permission_guide.m`, plus headless/menu-bar-only daemon & live CLI probes | ~12k Rust + 1k ObjC / ~7.3k | Isolated dev bundle ID + `SPACEMAN_APPLICATION_SUPPORT`, live oracle `scripts/gauntlet.sh` pass on a disposable/test Mac (never an active desktop), restore-before-exit and crash-recovery parity |
-| **5 (done; see deferred items in README.md)** | *(Shipped on native AppKit in `spaceman.macos` instead of `pkg/ui`; see `docs/blood-gaps.md`.)* Originally planned `apps/spaceman-agent` on `pkg/ui` + `ui.app` + `ui.desktop` + `ui.inbox.darwin`: Settings (7 panes + modals + recorder), Setup Tour, Workspace HUD, Drag Outline, then Labs overlays (Window Overlay, Focus Border/Dim, Ghost Slots, Desk Switcher), headless scene snapshots, and updater integration (vendored Release v1 client in `vendor/release`) | ~31.9k / ~15.0k | Upstream `pkg/ui` gaps closed (or cleanly bridged), headless scene comparison vs Rust `--snap` / `--tree`, release-protocol fixture suite (32 decision + 9 manifest + 17 semver cases), and side-by-side perf/RSS/idle check before any cutover |
+| **5 (done)** | *(Shipped on native AppKit in `spaceman.macos` instead of `pkg/ui`; see `docs/blood-gaps.md`.)* Originally planned `apps/spaceman-agent` on `pkg/ui` + `ui.app` + `ui.desktop` + `ui.inbox.darwin`; all previously deferred features are now shipped: Settings (7 panes + modals + recorder + in-app update-channel switching), 4-step Setup Tour, Workspace HUD + interactive `swipe_scrub`, Drag Outline, Window Overlay, Ghost Slots, Focus Border and Dim Inactive Displays, Cmd+Tab Desk Switcher (`--symbolic-hotkey-watchdog`), offscreen 2x PNG previews, and updater integration (vendored Release v1 client in `vendor/release`) | ~31.9k / ~15.0k | Native AppKit UI complete across 32 `.m` files, 2,437 macOS tests passed (`--all-reaching`; 0 failed, 0 skipped, 0 refused), Linux parity `120/120` replay (103 byte-identical) and `200/200` CLI (197 byte-identical, 3 allowlisted non-exact), `blood lint` 0 findings, and release-protocol fixture suite |
 
 ## 6. Phase 1A Deferred Oracle Tests (7 total)
 
@@ -203,9 +203,12 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   4 MiB byte-identical and deterministically evicts the oldest apps (by `updated_at`, then
   `bundle_id`) and their `returning` entries when larger, so the next startup never discards the
   whole file.
-- **Deferred Arrange preview fallback:** while the onboarding wizard is deferred,
-  `LoopHost.Live.open_arrange` enqueues `UiAction.FinishSetup` so an existing `paused-after-skip`
-  marker cannot soft-lock resuming automatic tiling from the UI.
+- **Setup Tour `open_setup` and `open_arrange` reuse:** with the four-step Setup Tour shipped
+  (`apps/spaceman-agent/onboarding.blood`, `mac/onboarding.m`, `mac/onboarding_stage.m`),
+  `LoopHost.Live.open_setup` and `LoopHost.Live.open_arrange` open the native tour directly
+  (`OnboardingTour.manual` and `OnboardingTour.resume_arrange`), reusing and bringing forward an
+  already-active first-run or resumed-arrange tour so its startup hold stays intact instead of being
+  replaced by a manual tour.
 - **Hung-app AX short-circuiting and observer recovery:** `apply.m` and `focus.m` short-circuit
   additional AX calls on the same hung app (including `AXEnhancedUserInterface` reads/writes,
   still queueing the restore on `kAXErrorSuccess` or `kAXErrorCannotComplete` so an in-flight
@@ -291,9 +294,6 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
 - **Sleep and screen-lock main-loop pacing:** `AppLoop.can_pace_for_sleep` ignores
   `focus_follows_mouse`, and screen-lock pacing is gated on `is_session_lock_noted()` with a 1 s
   post-wake grace period so awake ticks incur zero extra lock-check IPC.
-- **Deferred onboarding `open_setup` routing:** while the onboarding wizard is deferred,
-  `open_setup` routes untrusted calls through `UiAction.OpenAccessibility` and trusted calls to
-  Settings, while untrusted startup calls `open_settings` matching oracle `src/app.rs`.
 - **HUD inner tile and icon snapping:** HUD inner tile frames and app icons snap to the latest
   layout, presence, and behind-dim state while workspace cells spring, avoiding extra per-tile and
   per-icon CoreGraphics spring state.
@@ -440,9 +440,12 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   `UndoArrangement`, and `sync_scratchpad` (when the Scratchpad Lab is turned off) keep workspace,
   float, or hidden scratchpad ownership whenever a window's `ParkRecord` remains in
   `runtime.parked` after a failed restore or failed `persist_parked`.
-- **In-app `beta` auto-updater:** stamped builds run the Release v1 updater in isolated
-  `--internal-update-{check,stage}` subprocesses pinned unconditionally to their stamped
-  `SpacemanReleaseChannel` without adding or writing `beta` to `config.toml`, enforce
-  `LSMinimumSystemVersion` against the host macOS version before staging completes, and clean up
-  both `.spaceman-update-*` and legacy `.Spaceman-update-*` stale staging directories (failing
-  closed on unreadable or corrupt `updates/retained-recovery`).
+- **In-app auto-updater and channel switching:** stamped builds run the Release v1 updater in
+  isolated `--internal-update-{check,stage}` subprocesses with in-app update-channel switching in
+  Settings > General. `config.toml` and the CLI stay strictly `stable` | `dev` for backward
+  compatibility (never adding or writing `beta` to `config.toml`); `beta`-stamped builds stay on
+  `beta` while `settings.update_channel` is unset and require explicit confirmation for
+  cross-channel switches, while `stable`- and `dev`-stamped builds follow `config.update_channel()`
+  (default `stable`). Staging enforces `LSMinimumSystemVersion` against the host macOS version
+  before completing, and cleans up both `.spaceman-update-*` and legacy `.Spaceman-update-*` stale
+  staging directories (failing closed on unreadable or corrupt `updates/retained-recovery`).
