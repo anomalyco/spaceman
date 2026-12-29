@@ -867,6 +867,9 @@ pub enum WorkerResult {
         result: std.Result<CycleStatus, Error>
         /// Visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays`.
         focus_cues: UiFocusCues
+        /// Per-display HUD workspace rows when `[labs] swipe_scrub` is enabled and not
+        /// mid-drag-preview; `.None` otherwise.
+        scrub_displays: Option<Vec<UiHudEvent.Display>>
     }
     Restored { failed: u64 }
     Inventory { inventory: spaceman.OnboardingPlan.Inventory }
@@ -1016,6 +1019,8 @@ pub enum Action {
     Hotkey { id: u32 }
     /// Event reported by the passive keyboard tap.
     Key { event: spaceman.KeyEvent }
+    /// Interactive finger-tracked workspace scrub event (`[labs] swipe_scrub`, #831).
+    SwipeScrub { event: spaceman.ScrubEvent, point: (i32, i32) }
     /// Explicit headless resume (`spaceman ctl resume`), clearing any post-skip pause marker.
     ResumeAutomatic
     OpenTarget { target: spaceman.DeepLink.Target }

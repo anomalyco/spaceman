@@ -387,8 +387,12 @@ priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.Input
             }
             .Restart => agent_begin_exit(mut agent, .Restart)
             .Terminate => agent_begin_exit(mut agent, .Terminate)
-            .Hotkey { id } => agent_hotkey_delivered(mut agent, id)
+            .Hotkey { id } => {
+                agent_cancel_active_scrub(mut agent)
+                agent_hotkey_delivered(mut agent, id)
+            }
             .Key { event } => agent_key_event(mut agent, event)
+            .SwipeScrub { event, point } => agent_handle_swipe_scrub(mut agent, event, point)
             .Worker { action: worker_action } =>
                 agent_handle_worker_action(mut agent, move worker_action)
         }

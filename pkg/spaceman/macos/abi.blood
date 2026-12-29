@@ -40,6 +40,8 @@ priv const SM_WIRE_HUD_COMMAND: u16 = 10u16
 priv const SM_WIRE_WINDOW_OVERLAY: u16 = 11u16
 priv const SM_WIRE_WINDOWS_AT_POINT: u16 = 13u16
 priv const SM_WIRE_SETTINGS: u16 = 14u16
+priv const SM_WIRE_GHOST_OVERLAY: u16 = 15u16
+priv const SM_WIRE_FOCUS_CUES: u16 = 16u16
 
 // Observation per-app tags.
 priv const SM_APP_OBS_COMPLETE: u8 = 0u8
@@ -143,6 +145,9 @@ priv const SM_PREVIEW_DRAG_OUTLINE: u32 = 4u32
 priv const SM_PREVIEW_GUIDE_LEGACY: u32 = 5u32
 priv const SM_PREVIEW_GUIDE_PROTECTED: u32 = 6u32
 priv const SM_PREVIEW_SETTINGS: u32 = 7u32
+priv const SM_PREVIEW_GHOST_SLOTS: u32 = 8u32
+priv const SM_PREVIEW_FOCUS_BORDER: u32 = 9u32
+priv const SM_PREVIEW_FOCUS_DIM: u32 = 10u32
 
 // Sticky atomic bitmask.
 priv const SM_STICKY_TERMINATE: u32 = 1u32 << 0
@@ -311,6 +316,7 @@ priv const SM_SETTINGS_UPDATE_DOWNLOAD: u8 = 7u8
 priv const SM_SETTINGS_UPDATE_INSTALLING: u8 = 8u8
 priv const SM_SETTINGS_UPDATE_NEEDS_REOPEN: u8 = 9u8
 priv const SM_SETTINGS_UPDATE_FAILED: u8 = 10u8
+priv const SM_SETTINGS_UPDATE_SWITCH: u8 = 11u8
 
 priv const SM_SETTINGS_CHANNEL_NONE: u8 = 0u8
 priv const SM_SETTINGS_CHANNEL_BETA: u8 = 1u8
@@ -373,6 +379,8 @@ priv const SM_SETTINGS_CMD_DISMISS_ERROR: u8 = 35u8
 priv const SM_SETTINGS_CMD_CHECK_UPDATES: u8 = 36u8
 priv const SM_SETTINGS_CMD_INSTALL_UPDATE: u8 = 37u8
 priv const SM_SETTINGS_CMD_DOWNLOAD_UPDATE: u8 = 38u8
+priv const SM_SETTINGS_CMD_SET_UPDATE_CHANNEL: u8 = 39u8
+priv const SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH: u8 = 40u8
 
 // Flat `@repr(C)` structs (all <= 56 bytes, zero implicit padding).
 
@@ -649,6 +657,8 @@ pub extern service MainNative {
         display_id: [u8],
         outline: SmDragOutline,
     ) -> i32 = "spaceman_mac_drag_overlay_apply"
+    priv fn ghost_overlay_apply(payload: [u8]) -> i32 = "spaceman_mac_ghost_overlay_apply"
+    priv fn focus_cues_apply(payload: [u8]) -> i32 = "spaceman_mac_focus_cues_apply"
     priv fn permission_guide_show() = "spaceman_mac_permission_guide_show"
     priv fn permission_guide_close() = "spaceman_mac_permission_guide_close"
     priv fn permission_guide_active() -> u8 = "spaceman_mac_permission_guide_active"

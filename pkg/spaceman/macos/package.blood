@@ -38,6 +38,8 @@ Package {
                 "mac/hud.m",
                 "mac/window_overlay.m",
                 "mac/drag_overlay.m",
+                "mac/ghost_overlay.m",
+                "mac/focus_overlay.m",
                 "mac/permission_guide.m",
                 "mac/settings/theme.m",
                 "mac/settings/controls.m",

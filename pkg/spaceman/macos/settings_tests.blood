@@ -47,6 +47,7 @@ priv fn settings_test_full_snapshot() -> SettingsWindow.Snapshot {
         swipe_threshold: threshold_22
         update_status: .SourceBuild
         update_channel: .Some(.Beta)
+        stamped_channel: .Some(.Beta)
         update_detail: .None
         spacing: spaceman.Spacing {
             inner: 8
@@ -270,6 +271,7 @@ test "settings_encode_open_with_activity_matches_wire_layout" {
     assert wire_read_u8(bytes, mut cursor)? == 22u8
     assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_UPDATE_SOURCE_BUILD
     assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_CHANNEL_BETA
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_CHANNEL_BETA
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     assert wire_read_i32(bytes, mut cursor)? == 8
@@ -429,6 +431,7 @@ test "settings_encode_update_without_activity_omits_tail_and_clears_none_banner"
     assert wire_read_u8(bytes, mut cursor)? == 40u8
     assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_UPDATE_UNAVAILABLE
     assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_CHANNEL_NONE
+    assert wire_read_u8(bytes, mut cursor)? == SM_SETTINGS_CHANNEL_NONE
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     for _ in 0..7 {
@@ -449,7 +452,7 @@ test "settings_encode_update_without_activity_omits_tail_and_clears_none_banner"
     wire_expect_end(bytes, cursor)?
 }
 
-test "settings_decode_action_accepts_all_38_commands" {
+test "settings_decode_action_accepts_all_40_commands" {
     // 1, 3, 4, 5, 6, 12, 13, 14, 25, 32, 33, 34, 35, 36, 37, 38 (empty payload)
     assert settings_decode_action([1u8])? == .Closed
     assert settings_decode_action([3u8])? == .ToggleAutomatic
@@ -468,7 +471,16 @@ test "settings_decode_action_accepts_all_38_commands" {
     assert settings_decode_action([37u8])? == .InstallUpdate
     assert settings_decode_action([38u8])? == .DownloadUpdate
 
-    // 2, 7, 8, 9, 10, 11, 15, 17, 29, 30 (single-byte args)
+    // 40 CONFIRM_UPDATE_SWITCH (str sha256)
+    let offer_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let p40 = settings_test_action_bytes(40u8)
+    wire_write_str(mut p40, offer_sha)
+    assert settings_decode_action(p40)? == .ConfirmUpdateSwitch { sha256: offer_sha }
+
+    // 2, 7, 8, 9, 10, 11, 15, 17, 29, 30, 39 (single-byte args)
+    assert settings_decode_action([39u8, 1u8])? == .SetUpdateChannel { channel: .Beta }
+    assert settings_decode_action([39u8, 2u8])? == .SetUpdateChannel { channel: .Stable }
+    assert settings_decode_action([39u8, 3u8])? == .SetUpdateChannel { channel: .Dev }
     assert settings_decode_action([2u8, 4u8])? == .SelectPane { pane: .Shortcuts }
     assert settings_decode_action([7u8, 1u8])? == .SetPauseOnBuiltin { state: .On }
     assert settings_decode_action([8u8, 2u8])? == .SetHudMode { mode: .Layouts }
@@ -637,11 +649,21 @@ test "settings_decode_action_rejects_malformed_and_out_of_range" {
     assert (try settings_decode_action([])).is_err()
     assert (try settings_decode_action([0u8])).is_err()
     assert (try settings_decode_action([39u8])).is_err()
+    assert (try settings_decode_action([40u8])).is_err()
+    assert (try settings_decode_action([41u8])).is_err()
     // Trailing byte on empty command
     assert (try settings_decode_action([1u8, 0u8])).is_err()
     assert (try settings_decode_action([36u8, 0u8])).is_err()
     assert (try settings_decode_action([37u8, 0u8])).is_err()
     assert (try settings_decode_action([38u8, 0u8])).is_err()
+    assert (try settings_decode_action([40u8, 0u8])).is_err()
+    let p40_tail = settings_test_action_bytes(40u8)
+    wire_write_str(mut p40_tail, "abc")
+    wire_write_u8(mut p40_tail, 0u8)
+    assert (try settings_decode_action(p40_tail)).is_err()
+    assert (try settings_decode_action([39u8, 0u8])).is_err()
+    assert (try settings_decode_action([39u8, 4u8])).is_err()
+    assert (try settings_decode_action([39u8, 2u8, 0u8])).is_err()
     // Truncated
     assert (try settings_decode_action([2u8])).is_err()
     assert (try settings_decode_action([16u8, 0u8, 0u8, 0u8, 0u8])).is_err()
@@ -715,6 +737,7 @@ priv struct SettingsTestUpdateFields {
     priv channel: u8
     priv version: Option<str>
     priv detail: Option<str>
+    priv switch_sha256: Option<str>
 }
 
 priv fn settings_test_read_update_fields(
@@ -738,9 +761,15 @@ priv fn settings_test_read_update_fields(
     }
     let status = wire_read_u8(bytes, mut cursor)?
     let channel = wire_read_u8(bytes, mut cursor)?
+    let _ = wire_read_u8(bytes, mut cursor)? // stamped_channel
     let version = wire_read_optional_str(bytes, mut cursor)?
     let detail = wire_read_optional_str(bytes, mut cursor)?
-    SettingsTestUpdateFields { status, channel, version, detail }
+    let switch_sha256: Option<str> = if status == SM_SETTINGS_UPDATE_SWITCH {
+        wire_read_optional_str(bytes, mut cursor)?
+    } else {
+        .None
+    }
+    SettingsTestUpdateFields { status, channel, version, detail, switch_sha256 }
 }
 
 priv fn settings_test_expect_update(
@@ -805,15 +834,36 @@ test "settings_encode_all_update_statuses_channels_and_detail_normalization" {
         settings_test_encode_update(.Ready { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("ignored")),
         SM_SETTINGS_UPDATE_READY, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0-beta.2"), .None,
     )?
-    // Deferred .Switch encodes as UNAVAILABLE with version and detail cleared.
     settings_test_expect_update(
         settings_test_encode_update(
             .Switch { channel: "stable", version: "0.4.0" },
             .Some(.Beta),
             .Some("ignored"),
         ),
-        SM_SETTINGS_UPDATE_UNAVAILABLE, SM_SETTINGS_CHANNEL_BETA, .None, .None,
+        SM_SETTINGS_UPDATE_SWITCH, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .Some("stable"),
     )?
+    let switch_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let switch_snap = SettingsWindow.Snapshot {
+        swipe_threshold: spaceman.Swipe.Threshold.normal()
+        update_status: .Switch { channel: "stable", version: "0.4.0" }
+        update_channel: .Some(.Stable)
+        stamped_channel: .Some(.Beta)
+        update_switch_sha256: .Some(switch_sha.clone())
+    }
+    let switch_fields = settings_test_read_update_fields(
+        settings_encode(.Update { snapshot: switch_snap }),
+    )?
+    assert switch_fields.switch_sha256 == .Some(switch_sha)
+    let idle_with_sha = SettingsWindow.Snapshot {
+        swipe_threshold: spaceman.Swipe.Threshold.normal()
+        update_status: .Idle
+        update_channel: .Some(.Beta)
+        update_switch_sha256: .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    }
+    let idle_fields = settings_test_read_update_fields(
+        settings_encode(.Update { snapshot: idle_with_sha }),
+    )?
+    assert idle_fields.switch_sha256.is_none()
     settings_test_expect_update(
         settings_test_encode_update(.Download { version: "0.4.0-beta.2" }, .Some(.Beta), .Some("ignored")),
         SM_SETTINGS_UPDATE_DOWNLOAD, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0-beta.2"), .None,

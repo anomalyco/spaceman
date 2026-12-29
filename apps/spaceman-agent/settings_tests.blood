@@ -179,10 +179,10 @@ test "settings_labs_list_and_supported_gate" {
     assert settings_supported_lab("scratchpad") == .Some(.Scratchpad)
     assert settings_supported_lab("focus_follows_mouse") == .Some(.FocusFollowsMouse)
     assert settings_supported_lab("activity") == .Some(.Activity)
-    assert settings_supported_lab("focus_border").is_none()
-    assert settings_supported_lab("dim_inactive_displays").is_none()
+    assert settings_supported_lab("focus_border") == .Some(.FocusBorder)
+    assert settings_supported_lab("dim_inactive_displays") == .Some(.DimInactiveDisplays)
+    assert settings_supported_lab("swipe_scrub") == .Some(.SwipeScrub)
     assert settings_supported_lab("command_tab").is_none()
-    assert settings_supported_lab("swipe_scrub").is_none()
     assert settings_supported_lab("unknown").is_none()
 
     let rows = settings_build_labs(
@@ -194,10 +194,10 @@ test "settings_labs_list_and_supported_gate" {
     assert rows[0].subtitle == "Hold ⌥⇧ over a window to move, float, pin, or swap it"
     assert rows[1].key == "scratchpad" && !rows[1].enabled && rows[1].supported
     assert rows[2].key == "focus_follows_mouse" && rows[2].supported
-    for i in 3..7 {
-        assert !rows[i].supported
-        assert rows[i].group == "Not in this build"
-    }
+    assert rows[3].key == "focus_border" && rows[3].supported && rows[3].group == "Focus"
+    assert rows[4].key == "dim_inactive_displays" && rows[4].supported && rows[4].group == "Focus"
+    assert rows[5].key == "swipe_scrub" && rows[5].supported && rows[5].group == "Switching"
+    assert rows[6].key == "command_tab" && !rows[6].supported && rows[6].group == "Not in this build"
     for row in rows {
         let parsed = spaceman.LabFeature.parse(row.key)
         assert parsed.is_some()
@@ -842,8 +842,8 @@ test "settings_update_detail_extraction_and_banner_independence" {
     assert settings_update_detail(.Failed, .Some(failed_msg.clone()), .None) == .Some(failed_msg.clone())
 }
 
-test "settings_preview_scenes_all_35_resolve" {
-    assert PREVIEW_SCENE_NAMES.len() == 35u64
+test "settings_preview_scenes_all_38_resolve" {
+    assert PREVIEW_SCENE_NAMES.len() == 38u64
     for name in PREVIEW_SCENE_NAMES {
         let spec = build_preview_spec(name)
         assert spec.is_some()

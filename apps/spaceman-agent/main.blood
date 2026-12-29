@@ -20,7 +20,7 @@ priv enum LaunchMode {
     Version
     Preview { options: PreviewOptions }
     InternalUpdateCheck { options: Updater.CheckOptions }
-    InternalUpdateStage
+    InternalUpdateStage { options: Updater.StageOptions }
     Run { urls: Vec<str> }
     Invalid { message: str }
 }
@@ -59,10 +59,10 @@ priv fn parse_launch_args(args: [std.bytes.Bytes]) -> LaunchMode {
             }
         }
         if decoded[0u64] == "--internal-update-stage" {
-            if decoded.len() != 1u64 {
-                return .Invalid { message: "--internal-update-stage accepts no arguments" }
+            return match parse_internal_stage_args(decoded.view_of()) {
+                .Ok(options) => .InternalUpdateStage { options: move options }
+                .Err(message) => .Invalid { message }
             }
-            return .InternalUpdateStage
         }
     }
 
@@ -810,6 +810,7 @@ priv fn run_agent_with_log(
             mode: .Off
             fingers: spaceman.Fingers.default()
             threshold: spaceman.Swipe.Threshold.default()
+            scrub_mode: false
         }) {
             .Ok(()) | .Err(_) => {}
         }
@@ -1029,7 +1030,7 @@ pub fn main() -> u8 needs {
                 run_internal_update_check(options)
             }
         }
-        .InternalUpdateStage => {
+        .InternalUpdateStage { options } => {
             provide {
                 std.sys.SystemFs,
                 std.sys.SystemStdio,
@@ -1040,7 +1041,7 @@ pub fn main() -> u8 needs {
                 spaceman.macos.WorkerNative,
                 spaceman.macos.Host.Live,
             } {
-                run_internal_update_stage()
+                run_internal_update_stage(options)
             }
         }
         .Invalid { message } => {

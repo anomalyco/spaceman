@@ -438,3 +438,114 @@ test "StatusItem row key equivalents gate numbers on section binding and keep na
     assert StatusItem.row_key_equivalent(sec_one, .Unbound) == ""
     assert StatusItem.row_key_equivalent(named, .Unbound) == "d"
 }
+
+test "ghost overlay and focus cues SMW1 encoders preserve fields and enforce caps" {
+    let no_displays: Vec<spaceman.runtime.UiGhostDisplay> = []
+    let empty_ghost = present_encode_ghost_overlay(no_displays.view_of(), .Full)
+    let egc = wire_cursor_new()
+    assert (try wire_read_header(empty_ghost, mut egc, SM_WIRE_GHOST_OVERLAY)) is .Ok(())
+    assert (try wire_read_u8(empty_ghost, mut egc)) == .Ok(0u8)
+    assert (try wire_read_u8(empty_ghost, mut egc)) == .Ok(0u8)
+    assert (try wire_expect_end(empty_ghost, egc)) is .Ok(())
+
+    let many_slots: Vec<spaceman.runtime.UiGhostSlot> = []
+    for i in 0u64..40u64 {
+        many_slots.push(spaceman.runtime.UiGhostSlot {
+            key: 100u64 + i
+            bundle_id: "com.apple.Safari"
+            frame: spaceman.Rect { x: 16, y: 40, width: 600, height: 640 }
+            single: i == 0u64
+        })
+    }
+    let many_displays: Vec<spaceman.runtime.UiGhostDisplay> = []
+    for d in 0u64..10u64 {
+        many_displays.push(spaceman.runtime.UiGhostDisplay {
+            display_id: "display-$d"
+            screen: spaceman.Rect { x: 0, y: 0, width: 1280, height: 720 }
+            workspace: if d == 0u64 { .Some(spaceman.WorkspaceId.one()) } else { .None }
+            slots: if d == 0u64 { many_slots.clone() } else { [] }
+        })
+    }
+    let ghost_bytes = present_encode_ghost_overlay(many_displays.view_of(), .Reduced)
+    let gc = wire_cursor_new()
+    assert (try wire_read_header(ghost_bytes, mut gc, SM_WIRE_GHOST_OVERLAY)) is .Ok(())
+    assert (try wire_read_u8(ghost_bytes, mut gc)) == .Ok(1u8)
+    assert (try wire_read_u8(ghost_bytes, mut gc)) == .Ok(8u8)
+    assert (try wire_read_str(ghost_bytes, mut gc)) == .Ok("display-0")
+    assert (try wire_read_rect(ghost_bytes, mut gc))
+        == .Ok(spaceman.Rect { x: 0, y: 0, width: 1280, height: 720 })
+    assert (try wire_read_u8(ghost_bytes, mut gc)) == .Ok(spaceman.WorkspaceId.one().unique_key())
+    assert (try wire_read_u8(ghost_bytes, mut gc)) == .Ok(32u8)
+    for i in 0u64..32u64 {
+        assert (try wire_read_u64(ghost_bytes, mut gc)) == .Ok(100u64 + i)
+        assert (try wire_read_str(ghost_bytes, mut gc)) == .Ok("com.apple.Safari")
+        assert (try wire_read_rect(ghost_bytes, mut gc))
+            == .Ok(spaceman.Rect { x: 16, y: 40, width: 600, height: 640 })
+        assert (try wire_read_u8(ghost_bytes, mut gc)) == .Ok(if i == 0u64 { 1u8 } else { 0u8 })
+    }
+    for d in 1u64..8u64 {
+        assert (try wire_read_str(ghost_bytes, mut gc)) == .Ok("display-$d")
+        assert (try wire_read_rect(ghost_bytes, mut gc))
+            == .Ok(spaceman.Rect { x: 0, y: 0, width: 1280, height: 720 })
+        assert (try wire_read_u8(ghost_bytes, mut gc)) == .Ok(0u8)
+        assert (try wire_read_u8(ghost_bytes, mut gc)) == .Ok(0u8)
+    }
+    assert (try wire_expect_end(ghost_bytes, gc)) is .Ok(())
+
+    let empty_focus = present_encode_focus_cues(spaceman.runtime.UiFocusCues.default(), .Full)
+    let efc = wire_cursor_new()
+    assert (try wire_read_header(empty_focus, mut efc, SM_WIRE_FOCUS_CUES)) is .Ok(())
+    assert (try wire_read_u8(empty_focus, mut efc)) == .Ok(0u8)
+    assert (try wire_read_u8(empty_focus, mut efc)) == .Ok(0u8)
+    assert (try wire_read_u8(empty_focus, mut efc)) == .Ok(0u8)
+    assert (try wire_expect_end(empty_focus, efc)) is .Ok(())
+
+    let dimmed: Vec<str> = []
+    for i in 0u64..11u64 {
+        dimmed.push("dim-$i")
+    }
+    let cues = spaceman.runtime.UiFocusCues {
+        border: .Some(spaceman.runtime.UiFocusBorder {
+            display_id: "main-uuid"
+            screen: spaceman.Rect { x: -1440, y: 0, width: 1440, height: 900 }
+            frame: spaceman.Rect { x: -1424, y: 40, width: 700, height: 844 }
+        })
+        dimmed_displays: move dimmed
+    }
+    let focus_bytes = present_encode_focus_cues(cues, .Reduced)
+    let fc = wire_cursor_new()
+    assert (try wire_read_header(focus_bytes, mut fc, SM_WIRE_FOCUS_CUES)) is .Ok(())
+    assert (try wire_read_u8(focus_bytes, mut fc)) == .Ok(1u8)
+    assert (try wire_read_u8(focus_bytes, mut fc)) == .Ok(1u8)
+    assert (try wire_read_str(focus_bytes, mut fc)) == .Ok("main-uuid")
+    assert (try wire_read_rect(focus_bytes, mut fc))
+        == .Ok(spaceman.Rect { x: -1440, y: 0, width: 1440, height: 900 })
+    assert (try wire_read_rect(focus_bytes, mut fc))
+        == .Ok(spaceman.Rect { x: -1424, y: 40, width: 700, height: 844 })
+    assert (try wire_read_u8(focus_bytes, mut fc)) == .Ok(8u8)
+    for i in 0u64..8u64 {
+        assert (try wire_read_str(focus_bytes, mut fc)) == .Ok("dim-$i")
+    }
+    assert (try wire_expect_end(focus_bytes, fc)) is .Ok(())
+
+    let (ghost_id, ghost_preview) = present_encode_preview(.GhostSlots {
+        displays: []
+        motion: .Full
+    })
+    assert ghost_id == SM_PREVIEW_GHOST_SLOTS
+    assert ghost_preview == empty_ghost
+
+    let (border_id, border_preview) = present_encode_preview(.FocusBorder {
+        cues: spaceman.runtime.UiFocusCues.default()
+        motion: .Full
+    })
+    assert border_id == SM_PREVIEW_FOCUS_BORDER
+    assert border_preview == empty_focus
+
+    let (dim_id, dim_preview) = present_encode_preview(.FocusDim {
+        cues: spaceman.runtime.UiFocusCues.default()
+        motion: .Full
+    })
+    assert dim_id == SM_PREVIEW_FOCUS_DIM
+    assert dim_preview == empty_focus
+}

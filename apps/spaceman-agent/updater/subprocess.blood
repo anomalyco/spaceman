@@ -84,8 +84,21 @@ priv fn validate_common_update_paths(
 @derive(Eq, Show)
 priv enum PlistRead {
     Value { text: str }
-    MissingOrWrongType
+    Missing
+    WrongType
     Transient { message: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChannelStampPolicy {
+    Required
+    AllowAbsentLegacy
+}
+
+@derive(Copy, Eq, Show)
+priv enum BundleVersionPolicy {
+    Exact
+    AllowLegacyUnstampedDev
 }
 
 priv enum PlistCheck {
@@ -124,10 +137,10 @@ priv fn read_plist_string(plist_path: str, key: str) -> PlistRead needs { std.sy
     match output.status {
         .Code { code: 0 } => .Value { text: output.stdout }
         .Code { code: 1 } => {
-            if output.stderr.contains("No value at that key path")
-                || output.stderr.contains("expected to be string")
-            {
-                .MissingOrWrongType
+            if output.stderr.contains("No value at that key path") {
+                .Missing
+            } else if output.stderr.contains("expected to be string") {
+                .WrongType
             } else {
                 .Transient { message: "plutil failed reading $key" }
             }
@@ -143,7 +156,7 @@ priv fn verify_minimum_os_version(
 ) -> PlistCheck needs { std.sys.Process } {
     let raw = match read_plist_string(plist_path, "LSMinimumSystemVersion") {
         .Value { text } => text
-        .MissingOrWrongType => return .Rejected { message: "Invalid LSMinimumSystemVersion in update" }
+        .Missing | .WrongType => return .Rejected { message: "Invalid LSMinimumSystemVersion in update" }
         .Transient { message } => return .Transient { message }
     }
     let .Some(minimum) = parse_os_version(raw) else {
@@ -156,14 +169,27 @@ priv fn verify_minimum_os_version(
 }
 
 /// Checks `SpacemanReleaseChannel` in the already-`codesign`-verified staged `Info.plist`.
+/// `beta` targets always require an explicit `"beta"` string. During a confirmed switch to
+/// `stable` or `dev` (`AllowAbsentLegacy`), an absent key is accepted because Rust release
+/// bundles (such as `0.3.11`) stamp `SPACEMAN_RELEASE_CHANNEL` at compile time rather than in
+/// `Info.plist`. Empty, wrong-type, or mismatched values are always rejected.
 priv fn verify_release_channel(
     plist_path: str,
     expected: str,
+    policy: ChannelStampPolicy,
 ) -> PlistCheck needs { std.sys.Process } {
     let raw = match read_plist_string(plist_path, UPDATER_RELEASE_CHANNEL_KEY) {
         .Value { text } => text
-        .MissingOrWrongType => return .Rejected {
-            message: "staged update is missing SpacemanReleaseChannel"
+        .Missing => {
+            if (policy is .AllowAbsentLegacy) && (expected == "stable" || expected == "dev") {
+                return .Ok
+            }
+            return .Rejected {
+                message: "staged update is missing SpacemanReleaseChannel"
+            }
+        }
+        .WrongType => return .Rejected {
+            message: "staged update has invalid SpacemanReleaseChannel"
         }
         .Transient { message } => return .Transient { message }
     }
@@ -174,6 +200,41 @@ priv fn verify_release_channel(
         return .Rejected { message: "staged update channel does not match $expected" }
     }
     .Ok
+}
+
+/// Checks `CFBundleShortVersionString` in the already-`codesign`-verified staged `Info.plist`.
+/// Every `beta`, `stable`, same-channel, and stamped `dev` build must match `expected_version`
+/// exactly. Only a confirmed cross-channel switch to `dev` (`AllowLegacyUnstampedDev`) accepts a
+/// plain `major.minor.patch` bundle version for a `0.0.0-dev-<digits>` manifest when
+/// `SpacemanReleaseChannel` is confirmed absent.
+priv fn verify_bundle_version(
+    plist_path: str,
+    expected_version: str,
+    policy: BundleVersionPolicy,
+) -> PlistCheck needs { std.sys.Process } {
+    let raw = match read_plist_string(plist_path, UPDATER_SHORT_VERSION_KEY) {
+        .Value { text } => text
+        .Missing | .WrongType => return .Rejected {
+            message: "staged update has invalid CFBundleShortVersionString"
+        }
+        .Transient { message } => return .Transient { message }
+    }
+    if raw == expected_version && release.is_version(raw) {
+        return .Ok
+    }
+    if (policy is .AllowLegacyUnstampedDev)
+        && is_legacy_dev_manifest_version(expected_version)
+        && is_plain_semver(raw)
+    {
+        return match read_plist_string(plist_path, UPDATER_RELEASE_CHANNEL_KEY) {
+            .Missing => .Ok
+            .Transient { message } => .Transient { message }
+            .Value | .WrongType => .Rejected {
+                message: "staged update version does not match $expected_version"
+            }
+        }
+    }
+    .Rejected { message: "staged update version does not match $expected_version" }
 }
 
 priv fn read_stage_command() -> str needs { std.sys.Stdio } {
@@ -211,6 +272,7 @@ priv fn read_stage_command() -> str needs { std.sys.Stdio } {
 
 priv fn build_release_install(
     config: release.Config,
+    home_channel: str,
     updates_dir: str,
     exe_path: str,
 ) -> std.Result<release.Install, str> needs { std.sys.Fs, std.sys.Random } {
@@ -225,8 +287,55 @@ priv fn build_release_install(
         distribution: UPDATER_DISTRIBUTION
         rollout_bucket: bucket
         sha256: receipt_sha
-        channel: .Some(config.channel.clone())
+        channel: .Some(home_channel.clone())
     })
+}
+
+priv fn is_confirmed_switch_sha(confirmed_sha256: Option<str>, target_sha256: str) -> bool {
+    match confirmed_sha256 {
+        .Some(expected) => release.is_sha256(expected) && expected == target_sha256
+        .None => false
+    }
+}
+
+/// Binds a helper's requested `--channel` and `--confirm-sha256` to the channel resolved from the
+/// user's `config.toml` and the running bundle's home stamp (`init.initial_channel`).
+///
+/// Same-UID boundary: this blocks stale or mismatched invocations from the parent or stray CLI
+/// calls, not another process running as the same UID (which can already modify `config.toml`).
+priv fn resolve_helper_target_channel(
+    stamped: Updater.Channel,
+    configured: Option<Updater.Channel>,
+    requested: Option<Updater.Channel>,
+    confirmed_sha256: Option<str>,
+) -> std.Result<Updater.Channel, str> {
+    let target = match requested {
+        .Some(channel) => {
+            let .Some(expected) = configured else {
+                return .Err("could not resolve configured update channel")
+            }
+            if channel != expected {
+                return .Err("requested update channel does not match configured channel")
+            }
+            channel
+        }
+        .None => stamped
+    }
+    if !stamped.allows_target(target) {
+        return .Err("beta channel is only available on beta builds")
+    }
+    if confirmed_sha256 is .Some(sha) {
+        if !release.is_sha256(sha) {
+            return .Err("invalid confirmed switch SHA-256")
+        }
+        if target == stamped {
+            return .Err("channel switch confirmation is only valid for cross-channel updates")
+        }
+        if configured != .Some(target) {
+            return .Err("requested update channel does not match configured channel")
+        }
+    }
+    .Ok(target)
 }
 
 /// Independently resolves the running binary's own paths and updater eligibility (read-only).
@@ -267,13 +376,35 @@ priv fn run_internal_update_check(
             return 1u8
         }
     }
-    let .Enabled { method, channel } = init.eligibility else {
+    run_internal_update_check_for(move init, options)
+}
+
+/// Validates `--internal-update-check` options against a resolved `Updater.Init` and runs the check.
+priv fn run_internal_update_check_for(
+    move init: Updater.Init,
+    options: Updater.CheckOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let .Enabled { method, channel: stamped_channel } = init.eligibility else {
         let _ = emit_updater_event(.Error { message: "updates are disabled for this build" })
         return 1u8
     }
-    let config = updater_config(channel, init.version)
+    let target_channel = match resolve_helper_target_channel(
+        stamped_channel,
+        init.initial_channel,
+        options.target_channel,
+        options.confirmed_sha256,
+    ) {
+        .Ok(target) => target
+        .Err(message) => {
+            let _ = emit_updater_event(.Error { message })
+            return 1u8
+        }
+    }
+    let config = updater_config(target_channel, init.version)
     let args = Updater.CheckArgs {
         method
+        home_channel: .Some(stamped_channel)
+        confirmed_sha256: options.confirmed_sha256.clone()
         bundle_path: init.bundle_path
         exe_path: init.exe_path
         updates_dir: init.updates_dir
@@ -292,6 +423,10 @@ priv fn run_internal_update_check_with(
         let _ = emit_updater_event(.Error { message: msg })
         return 0u8
     }
+    if args.confirmed_sha256 is .Some(sha) && !release.is_sha256(sha) {
+        let _ = emit_updater_event(.Error { message: "invalid confirmed switch SHA-256" })
+        return 0u8
+    }
     if ensure_updates_dir(args.updates_dir) is .Err(msg) {
         let _ = emit_updater_event(.Error { message: msg })
         return 0u8
@@ -302,7 +437,17 @@ priv fn run_internal_update_check_with(
         }
         cleanup_stale_fetches(args.updates_dir)
     }
-    let install = match build_release_install(config, args.updates_dir, args.exe_path) {
+    let home_channel = match args.home_channel {
+        .Some(channel) => channel.to_str()
+        .None => config.channel.clone()
+    }
+    if args.confirmed_sha256.is_some() && home_channel == config.channel {
+        let _ = emit_updater_event(.Error {
+            message: "channel switch confirmation is only valid for cross-channel updates"
+        })
+        return 0u8
+    }
+    let install = match build_release_install(config, home_channel, args.updates_dir, args.exe_path) {
         .Ok(built) => built
         .Err(msg) => {
             let _ = emit_updater_event(.Error { message: msg })
@@ -322,11 +467,17 @@ priv fn run_internal_update_check_with(
             message: "the update manifest was rejected: $reason"
         }
         .Install { reason, download } => {
-            if reason is .Switch {
-                .Error { message: "unexpected channel switch for pinned release channel" }
+            let version = download.version()
+            let sha256 = download.target().sha256
+            if (args.method is .Direct)
+                && (reason is .Switch)
+                && !is_confirmed_switch_sha(args.confirmed_sha256, sha256)
+            {
+                match Updater.Channel.parse(download.channel()) {
+                    .Some(channel) => .Switch { channel, version, sha256 }
+                    .None => .Error { message: "the update manifest named an unknown channel" }
+                }
             } else {
-                let version = download.version()
-                let sha256 = download.target().sha256
                 match try download.url(config) {
                     .Ok(url) => .Available { version, sha256, url }
                     .Err(fault) => .Error { message: fault.message() }
@@ -339,7 +490,9 @@ priv fn run_internal_update_check_with(
 }
 
 /// Production entry point for `--internal-update-stage`, bound to the running binary's own probe.
-priv fn run_internal_update_stage() -> u8 needs {
+priv fn run_internal_update_stage(
+    options: Updater.StageOptions,
+) -> u8 needs {
     spaceman.macos.Host,
     std.sys.Env,
     std.sys.Fs,
@@ -356,14 +509,36 @@ priv fn run_internal_update_stage() -> u8 needs {
             return 1u8
         }
     }
-    let .Enabled { method: .Direct, channel } = init.eligibility else {
+    run_internal_update_stage_for(move init, options)
+}
+
+/// Validates `--internal-update-stage` options against a resolved `Updater.Init` and runs staging.
+priv fn run_internal_update_stage_for(
+    move init: Updater.Init,
+    options: Updater.StageOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio, release.Darwin } {
+    let .Enabled { method: .Direct, channel: stamped_channel } = init.eligibility else {
         let _ = emit_updater_event(.Error {
             message: "in-place updates are disabled for this build"
         })
         return 1u8
     }
-    let config = updater_config(channel, init.version)
+    let target_channel = match resolve_helper_target_channel(
+        stamped_channel,
+        init.initial_channel,
+        options.target_channel,
+        options.confirmed_sha256,
+    ) {
+        .Ok(target) => target
+        .Err(message) => {
+            let _ = emit_updater_event(.Error { message })
+            return 1u8
+        }
+    }
+    let config = updater_config(target_channel, init.version)
     let args = Updater.StageArgs {
+        home_channel: .Some(stamped_channel)
+        confirmed_sha256: options.confirmed_sha256.clone()
         bundle_path: init.bundle_path
         exe_path: init.exe_path
         updates_dir: init.updates_dir
@@ -382,6 +557,10 @@ priv fn run_internal_update_stage_with(
         let _ = emit_updater_event(.Error { message: msg })
         return 1u8
     }
+    if args.confirmed_sha256 is .Some(sha) && !release.is_sha256(sha) {
+        let _ = emit_updater_event(.Error { message: "invalid confirmed switch SHA-256" })
+        return 1u8
+    }
     let .Some(host_os) = parse_os_version(args.host_os_version) else {
         let _ = emit_updater_event(.Error { message: "invalid host macOS version" })
         return 1u8
@@ -390,7 +569,17 @@ priv fn run_internal_update_stage_with(
         let _ = emit_updater_event(.Error { message: msg })
         return 1u8
     }
-    let install = match build_release_install(config, args.updates_dir, args.exe_path) {
+    let home_channel = match args.home_channel {
+        .Some(channel) => channel.to_str()
+        .None => config.channel.clone()
+    }
+    if args.confirmed_sha256.is_some() && home_channel == config.channel {
+        let _ = emit_updater_event(.Error {
+            message: "channel switch confirmation is only valid for cross-channel updates"
+        })
+        return 1u8
+    }
+    let install = match build_release_install(config, home_channel, args.updates_dir, args.exe_path) {
         .Ok(built) => built
         .Err(msg) => {
             let _ = emit_updater_event(.Error { message: msg })
@@ -404,7 +593,7 @@ priv fn run_internal_update_stage_with(
             return 1u8
         }
     }
-    let download = match move decision {
+    let (download, is_confirmed_switch) = match move decision {
         .None | .Notify => {
             let _ = emit_updater_event(.UpToDate)
             return 0u8
@@ -417,12 +606,17 @@ priv fn run_internal_update_stage_with(
         }
         .Install { reason, download } => {
             if reason is .Switch {
-                let _ = emit_updater_event(.Error {
-                    message: "unexpected channel switch for pinned release channel"
-                })
-                return 1u8
+                let target_sha = download.target().sha256
+                if !is_confirmed_switch_sha(args.confirmed_sha256, target_sha) {
+                    let _ = emit_updater_event(.Error {
+                        message: "channel switch is not confirmed for this release"
+                    })
+                    return 1u8
+                }
+                (move download, true)
+            } else {
+                (move download, false)
             }
-            download
         }
     }
     if read_retained_recovery(args.updates_dir) is .Err(msg) {
@@ -450,8 +644,25 @@ priv fn run_internal_update_stage_with(
     let version = stage.version()
     let sha256 = stage.sha256()
     let plist_path = "$stage_dir/$UPDATER_BUNDLE_NAME/Contents/Info.plist"
+    let is_cross_channel = is_confirmed_switch && config.channel != home_channel
+    let stamp_policy: ChannelStampPolicy =
+        if is_cross_channel && (config.channel == "stable" || config.channel == "dev") {
+            .AllowAbsentLegacy
+        } else {
+            .Required
+        }
+    let version_policy: BundleVersionPolicy =
+        if is_cross_channel && config.channel == "dev" {
+            .AllowLegacyUnstampedDev
+        } else {
+            .Exact
+        }
     let plist_check: PlistCheck = match verify_minimum_os_version(plist_path, host_os) {
-        .Ok => verify_release_channel(plist_path, config.channel)
+        .Ok => match verify_release_channel(plist_path, config.channel, stamp_policy) {
+            .Ok => verify_bundle_version(plist_path, version, version_policy)
+            .Rejected { message } => .Rejected { message }
+            .Transient { message } => .Transient { message }
+        }
         .Rejected { message } => .Rejected { message }
         .Transient { message } => .Transient { message }
     }

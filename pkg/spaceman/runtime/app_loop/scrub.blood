@@ -1,0 +1,300 @@
+/// Main-thread interactive workspace scrub session (`[labs] swipe_scrub`, #831).
+///
+/// While fingers move across the trackpad, this module updates the Workspace HUD directly from the
+/// cached per-display HUD rows without touching the worker, Accessibility, or window focus. On
+/// release, it queues at most one `WorkerAction.SelectWorkspace` straight to the highlighted
+/// workspace. Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+/// Maximum visual rubber-band overshoot past the first or last workspace (in cell steps).
+pub const SCRUB_MAX_OVERSHOOT: f32 = 0.28
+
+/// Safety net: if macOS drops the final lift event and nothing else arrives, auto-cancel an open
+/// HUD scrub after this long so the HUD can never stay wedged open.
+priv const SCRUB_IDLE_TIMEOUT_SECS: u64 = 4
+
+priv struct ActiveScrub {
+    priv display_id: str
+    priv row: UiHudEvent.Display
+    priv start_index: u64
+    priv start_workspace: spaceman.WorkspaceId
+    priv last_event_at: std.time.Instant
+}
+
+/// Maps continuous `progress` (in workspace steps) and discrete `target_offset` from `start_index`
+/// within `len` workspaces into:
+/// - `position`: continuous index in `[-SCRUB_MAX_OVERSHOOT, (len - 1) + SCRUB_MAX_OVERSHOOT]`
+///   with C1-smooth asymptotic rubber-banding past both ends.
+/// - `selected_index`: clamped discrete workspace index in `0..len`.
+priv fn scrub_position(
+    start_index: u64,
+    len: u64,
+    progress: f32,
+    target_offset: i64,
+) -> (f32, u64) {
+    let max_index = std.u64.saturating_sub(len, 1)
+    let max_f: f32 = max_index.to_f64().to_f32()
+    let raw: f32 = start_index.to_f64().to_f32() + progress
+    let position: f32 = if raw < 0.0 {
+        let over: f32 = -raw
+        -(SCRUB_MAX_OVERSHOOT * over / (over + SCRUB_MAX_OVERSHOOT))
+    } else if raw > max_f {
+        let over: f32 = raw - max_f
+        max_f + (SCRUB_MAX_OVERSHOOT * over / (over + SCRUB_MAX_OVERSHOOT))
+    } else {
+        raw
+    }
+    let shifted = std.i64.saturating_add(start_index.to_i64(), target_offset)
+    let selected_index = std.num.clamp(shifted, 0, max_index.to_i64()).to_u64()
+    (position, selected_index)
+}
+
+priv fn active_scrub_begin(
+    display: UiHudEvent.Display,
+    last_commit: Option<(str, spaceman.WorkspaceId)>,
+    now: std.time.Instant,
+) -> Option<ActiveScrub> {
+    if display.workspaces.is_empty() {
+        return .None
+    }
+    let pending_visible: Option<spaceman.WorkspaceId> = match last_commit {
+        .Some((id, workspace)) if id == display.id => {
+            for entry in display.workspaces {
+                if entry.workspace == workspace {
+                    break .Some(workspace)
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let effective_visible: Option<spaceman.WorkspaceId> = match pending_visible {
+        .Some(workspace) => .Some(workspace)
+        .None => display.visible
+    }
+    let start_index: u64 = match effective_visible {
+        .Some(visible) => {
+            match (display.workspaces.find_index { entry => entry.workspace == visible }) {
+                .Some(index) => index
+                .None => 0
+            }
+        }
+        .None => 0
+    }
+    let start_workspace = display.workspaces[start_index].workspace
+    let row = display.clone()
+    row.from = .None
+    if pending_visible is .Some(workspace) {
+        row.visible = .Some(workspace)
+    }
+    .Some(ActiveScrub {
+        display_id: display.id.clone()
+        row: move row
+        start_index
+        start_workspace
+        last_event_at: now
+    })
+}
+
+priv fn active_scrub_update(
+    mut scrub: ActiveScrub,
+    progress: f32,
+    target_offset: i64,
+    now: std.time.Instant,
+) -> UiHudScrub {
+    scrub.last_event_at = now
+    let (position, selected_index) = scrub_position(
+        scrub.start_index,
+        scrub.row.workspaces.len(),
+        progress,
+        target_offset,
+    )
+    let selected = scrub.row.workspaces[selected_index].workspace
+    .Active {
+        row: scrub.row.clone()
+        position
+        selected
+    }
+}
+
+priv fn active_scrub_commit(
+    move scrub: ActiveScrub,
+    steps: i64,
+) -> (UiHudScrub, Option<(str, spaceman.WorkspaceId)>) {
+    let max_index = std.u64.saturating_sub(scrub.row.workspaces.len(), 1)
+    let shifted = std.i64.saturating_add(scrub.start_index.to_i64(), steps)
+    let target_index = std.num.clamp(shifted, 0, max_index.to_i64()).to_u64()
+    let target = scrub.row.workspaces[target_index].workspace
+    let start_workspace = scrub.start_workspace
+    let display_id = move scrub.display_id
+    if target != start_workspace {
+        let hud_display_id = display_id.clone()
+        (
+            .Commit { display_id: move hud_display_id, target },
+            .Some((move display_id, target)),
+        )
+    } else {
+        (.Cancel { display_id: move display_id }, .None)
+    }
+}
+
+priv fn scrub_settle_commit(
+    mut last_commit: Option<(str, spaceman.WorkspaceId)>,
+    pending_inputs: InputQueue,
+) {
+    let settled = match last_commit {
+        .Some((_, target)) => !input_queue_has_select_workspace(pending_inputs, target)
+        .None => false
+    }
+    if settled {
+        last_commit = .None
+    }
+}
+
+/// Caches fresh per-display HUD workspace rows while `swipe_scrub` is enabled, returning `true`
+/// when a snapshot was stored. Clears any cached rows when the Lab is off so an in-flight worker
+/// result can never repopulate stale state after disabling.
+priv fn agent_sync_scrub_displays(
+    mut agent: AppLoop,
+    move displays: Option<Vec<UiHudEvent.Display>>,
+) -> bool {
+    if !agent.swipe_scrub {
+        agent.scrub_displays = .None
+        return false
+    }
+    let .Some(rows) = move displays else {
+        return false
+    }
+    agent.scrub_displays = .Some(move rows)
+    true
+}
+
+priv fn agent_handle_swipe_scrub(
+    mut agent: AppLoop,
+    event: spaceman.ScrubEvent,
+    point: (i32, i32),
+) needs { LoopHost } {
+    if !agent.automatic || !agent.trackpad_swipe || !agent.swipe_scrub {
+        match event {
+            .Commit | .Cancel => {
+                agent.scrub_spent_at = .None
+                let _ = agent_close_active_scrub(mut agent)
+            }
+            .Update => agent_cancel_active_scrub(mut agent)
+        }
+        return
+    }
+    match event {
+        .Update { progress, target_offset } => {
+            if agent.scrub_spent_at is .Some(spent_at) {
+                let now = LoopHost.now()
+                if !spaceman.duration_ge(
+                    spaceman.elapsed_since(spent_at, now),
+                    spaceman.duration_from_secs(SCRUB_IDLE_TIMEOUT_SECS),
+                ) {
+                    agent.scrub_spent_at = .Some(now)
+                    return
+                }
+                agent.scrub_spent_at = .None
+            }
+            if agent.active_scrub.is_none() {
+                let pointer = SwipePointerState {
+                    mouse_down: LoopHost.mouse_down()
+                    mouse_was_down: agent.mouse_was_down
+                    gesture_active: gesture_tracker_is_active(agent.gesture_tracker)
+                }
+                if should_ignore_swipe(pointer) {
+                    return
+                }
+                let .Ok(outputs) = try LoopHost.outputs() else {
+                    return
+                }
+                let display_id = outputs.display_for_point(point).id.clone()
+                let started: Option<ActiveScrub> = match agent.scrub_displays {
+                    .Some(rows) => {
+                        match (rows.find_index { row => row.id == display_id }) {
+                            .Some(index) => active_scrub_begin(
+                                rows[index],
+                                agent.last_scrub_commit,
+                                LoopHost.now(),
+                            )
+                            .None => .None
+                        }
+                    }
+                    .None => .None
+                }
+                agent.active_scrub = move started
+            }
+            let .Some(scrub) = agent.active_scrub.take() else {
+                return
+            }
+            let hud = active_scrub_update(mut scrub, progress, target_offset, LoopHost.now())
+            agent.active_scrub = .Some(move scrub)
+            LoopHost.publish_hud_scrub(move hud)
+        }
+        .Commit { steps } => {
+            agent.scrub_spent_at = .None
+            let .Some(scrub) = agent.active_scrub.take() else {
+                return
+            }
+            let (hud, committed) = active_scrub_commit(move scrub, steps)
+            LoopHost.publish_hud_scrub(move hud)
+            if move committed is .Some((display_id, target)) {
+                let admitted = agent_admit_worker_input(
+                    mut agent,
+                    .Action { action: .SelectWorkspace { workspace: target } },
+                )
+                if admitted.is_ok() {
+                    agent.last_scrub_commit = .Some((move display_id, target))
+                }
+            }
+        }
+        .Cancel => {
+            agent.scrub_spent_at = .None
+            let _ = agent_close_active_scrub(mut agent)
+        }
+    }
+}
+
+priv fn agent_clear_settled_scrub_commit(mut agent: AppLoop) {
+    scrub_settle_commit(mut agent.last_scrub_commit, agent.pending_inputs)
+}
+
+priv fn agent_close_active_scrub(mut agent: AppLoop) -> bool needs { LoopHost } {
+    agent.last_scrub_commit = .None
+    if agent.active_scrub.take() is .Some(scrub) {
+        let display_id = move scrub.display_id
+        LoopHost.publish_hud_scrub(.Cancel { display_id: move display_id })
+        return true
+    }
+    false
+}
+
+/// Externally cancels an active scrub (hotkey, workspace-changing action, pause, disconnect, or
+/// disable) and marks the gesture spent so trailing `.Update` frames before lift cannot reopen it.
+priv fn agent_cancel_active_scrub(mut agent: AppLoop) needs { LoopHost } {
+    if agent_close_active_scrub(mut agent) {
+        agent.scrub_spent_at = .Some(LoopHost.now())
+    }
+}
+
+priv fn agent_tick_scrub(mut agent: AppLoop) needs { LoopHost } {
+    let now = LoopHost.now()
+    let timeout = spaceman.duration_from_secs(SCRUB_IDLE_TIMEOUT_SECS)
+    let expired = match agent.active_scrub {
+        .Some(scrub) => spaceman.duration_ge(
+            spaceman.elapsed_since(scrub.last_event_at, now),
+            timeout,
+        )
+        .None => false
+    }
+    if expired {
+        let _ = agent_close_active_scrub(mut agent)
+    }
+    if agent.scrub_spent_at is .Some(spent_at)
+        && spaceman.duration_ge(spaceman.elapsed_since(spent_at, now), timeout)
+    {
+        agent.scrub_spent_at = .None
+    }
+}

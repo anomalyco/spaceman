@@ -76,7 +76,10 @@ static void sm_preview_draw_backdrop(CGContextRef cg, CGColorSpaceRef srgb, CGSi
     }
 
     /* Subtle mock menu-bar strip on desktop-scale overlay scenes. */
-    if ((scene == SM_PREVIEW_WINDOW_OVERLAY || scene == SM_PREVIEW_DRAG_OUTLINE)
+    if ((scene == SM_PREVIEW_WINDOW_OVERLAY
+         || scene == SM_PREVIEW_DRAG_OUTLINE
+         || scene == SM_PREVIEW_GHOST_SLOTS
+         || scene == SM_PREVIEW_FOCUS_BORDER)
         && size.height >= 300.0) {
         CGFloat barH = 24.0;
         CGContextSetRGBFillColor(cg, 0.0, 0.0, 0.0, 0.28);
@@ -95,6 +98,9 @@ static void sm_preview_prepare_layer(CALayer *layer, CGFloat scale) {
     [layer layoutIfNeeded];
     if (layer.delegate != nil || [layer needsDisplay]) {
         [layer displayIfNeeded];
+    }
+    if (layer.mask != nil) {
+        sm_preview_prepare_layer(layer.mask, scale);
     }
     for (CALayer *sub in layer.sublayers) {
         sm_preview_prepare_layer(sub, scale);
@@ -290,6 +296,15 @@ int32_t spaceman_mac_render_preview_png(
                 break;
             case SM_PREVIEW_SETTINGS:
                 sceneView = sm_preview_build_settings(payload, (size_t)payload_len, size);
+                break;
+            case SM_PREVIEW_GHOST_SLOTS:
+                sceneView = sm_preview_build_ghost_slots(payload, (size_t)payload_len, size);
+                break;
+            case SM_PREVIEW_FOCUS_BORDER:
+                sceneView = sm_preview_build_focus_border(payload, (size_t)payload_len, size);
+                break;
+            case SM_PREVIEW_FOCUS_DIM:
+                sceneView = sm_preview_build_focus_dim(payload, (size_t)payload_len, size);
                 break;
             default:
                 return SM_ERR_INVALID;

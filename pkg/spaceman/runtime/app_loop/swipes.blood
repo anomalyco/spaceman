@@ -76,12 +76,15 @@ priv fn agent_sync_swipe_monitor(mut agent: AppLoop) needs { LoopHost } {
         },
         exit_state,
     )
+    let want_scrub = !(mode is .Off) && agent.trackpad_swipe && agent.swipe_scrub
     let desired = SwipeMonitorConfig {
         mode
         fingers: agent.swipe_fingers
         threshold: agent.swipe_threshold
+        scrub_mode: want_scrub
     }
     if mode is .Off {
+        agent_cancel_active_scrub(mut agent)
         if agent.last_swipe_config.mode != .Off {
             match try LoopHost.sync_swipe_monitor(desired) {
                 .Ok(()) | .Err(_) => {}
@@ -90,6 +93,9 @@ priv fn agent_sync_swipe_monitor(mut agent: AppLoop) needs { LoopHost } {
         }
         agent.swipe_install_failed = false
         return
+    }
+    if !want_scrub {
+        agent_cancel_active_scrub(mut agent)
     }
     let installed: Option<InstalledSwipeMonitor> = if agent.last_swipe_config.mode is .Off {
         .None
@@ -108,8 +114,11 @@ priv fn agent_sync_swipe_monitor(mut agent: AppLoop) needs { LoopHost } {
         if agent.last_swipe_config == desired {
             return
         }
-    } else if installed == .Some(InstalledSwipeMonitor { mode, health: .Unhealthy }) {
-        LoopHost.log("trackpad swipe listener stopped; reinstalling")
+    } else {
+        agent_cancel_active_scrub(mut agent)
+        if installed == .Some(InstalledSwipeMonitor { mode, health: .Unhealthy }) {
+            LoopHost.log("trackpad swipe listener stopped; reinstalling")
+        }
     }
     match try LoopHost.sync_swipe_monitor(desired) {
         .Ok(()) => {
@@ -121,6 +130,7 @@ priv fn agent_sync_swipe_monitor(mut agent: AppLoop) needs { LoopHost } {
                 mode: .Off
                 fingers: desired.fingers
                 threshold: desired.threshold
+                scrub_mode: false
             }
             // Retried every health check; log only the first failure in a row.
             if !agent.swipe_install_failed {

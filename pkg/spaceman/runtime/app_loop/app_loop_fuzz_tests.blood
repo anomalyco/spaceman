@@ -141,11 +141,11 @@ priv fn AppLoopFuzz.build_result(
             if mode is .Random {
                 let roll = tape.pick(5)
                 if roll == 0 && interruptible {
-                    return .Status { result: .Err(.Cancelled), focus_cues: move cues }
+                    return .Status { result: .Err(.Cancelled), focus_cues: move cues, scrub_displays: .None }
                 }
                 if roll == 1 {
                     let error: Error = .Message { message: "simulated worker failure" }
-                    return .Status { result: .Err(move error), focus_cues: move cues }
+                    return .Status { result: .Err(move error), focus_cues: move cues, scrub_displays: .None }
                 }
             }
             let status = test_empty_status()
@@ -173,11 +173,11 @@ priv fn AppLoopFuzz.build_result(
                 _ => {}
             }
             if mode is .Random && tape.pick(6) == 0 { status.failed = 1 }
-            .Status { result: .Ok(move status), focus_cues: move cues }
+            .Status { result: .Ok(move status), focus_cues: move cues, scrub_displays: .None }
         }
         .Gesture => {
             if mode is .Random && interruptible && tape.pick(3) == 0 {
-                .Status { result: .Err(.Cancelled), focus_cues: move cues }
+                .Status { result: .Err(.Cancelled), focus_cues: move cues, scrub_displays: .None }
             } else {
                 app_loop_test_ok_status([test_ws(1), test_ws(6)])
             }

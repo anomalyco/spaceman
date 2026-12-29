@@ -41,8 +41,12 @@ pub struct MainHostState {
     priv update_status: spaceman.runtime.UiUpdateStatus
     priv last_window_overlay: Option<spaceman.runtime.UiWindowOverlay.News>
     priv last_drag_outline: Option<spaceman.runtime.UiDragOutline>
+    priv last_ghost_displays: Vec<spaceman.runtime.UiGhostDisplay>
+    priv last_focus_cues: spaceman.runtime.UiFocusCues
     priv window_overlay_failure_logged: bool
     priv drag_outline_failure_logged: bool
+    priv ghost_overlay_failure_logged: bool
+    priv focus_cues_failure_logged: bool
     priv stop_signal_queued: bool
     priv settings: SettingsHostState
 }
@@ -98,8 +102,12 @@ priv fn main_host_state_new(
         update_status: move update_status
         last_window_overlay: .None
         last_drag_outline: .None
+        last_ghost_displays: []
+        last_focus_cues: spaceman.runtime.UiFocusCues.default()
         window_overlay_failure_logged: false
         drag_outline_failure_logged: false
+        ghost_overlay_failure_logged: false
+        focus_cues_failure_logged: false
         stop_signal_queued: false
         settings: settings_host_state_new(build_version, now)
     }
@@ -179,9 +187,13 @@ priv fn sync_update_rejection(
     state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
 ) needs { Updater } {
     let detail = Updater.detail()
+    let switch_sha = Updater.switch_sha256()
     state.with_mutex { mut s =>
-        if s.settings.update_rejection != detail {
+        let changed = s.settings.update_rejection != detail
+            || s.settings.update_switch_sha256 != switch_sha
+        if changed {
             s.settings.update_rejection = detail.clone()
+            s.settings.update_switch_sha256 = switch_sha.clone()
             if s.settings.open {
                 s.settings.force_next_update = true
             }
@@ -425,6 +437,125 @@ priv fn publish_hud_event(
     let command: Option<spaceman.macos.Hud.Command> = state.with_mutex { mut s =>
         match slot.take() {
             .Some(ev) => publish_hud_event_in_state(mut s, move ev, now_ms, motion)
+            .None => .None
+        }
+    }
+    if command is .Some(cmd) {
+        apply_hud_quiet(cmd)
+    }
+}
+
+priv fn publish_hud_scrub_in_state(
+    mut s: MainHostState,
+    move scrub: spaceman.runtime.UiHudScrub,
+    now_ms: u64,
+    motion: spaceman.macos.MotionPolicy,
+) -> Option<spaceman.macos.Hud.Command> {
+    s.hud_config.motion = motion
+    let panels: Vec<spaceman.macos.Hud.PanelUpdate> = []
+    let any_workspace_shown = false
+    match move scrub {
+        .Active { row, position, selected } => {
+            let slot_count = s.hud_slots.len()
+            let needs_hide = Vec.with_capacity<bool>(slot_count)
+            let shown_or_updated = Vec.with_capacity<bool>(slot_count)
+            for i in 0..slot_count {
+                let is_empty = s.hud_slots[i].display_id.is_empty()
+                if !is_empty && s.hud_slots[i].display_id != row.id {
+                    let was_up = s.hud_slots[i].flow.is_up()
+                    s.hud_slots[i].flow.dismiss()
+                    s.hud_slots[i].display_id = ""
+                    needs_hide.push(was_up)
+                } else {
+                    needs_hide.push(false)
+                }
+                shown_or_updated.push(false)
+            }
+            if find_or_assign_hud_slot(mut s.hud_slots, row.id) is .Some(index) {
+                let transition = s.hud_slots[index].flow.scrub_update(
+                    move row,
+                    position,
+                    selected,
+                    now_ms,
+                )
+                let action: Option<spaceman.macos.Hud.PanelAction> = match transition {
+                    .Ignored => .None
+                    .Show => .Some(.Show)
+                    .Update => .Some(.Update)
+                }
+                if action is .Some(panel_action) {
+                    if s.hud_slots[index].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                        shown_or_updated[index] = true
+                        any_workspace_shown = true
+                        panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                            index.to_u8(),
+                            panel_action,
+                            move snapshot,
+                        ))
+                    }
+                }
+            }
+            for i in 0..slot_count {
+                if needs_hide[i] && !shown_or_updated[i] {
+                    panels.push(spaceman.macos.Hud.PanelUpdate.hide(i.to_u8(), .HideInstant))
+                }
+            }
+        }
+        .Commit { display_id, target } => {
+            for i in 0..s.hud_slots.len() {
+                let matches_display = s.hud_slots[i].display_id == display_id
+                if !matches_display && !s.hud_slots[i].flow.is_scrubbing() {
+                    continue
+                }
+                if s.hud_slots[i].flow.scrub_commit(target, now_ms) {
+                    if s.hud_slots[i].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                        panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                            i.to_u8(),
+                            .Update,
+                            move snapshot,
+                        ))
+                    }
+                }
+            }
+        }
+        .Cancel { display_id } => {
+            for i in 0..s.hud_slots.len() {
+                let matches_display = s.hud_slots[i].display_id == display_id
+                if !matches_display && !s.hud_slots[i].flow.is_scrubbing() {
+                    continue
+                }
+                if s.hud_slots[i].flow.scrub_cancel(now_ms) {
+                    if s.hud_slots[i].flow.workspace_snapshot(motion) is .Some(snapshot) {
+                        panels.push(spaceman.macos.Hud.PanelUpdate.from_snapshot(
+                            i.to_u8(),
+                            .Update,
+                            move snapshot,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    if panels.is_empty() {
+        .None
+    } else {
+        if any_workspace_shown && s.hud_toast_flow.is_up() {
+            s.hud_toast_flow.dismiss()
+        }
+        .Some(.SyncDisplays { config: s.hud_config, panels: move panels })
+    }
+}
+
+priv fn publish_hud_scrub_event(
+    state: std.sync.Shared<std.sync.Mutex<MainHostState>>,
+    move scrub: spaceman.runtime.UiHudScrub,
+) needs { spaceman.macos.Host, std.sys.Clock } {
+    let now_ms = monotonic_now_ms()
+    let motion = spaceman.macos.Host.motion_policy()
+    let slot: Option<spaceman.runtime.UiHudScrub> = .Some(move scrub)
+    let command: Option<spaceman.macos.Hud.Command> = state.with_mutex { mut s =>
+        match slot.take() {
+            .Some(item) => publish_hud_scrub_in_state(mut s, move item, now_ms, motion)
             .None => .None
         }
     }
@@ -798,8 +929,12 @@ priv fn ingest_host_events(
             paths.agent_log,
             "native event ring loss (dropped=$dropped, malformed=$malformed); reset swipe state",
         )
-        state.with_mutex { mut s =>
+        let cancelled = state.with_mutex { mut s =>
             s.swipe_gate.reset()
+        }
+        if cancelled is .Some(event) {
+            push_host_action(state, .SwipeScrub { event, point: (0, 0) })
+            has_fast_action = true
         }
     }
 
@@ -857,9 +992,14 @@ priv fn ingest_host_events(
                 has_fast_action = true
             }
             .Touch { sample } => {
+                let point = sample.pointer
                 if sample.tap_reset {
-                    state.with_mutex { mut s =>
+                    let cancelled = state.with_mutex { mut s =>
                         s.swipe_gate.reset()
+                    }
+                    if cancelled is .Some(event) {
+                        push_host_action(state, .SwipeScrub { event, point })
+                        has_fast_action = true
                     }
                     continue
                 }
@@ -885,6 +1025,10 @@ priv fn ingest_host_events(
                             }
                         },
                     )
+                    has_fast_action = true
+                }
+                if outcome.scrub is .Some(event) {
+                    push_host_action(state, .SwipeScrub { event, point })
                     has_fast_action = true
                 }
             }
@@ -927,8 +1071,12 @@ priv fn ingest_host_events(
     // Overflow fallback when the in-band `tap_reset` record could not be queued: reset after
     // draining the batch so pre-disable touches cannot re-arm `SwipeGate`.
     if sticky.swipe_tap_disabled {
-        state.with_mutex { mut s =>
+        let cancelled = state.with_mutex { mut s =>
             s.swipe_gate.reset()
+        }
+        if cancelled is .Some(event) {
+            push_host_action(state, .SwipeScrub { event, point: (0, 0) })
+            has_fast_action = true
         }
     }
 
@@ -1454,21 +1602,39 @@ pub layer LoopHost.Live(
     ) fails { spaceman.runtime.LoopHost.Error } {
         let reinstalling = config.mode != .Off
             && !spaceman.macos.Host.swipe_monitor_healthy()
-        state.with_mutex { mut s =>
-            s.swipe_gate.set_fingers(config.fingers)
+        let scrub_mode: spaceman.macos.ScrubMode = if config.scrub_mode { .On } else { .Off }
+        let cancelled: Option<spaceman.ScrubEvent> = state.with_mutex { mut s =>
+            let c1 = s.swipe_gate.set_fingers(config.fingers)
             s.swipe_gate.set_threshold(config.threshold)
-            if config.mode != s.swipe_mode || reinstalling {
+            let c2 = s.swipe_gate.set_scrub_mode(scrub_mode)
+            let c3: Option<spaceman.ScrubEvent> = if config.mode != s.swipe_mode || reinstalling {
                 s.swipe_gate.reset()
+            } else {
+                .None
             }
             s.swipe_mode = config.mode
+            if c1.is_some() {
+                c1
+            } else if c2.is_some() {
+                c2
+            } else {
+                c3
+            }
+        }
+        if cancelled is .Some(event) {
+            push_host_action(state, .SwipeScrub { event, point: (0, 0) })
         }
         try {
             spaceman.macos.Host.sync_swipe_monitor(config)?
         } catch {
             error => {
-                state.with_mutex { mut s =>
-                    s.swipe_gate.reset()
+                let failed_cancel = state.with_mutex { mut s =>
+                    let event = s.swipe_gate.reset()
                     s.swipe_mode = .Off
+                    event
+                }
+                if failed_cancel is .Some(event) {
+                    push_host_action(state, .SwipeScrub { event, point: (0, 0) })
                 }
                 fail error.to_loop_host_error(.Input)
             }
@@ -1696,6 +1862,10 @@ pub layer LoopHost.Live(
         publish_hud_event(state, move event)
     }
 
+    fn publish_hud_scrub(move scrub: spaceman.runtime.UiHudScrub) {
+        publish_hud_scrub_event(state, move scrub)
+    }
+
     fn publish_toast(move toast: spaceman.runtime.UiHudEvent.Toast) {
         trigger_hud_toast(state, move toast)
     }
@@ -1767,12 +1937,74 @@ pub layer LoopHost.Live(
         }
     }
 
-    fn publish_ghost_displays(move _displays: Vec<spaceman.runtime.UiGhostDisplay>) {
-        // Deferred to Phase 5B/6 (ghost_overlay).
+    fn publish_ghost_displays(move displays: Vec<spaceman.runtime.UiGhostDisplay>) {
+        let changed = state.with_mutex { s => s.last_ghost_displays != displays }
+        if !changed {
+            return
+        }
+        let motion = spaceman.macos.Host.motion_policy()
+        match try spaceman.macos.Host.apply_ghost_overlay(displays.view_of(), motion) {
+            .Ok(()) => {
+                let saved: Option<Vec<spaceman.runtime.UiGhostDisplay>> = .Some(move displays)
+                state.with_mutex { mut s =>
+                    if saved.take() is .Some(value) {
+                        s.last_ghost_displays = move value
+                    }
+                    s.ghost_overlay_failure_logged = false
+                }
+            }
+            .Err(failure) => {
+                let should_log = state.with_mutex { mut s =>
+                    if s.ghost_overlay_failure_logged {
+                        false
+                    } else {
+                        s.ghost_overlay_failure_logged = true
+                        true
+                    }
+                }
+                if should_log {
+                    append_agent_log_line(
+                        paths.agent_log,
+                        "ghost overlay unavailable: ${failure.to_str()}",
+                    )
+                }
+            }
+        }
     }
 
-    fn publish_focus_cues(move _cues: spaceman.runtime.UiFocusCues) {
-        // Deferred to Phase 5B/6 (focus_overlay).
+    fn publish_focus_cues(move cues: spaceman.runtime.UiFocusCues) {
+        let changed = state.with_mutex { s => s.last_focus_cues != cues }
+        if !changed {
+            return
+        }
+        let motion = spaceman.macos.Host.motion_policy()
+        match try spaceman.macos.Host.apply_focus_cues(cues, motion) {
+            .Ok(()) => {
+                let saved: Option<spaceman.runtime.UiFocusCues> = .Some(move cues)
+                state.with_mutex { mut s =>
+                    if saved.take() is .Some(value) {
+                        s.last_focus_cues = move value
+                    }
+                    s.focus_cues_failure_logged = false
+                }
+            }
+            .Err(failure) => {
+                let should_log = state.with_mutex { mut s =>
+                    if s.focus_cues_failure_logged {
+                        false
+                    } else {
+                        s.focus_cues_failure_logged = true
+                        true
+                    }
+                }
+                if should_log {
+                    append_agent_log_line(
+                        paths.agent_log,
+                        "focus cues unavailable: ${failure.to_str()}",
+                    )
+                }
+            }
+        }
     }
 
     fn publish_inventory(move _inventory: spaceman.OnboardingPlan.Inventory) {
@@ -1850,7 +2082,18 @@ pub layer LoopHost.Live(
     }
 
     fn updater_confirm_switch() {
-        // No-op: stamped builds stay pinned to their release channel.
+        let expected: Option<str> = state.with_mutex { mut s =>
+            if s.settings.pending_confirm_switches.is_empty() {
+                .None
+            } else {
+                (try s.settings.pending_confirm_switches.remove(0u64)).ok()
+            }
+        }
+        match move expected {
+            .Some(sha256) => Updater.confirm_switch_for(sha256)
+            .None => Updater.confirm_switch()
+        }
+        sync_update_rejection(state)
     }
 
     fn updater_open_download() {

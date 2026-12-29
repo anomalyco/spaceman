@@ -10,8 +10,9 @@ priv struct SettingsReadout {
     priv recorder_command: Option<str>
     priv recorder_message: Option<str>
     priv build_version: str
-    priv update_channel: Option<spaceman.macos.SettingsWindow.UpdateChannel>
+    priv stamped_channel: Option<spaceman.macos.SettingsWindow.UpdateChannel>
     priv update_rejection: Option<str>
+    priv update_switch_sha256: Option<str>
     priv fallback_login: Option<std.Result<spaceman.runtime.LoginItemStatus, str>>
     priv fallback_update: spaceman.runtime.UiUpdateStatus
     priv fallback_automatic: bool
@@ -214,8 +215,9 @@ priv fn build_live_settings_snapshot(
             recorder_command: s.settings.recorder_command.clone()
             recorder_message: s.settings.recorder_message.clone()
             build_version: s.settings.build_version.clone()
-            update_channel: s.settings.update_channel
+            stamped_channel: s.settings.update_channel
             update_rejection: s.settings.update_rejection.clone()
+            update_switch_sha256: s.settings.update_switch_sha256.clone()
             fallback_login: s.last_login_status.clone()
             fallback_update: s.update_status.clone()
             fallback_automatic: s.status.automatic
@@ -231,8 +233,9 @@ priv fn build_live_settings_snapshot(
         recorder_command,
         recorder_message,
         build_version,
-        update_channel,
+        stamped_channel,
         update_rejection,
+        update_switch_sha256,
         fallback_login,
         fallback_update,
         fallback_automatic,
@@ -300,6 +303,11 @@ priv fn build_live_settings_snapshot(
         rules_note
     }
     let update_detail = settings_update_detail(update_status, agent_error, update_rejection)
+    let switch_sha256: Option<str> = if update_status is .Switch {
+        move update_switch_sha256
+    } else {
+        .None
+    }
     let banner = settings_banner(ui_error, effective_config_error, agent_error)
 
     let shortcuts = config.shortcuts()
@@ -380,8 +388,18 @@ priv fn build_live_settings_snapshot(
         swipe_fingers: config.swipe_fingers()
         swipe_threshold: config.trackpad_swipe_threshold()
         update_status
-        update_channel
+        update_channel: match stamped_channel {
+            .None => .None
+            .Some(stamped) => .Some(
+                Updater.resolve_target_channel(
+                    Updater.Channel.from_settings_channel(stamped),
+                    config,
+                ).to_settings_channel(),
+            )
+        }
+        stamped_channel
         update_detail
+        update_switch_sha256: switch_sha256
         spacing: config.spacing()
         rules_revision
         shortcut_modifier: shortcuts.modifier.source()

@@ -38,6 +38,14 @@ pub struct AppLoop {
     priv swipe_threshold: spaceman.Swipe.Threshold
     /// Whether active workspace swipes suppress application `ScrollWheel` events.
     priv trackpad_swipe_suppress_scroll: bool
+    /// The interactive swipe picker Lab (`[labs] swipe_scrub`, #831).
+    priv swipe_scrub: bool
+    priv active_scrub: Option<ActiveScrub>
+    /// Last timestamp of an externally cancelled scrub gesture (cleared on lift or idle timeout).
+    priv scrub_spent_at: Option<std.time.Instant>
+    priv last_scrub_commit: Option<(str, spaceman.WorkspaceId)>
+    /// Cached per-display HUD workspace rows for interactive scrubbing.
+    priv scrub_displays: Option<Vec<UiHudEvent.Display>>
     /// The Focus follows mouse Lab: hover focuses tiles, timed by `hover`.
     priv focus_follows_mouse: bool
     priv hover: HoverTracker
@@ -221,6 +229,11 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         swipe_fingers
         swipe_threshold
         trackpad_swipe_suppress_scroll: suppress_scroll
+        swipe_scrub: labs.swipe_scrub
+        active_scrub: .None
+        scrub_spent_at: .None
+        last_scrub_commit: .None
+        scrub_displays: .None
         focus_follows_mouse: labs.focus_follows_mouse
         hover: hover_tracker_default()
         window_overlay: overlay_latch_default()
@@ -276,6 +289,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
             mode: .Off
             fingers: swipe_fingers
             threshold: swipe_threshold
+            scrub_mode: false
         }
         swipe_health_at: now
         swipe_install_failed: false
@@ -338,6 +352,7 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
     }
     agent_drain_actions(mut agent)
     agent_tick_input(mut agent)
+    agent_tick_scrub(mut agent)
 
     let retry_due = match agent.next_restore_retry {
         .Some(retry) => spaceman.instant_ge(LoopHost.now(), retry)
@@ -455,9 +470,11 @@ priv fn agent_drain_results(
                 agent_set_drag_outline(mut agent, .None)
                 agent_clear_ghost_displays(mut agent)
                 agent_clear_focus_cues(mut agent)
+                agent.scrub_displays = .None
                 builtin_display_clear_auto_pause(mut agent.builtin_display)
                 LoopHost.set_status_automatic(.Off)
                 agent.automatic = false
+                agent_cancel_active_scrub(mut agent)
                 agent_sync_swipe_monitor(mut agent)
                 agent_sync_option_click_guard(mut agent)
                 worker_dispatch_reset_disconnected(mut agent.worker)
@@ -478,9 +495,14 @@ priv fn agent_drain_results(
             .Item { result } => move result
         }
         match move item {
-            .Status { result, focus_cues } => {
+            .Status { result, focus_cues, scrub_displays } => {
                 if agent.automatic {
-                    agent_handle_automatic_status(mut agent, move result, move focus_cues)
+                    agent_handle_automatic_status(
+                        mut agent,
+                        move result,
+                        move focus_cues,
+                        move scrub_displays,
+                    )
                 } else {
                     worker_dispatch_finish_command(mut agent.worker)
                     agent.worker_gesture_in_flight = false
@@ -579,6 +601,7 @@ priv fn agent_handle_automatic_status(
     mut agent: AppLoop,
     move result: std.Result<CycleStatus, Error>,
     move focus_cues: UiFocusCues,
+    move scrub_displays: Option<Vec<UiHudEvent.Display>>,
 ) needs { LoopHost } {
     worker_dispatch_finish_command(mut agent.worker)
     if agent.session_lock_noted
@@ -598,6 +621,9 @@ priv fn agent_handle_automatic_status(
     hover_tracker_finished(mut agent.hover, hold_until)
     LoopHost.set_cancelled(.Off)
     agent.latest_focus_cues = move focus_cues
+    if agent_sync_scrub_displays(mut agent, move scrub_displays) {
+        agent_clear_settled_scrub_commit(mut agent)
+    }
     // Newer input routinely cancels background work; only genuine failures are worth a log line.
     if result is .Err(.Message { message }) {
         let same_error = match agent.last_error {
@@ -730,6 +756,8 @@ priv fn agent_paused_status(agent: AppLoop) -> str {
 priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
     status_clear_window_operations_failed(mut agent.last_error)
     agent.automatic = false
+    agent_cancel_active_scrub(mut agent)
+    agent.scrub_displays = .None
     agent_sync_swipe_monitor(mut agent)
     agent_sync_option_click_guard(mut agent)
     agent.pending_automatic_start = false
@@ -829,6 +857,9 @@ priv fn agent_admit_worker_input(
     }
     if prepared is .Action { action } {
         hover_tracker_note_action(mut agent.hover, action)
+        if app_loop_action_changes_workspace(action) {
+            agent_cancel_active_scrub(mut agent)
+        }
     }
     agent.last_activity = LoopHost.now()
     agent.ui_dirty = true

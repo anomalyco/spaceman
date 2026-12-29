@@ -43,6 +43,9 @@ pub enum Edit {
     SetMouseFollowsFocus { mode: spaceman.MouseFollowsFocus }
     SetPauseOnBuiltinDisplay { state: spaceman.ToggleState }
     SetLayout { mode: spaceman.LayoutMode }
+    /// Writes `settings.update_channel` explicitly when `.Some` (including `"stable"`, so
+    /// beta-stamped builds can opt out of beta), or removes the key when `.None`.
+    SetUpdateChannel { channel: Option<spaceman.UpdateChannel> }
     SetSpacing { spacing: spaceman.Spacing }
     SetPerDisplayWorkspaces { state: spaceman.ToggleState }
     SetWorkspaceMonitor {
@@ -140,6 +143,13 @@ pub fn apply_edit(source: str, edit: Edit) -> EditedConfig fails { Error } {
             "layout",
             Edit.non_default_string(mode.to_str(), spaceman.LayoutMode.default().to_str()),
         )?
+        .SetUpdateChannel { channel } => {
+            let raw: Option<str> = match channel {
+                .Some(value) => .Some(toml.format_toml_string(value.to_str()))
+                .None => .None
+            }
+            Edit.set_setting(source, "update_channel", raw)?
+        }
         .SetSpacing { spacing } => Edit.apply_spacing(source, parsed.spacing(), spacing)?
         .SetPerDisplayWorkspaces { state } => {
             let raw: Option<str> = match state {

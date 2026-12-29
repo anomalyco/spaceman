@@ -5,7 +5,7 @@
 /// referencing user files, titles, or `AXDocument` values.
 namespace spaceman_agent
 
-priv const PREVIEW_SCENE_NAMES: [str; 35] = [
+priv const PREVIEW_SCENE_NAMES: [str; 38] = [
     "status-full",
     "status-compact",
     "status-paused",
@@ -22,6 +22,9 @@ priv const PREVIEW_SCENE_NAMES: [str; 35] = [
     "overlay-fullscreen",
     "overlay-pinned",
     "drag-outline",
+    "ghost-slots",
+    "focus-border",
+    "focus-dim",
     "permission-guide-legacy",
     "permission-guide-protected",
     "settings-general",
@@ -540,6 +543,66 @@ priv fn build_preview_spec(name: str) -> Option<PreviewSpec> {
             width_pt: 1280u32
             height_pt: 720u32
         })
+        "ghost-slots" => .Some(PreviewSpec {
+            scene: .GhostSlots {
+                displays: [
+                    spaceman.runtime.UiGhostDisplay {
+                        display_id: "studio-display-left"
+                        screen: preview_rect(0, 0, 1280, 720)
+                        workspace: .Some(preview_ws(2u8))
+                        slots: [
+                            spaceman.runtime.UiGhostSlot {
+                                key: 1u64
+                                bundle_id: BUNDLE_SAFARI
+                                frame: preview_rect(16, 40, 740, 664)
+                                single: false
+                            },
+                            spaceman.runtime.UiGhostSlot {
+                                key: 2u64
+                                bundle_id: BUNDLE_TERMINAL
+                                frame: preview_rect(772, 40, 492, 324)
+                                single: false
+                            },
+                            spaceman.runtime.UiGhostSlot {
+                                key: 3u64
+                                bundle_id: BUNDLE_NOTES
+                                frame: preview_rect(772, 380, 492, 324)
+                                single: false
+                            },
+                        ]
+                    },
+                ]
+                motion: .Full
+            }
+            width_pt: 1280u32
+            height_pt: 720u32
+        })
+        "focus-border" => .Some(PreviewSpec {
+            scene: .FocusBorder {
+                cues: spaceman.runtime.UiFocusCues {
+                    border: .Some(spaceman.runtime.UiFocusBorder {
+                        display_id: "studio-display-left"
+                        screen: preview_rect(0, 0, 1280, 720)
+                        frame: preview_rect(16, 40, 616, 664)
+                    })
+                    dimmed_displays: []
+                }
+                motion: .Full
+            }
+            width_pt: 1280u32
+            height_pt: 720u32
+        })
+        "focus-dim" => .Some(PreviewSpec {
+            scene: .FocusDim {
+                cues: spaceman.runtime.UiFocusCues {
+                    border: .None
+                    dimmed_displays: ["studio-display-right"]
+                }
+                motion: .Full
+            }
+            width_pt: 1280u32
+            height_pt: 720u32
+        })
         "permission-guide-legacy" => .Some(PreviewSpec {
             scene: .PermissionGuideLegacy
             width_pt: 600u32
@@ -905,6 +968,7 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
         let snapshot = preview_settings_base_snapshot()
         snapshot.version = "0.4.0-beta.1"
         snapshot.update_channel = .Some(.Beta)
+        snapshot.stamped_channel = .Some(.Beta)
         snapshot.update_status = .Ready { version: "0.4.0-beta.2" }
         .Some(preview_settings_spec(.General, move snapshot))
     } else if name == "settings-layout" {

@@ -56,6 +56,7 @@ priv struct AppSettings {
     priv hud_position: spaceman.HudPosition = .Bottom
     priv layout: spaceman.LayoutMode = .Dwindle
     priv update_channel: spaceman.UpdateChannel = .Stable
+    priv update_channel_explicit: bool = false
     priv mouse_follows_focus: spaceman.MouseFollowsFocus = .Off
     priv trackpad_swipe: bool = true
     priv trackpad_swipe_fingers: spaceman.Fingers = .Three
@@ -149,6 +150,7 @@ priv struct RawSettings {
     priv hud_position: spaceman.HudPosition = .Bottom
     priv layout: spaceman.LayoutMode = .Dwindle
     priv update_channel: spaceman.UpdateChannel = .Stable
+    priv update_channel_explicit: bool = false
     priv mouse_follows_focus: spaceman.MouseFollowsFocus = .Off
     priv trackpad_swipe: bool = true
     priv trackpad_swipe_fingers: Option<i64> = .None
@@ -352,6 +354,7 @@ priv fn RawSettings.from_toml(value: toml.Value) -> RawSettings fails { Error } 
                 "`stable` or `dev`",
                 { text => spaceman.UpdateChannel.parse(text) },
             )?
+            settings.update_channel_explicit = true
         } else if key == "mouse_follows_focus" {
             settings.mouse_follows_focus = decode_toml_choice(
                 entry.value,
@@ -833,6 +836,7 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
             hud_position: raw.settings.hud_position
             layout: raw.settings.layout
             update_channel: raw.settings.update_channel
+            update_channel_explicit: raw.settings.update_channel_explicit
             mouse_follows_focus: raw.settings.mouse_follows_focus
             trackpad_swipe: raw.settings.trackpad_swipe
             trackpad_swipe_fingers: swipe_fingers
@@ -914,6 +918,11 @@ pub fn Config.layout(config: Config) -> spaceman.LayoutMode {
 
 pub fn Config.update_channel(config: Config) -> spaceman.UpdateChannel {
     config.settings.update_channel
+}
+
+/// Whether `settings.update_channel` was explicitly set in `config.toml`.
+pub fn Config.update_channel_explicit(config: Config) -> bool {
+    config.settings.update_channel_explicit
 }
 
 pub fn Config.mouse_follows_focus(config: Config) -> spaceman.MouseFollowsFocus {

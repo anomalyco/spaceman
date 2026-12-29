@@ -91,6 +91,7 @@ pub struct FakeLoopHostState {
     // UI publish and host callbacks
     priv snapshots: Vec<(UiAgentSnapshot, ConfigChange)>
     priv hud_events: Vec<UiHudEvent>
+    priv hud_scrubs: Vec<UiHudScrub>
     priv toasts: Vec<UiHudEvent.Toast>
     priv overlay_news: Vec<UiWindowOverlay.News>
     priv drag_outlines: Vec<Option<UiDragOutline>>
@@ -183,6 +184,7 @@ priv fn fake_loop_host_state_new() -> FakeLoopHostState {
         status_menu: []
         snapshots: []
         hud_events: []
+        hud_scrubs: []
         toasts: []
         overlay_news: []
         drag_outlines: []
@@ -222,6 +224,7 @@ pub service LoopHost.TestControl {
     fn is_worker_cancelled() -> bool
     fn take_cancelled_at_send() -> Vec<bool>
     fn recorded_logs() -> Vec<str>
+    fn recorded_hud_scrubs() -> Vec<UiHudScrub>
     fn recorded_toasts() -> Vec<UiHudEvent.Toast>
     fn recorded_overlay_news() -> Vec<UiWindowOverlay.News>
     fn allowed_termination_count() -> u64
@@ -568,6 +571,15 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
         }
     }
 
+    fn publish_hud_scrub(move scrub: UiHudScrub) {
+        let slot: Option<UiHudScrub> = .Some(move scrub)
+        state.with_mutex { mut s =>
+            if slot.take() is .Some(item) {
+                s.hud_scrubs.push(move item)
+            }
+        }
+    }
+
     fn publish_toast(move toast: UiHudEvent.Toast) {
         let slot: Option<UiHudEvent.Toast> = .Some(move toast)
         state.with_mutex { mut s =>
@@ -763,6 +775,10 @@ pub layer LoopHost.Memory: LoopHost, LoopHost.TestControl {
 
     fn recorded_logs() -> Vec<str> {
         state.with_mutex { s => s.logs.clone() }
+    }
+
+    fn recorded_hud_scrubs() -> Vec<UiHudScrub> {
+        state.with_mutex { s => s.hud_scrubs.clone() }
     }
 
     fn recorded_toasts() -> Vec<UiHudEvent.Toast> {
@@ -1047,6 +1063,7 @@ priv fn app_loop_test_ok_status(move active: Vec<spaceman.WorkspaceId>) -> Worke
     .Status {
         result: .Ok(move status)
         focus_cues: UiFocusCues.default()
+        scrub_displays: .None
     }
 }
 
@@ -1406,6 +1423,7 @@ test "AppLoop warms, shows, and hides window overlay and auto-pauses on built-in
         LoopHost.TestControl.push_worker_result(.Status {
             result: .Ok(move status)
             focus_cues: UiFocusCues.default()
+            scrub_displays: .None
         })
         assert agent.tick() == .Continue
         assert LoopHost.TestControl.recorded_overlay_news().is_empty()

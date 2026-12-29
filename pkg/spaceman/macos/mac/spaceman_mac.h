@@ -68,6 +68,8 @@ extern "C" {
 /* Tag 12 is permanently reserved; the event ring uses headerless frames. */
 #define SM_WIRE_WINDOWS_AT_POINT  13u
 #define SM_WIRE_SETTINGS          14u /* user-authored config.toml matchers only; never live titles */
+#define SM_WIRE_GHOST_OVERLAY     15u
+#define SM_WIRE_FOCUS_CUES        16u
 
 /* `WorkspaceId` wire encoding: `1..=106` (`WorkspaceId.unique_key()`); `0` = none. */
 #define SM_WORKSPACE_NONE         0u
@@ -183,6 +185,9 @@ extern "C" {
 #define SM_PREVIEW_GUIDE_LEGACY   5u
 #define SM_PREVIEW_GUIDE_PROTECTED 6u
 #define SM_PREVIEW_SETTINGS        7u
+#define SM_PREVIEW_GHOST_SLOTS     8u
+#define SM_PREVIEW_FOCUS_BORDER    9u
+#define SM_PREVIEW_FOCUS_DIM       10u
 
 /* ------------------------------------------------------------------------- */
 /* Sticky atomic bitmask & framed event-ring kinds                           */
@@ -354,7 +359,7 @@ extern "C" {
 #define SM_SETTINGS_TONE_OK              1u
 #define SM_SETTINGS_TONE_WARNING         2u
 
-/* `SM_WIRE_SETTINGS` update_status (matches `spaceman.runtime.UiUpdateStatus` except deferred `Switch`). */
+/* `SM_WIRE_SETTINGS` update_status (matches `spaceman.runtime.UiUpdateStatus`). */
 #define SM_SETTINGS_UPDATE_UNAVAILABLE   0u
 #define SM_SETTINGS_UPDATE_SOURCE_BUILD  1u
 #define SM_SETTINGS_UPDATE_IDLE          2u
@@ -366,8 +371,9 @@ extern "C" {
 #define SM_SETTINGS_UPDATE_INSTALLING    8u
 #define SM_SETTINGS_UPDATE_NEEDS_REOPEN  9u  /* requires update_version; optional update_detail */
 #define SM_SETTINGS_UPDATE_FAILED        10u /* optional update_detail */
+#define SM_SETTINGS_UPDATE_SWITCH        11u /* requires update_version and update_detail (target channel) */
 
-/* `SM_WIRE_SETTINGS` update_channel (stamped/effective channel; 0 when unstamped/disabled). */
+/* `SM_WIRE_SETTINGS` update_channel (selected) and stamped_channel (home); 0 when unstamped/disabled. */
 #define SM_SETTINGS_CHANNEL_NONE         0u
 #define SM_SETTINGS_CHANNEL_BETA         1u
 #define SM_SETTINGS_CHANNEL_STABLE       2u
@@ -431,6 +437,8 @@ extern "C" {
 #define SM_SETTINGS_CMD_CHECK_UPDATES          36u /* (none) */
 #define SM_SETTINGS_CMD_INSTALL_UPDATE         37u /* (none) */
 #define SM_SETTINGS_CMD_DOWNLOAD_UPDATE        38u /* (none) */
+#define SM_SETTINGS_CMD_SET_UPDATE_CHANNEL     39u /* u8 channel (1=Beta,2=Stable,3=Dev) */
+#define SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH  40u /* str sha256 (displayed switch offer digest) */
 
 /* ------------------------------------------------------------------------- */
 /* Flat `@repr(C)` structs (all <= 56 bytes, zero implicit padding)          */
@@ -647,6 +655,8 @@ int32_t spaceman_mac_drag_overlay_apply(
     const uint8_t *display_id, uint64_t display_id_len,
     const SmDragOutline *outline
 );
+int32_t spaceman_mac_ghost_overlay_apply(const uint8_t *data, uint64_t len);
+int32_t spaceman_mac_focus_cues_apply(const uint8_t *data, uint64_t len);
 void spaceman_mac_permission_guide_show(void);
 void spaceman_mac_permission_guide_close(void);
 uint8_t spaceman_mac_permission_guide_active(void);

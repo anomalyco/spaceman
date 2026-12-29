@@ -504,11 +504,16 @@ priv fn handle_settings_action(
                 set_settings_ui_error(state, paths, "Lab `$key` is not available in this build")
                 return false
             }
+            let live_action: Option<spaceman.runtime.UiAction> = match feature {
+                .FocusBorder | .DimInactiveDisplays =>
+                    .Some(.SetFocusLab { feature, state: toggle })
+                _ => .None
+            }
             apply_settings_config_edit(
                 state,
                 paths,
                 .SetLab { feature, state: toggle },
-                .None,
+                move live_action,
             )
         }
         .SaveSnapshot => {
@@ -547,6 +552,43 @@ priv fn handle_settings_action(
         .DownloadUpdate => {
             push_host_action(state, .Ui { action: .DownloadUpdate })
             true
+        }
+        .SetUpdateChannel { channel } => {
+            let stamped = state.with_mutex { s => s.settings.update_channel }
+            let edit_channel: Option<Option<spaceman.UpdateChannel>> = match (stamped, channel) {
+                (.Some(.Beta), .Beta) => .Some(.None)
+                (.Some(.Beta), .Stable) => .Some(.Some(.Stable))
+                (.Some(.Beta), .Dev) => .Some(.Some(.Dev))
+                (.Some(.Stable), .Stable) | (.Some(.Dev), .Stable) => .Some(.None)
+                (.Some(.Stable), .Dev) | (.Some(.Dev), .Dev) => .Some(.Some(.Dev))
+                _ => .None
+            }
+            match edit_channel {
+                .Some(target) => apply_settings_config_edit(
+                    state,
+                    paths,
+                    .SetUpdateChannel { channel: target },
+                    .Some(.CheckForUpdates),
+                )
+                .None => {
+                    push_settings_update(state, paths, .IfChanged, .Force)
+                    false
+                }
+            }
+        }
+        .ConfirmUpdateSwitch { sha256 } => {
+            if !release.is_sha256(sha256) {
+                false
+            } else {
+                let sha_slot: Option<str> = .Some(move sha256)
+                state.with_mutex { mut s =>
+                    if sha_slot.take() is .Some(expected) {
+                        s.settings.pending_confirm_switches.push(move expected)
+                        s.actions.push(.Ui { action: .ConfirmUpdateSwitch })
+                    }
+                }
+                true
+            }
         }
     }
 }

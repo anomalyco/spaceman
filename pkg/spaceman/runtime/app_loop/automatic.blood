@@ -51,6 +51,7 @@ priv fn agent_timer_tolerance_input(agent: AppLoop) -> TimerToleranceInput {
             || agent.mouse_was_down
             || gesture_tracker_is_active(agent.gesture_tracker)
             || agent.worker_gesture_in_flight
+            || agent.active_scrub.is_some()
             || overlay.is_armed()
             || overlay.is_shown()
             || agent.activation_refresh_at.is_some()

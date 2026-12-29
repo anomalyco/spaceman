@@ -99,6 +99,18 @@ pub fn SettingsWindow.UpdateChannel.to_wire(channel: SettingsWindow.UpdateChanne
     }
 }
 
+pub fn SettingsWindow.UpdateChannel.from_wire(raw: u8) -> Option<SettingsWindow.UpdateChannel> {
+    if raw == SM_SETTINGS_CHANNEL_BETA {
+        .Some(.Beta)
+    } else if raw == SM_SETTINGS_CHANNEL_STABLE {
+        .Some(.Stable)
+    } else if raw == SM_SETTINGS_CHANNEL_DEV {
+        .Some(.Dev)
+    } else {
+        .None
+    }
+}
+
 /// Source category of the top-level diagnostic banner in Settings.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum SettingsWindow.BannerKind {
@@ -361,7 +373,9 @@ pub struct SettingsWindow.Snapshot {
     pub swipe_threshold: spaceman.Swipe.Threshold
     pub update_status: spaceman.runtime.UiUpdateStatus = .Unavailable
     pub update_channel: Option<SettingsWindow.UpdateChannel> = .None
+    pub stamped_channel: Option<SettingsWindow.UpdateChannel> = .None
     pub update_detail: Option<str> = .None
+    pub update_switch_sha256: Option<str> = .None
     pub spacing: spaceman.Spacing = spaceman.Spacing {}
     pub rules_revision: u64 = 0
     pub shortcut_modifier: str = "alt"
@@ -447,6 +461,8 @@ pub enum SettingsWindow.Action {
     CheckForUpdates
     InstallUpdate
     DownloadUpdate
+    SetUpdateChannel { channel: SettingsWindow.UpdateChannel }
+    ConfirmUpdateSwitch { sha256: str }
 }
 
 // ---------------------------------------------------------------------------
@@ -457,9 +473,15 @@ priv fn settings_write_update(
     mut out: Vec<u8>,
     status: spaceman.runtime.UiUpdateStatus,
     channel: Option<SettingsWindow.UpdateChannel>,
+    stamped_channel: Option<SettingsWindow.UpdateChannel>,
     detail: Option<str>,
+    switch_sha256: Option<str>,
 ) {
     let channel_wire = match channel {
+        .None => SM_SETTINGS_CHANNEL_NONE
+        .Some(value) => value.to_wire()
+    }
+    let stamped_wire = match stamped_channel {
         .None => SM_SETTINGS_CHANNEL_NONE
         .Some(value) => value.to_wire()
     }
@@ -471,8 +493,8 @@ priv fn settings_write_update(
         .UpToDate => (SM_SETTINGS_UPDATE_UP_TO_DATE, .None, .None)
         .Downloading => (SM_SETTINGS_UPDATE_DOWNLOADING, .None, .None)
         .Ready { version } => (SM_SETTINGS_UPDATE_READY, .Some(version.clone()), .None)
-        // In-app channel switching is deferred while builds are pinned to SpacemanReleaseChannel.
-        .Switch => (SM_SETTINGS_UPDATE_UNAVAILABLE, .None, .None)
+        .Switch { channel: target_channel, version } =>
+            (SM_SETTINGS_UPDATE_SWITCH, .Some(version.clone()), .Some(target_channel.clone()))
         .Download { version } => (SM_SETTINGS_UPDATE_DOWNLOAD, .Some(version.clone()), .None)
         .Installing => (SM_SETTINGS_UPDATE_INSTALLING, .None, .None)
         .NeedsReopen { version } => (SM_SETTINGS_UPDATE_NEEDS_REOPEN, .Some(version.clone()), detail.clone())
@@ -480,8 +502,12 @@ priv fn settings_write_update(
     }
     wire_write_u8(mut out, tag)
     wire_write_u8(mut out, channel_wire)
+    wire_write_u8(mut out, stamped_wire)
     wire_write_optional_str(mut out, version)
     wire_write_optional_str(mut out, wire_detail)
+    if tag == SM_SETTINGS_UPDATE_SWITCH {
+        wire_write_optional_str(mut out, switch_sha256)
+    }
 }
 
 priv fn settings_flags0(snapshot: SettingsWindow.Snapshot) -> u8 {
@@ -650,7 +676,14 @@ priv fn settings_write_snapshot(
     wire_write_u8(mut out, layout_mode)
     wire_write_u8(mut out, snapshot.swipe_fingers.count())
     wire_write_u8(mut out, snapshot.swipe_threshold.percent())
-    settings_write_update(mut out, snapshot.update_status, snapshot.update_channel, snapshot.update_detail)
+    settings_write_update(
+        mut out,
+        snapshot.update_status,
+        snapshot.update_channel,
+        snapshot.stamped_channel,
+        snapshot.update_detail,
+        snapshot.update_switch_sha256,
+    )
 
     wire_write_i32(mut out, snapshot.spacing.inner)
     wire_write_i32(mut out, snapshot.spacing.top)
@@ -1021,6 +1054,15 @@ priv fn settings_decode_action(payload: [u8]) -> SettingsWindow.Action fails { E
         .InstallUpdate
     } else if cmd == SM_SETTINGS_CMD_DOWNLOAD_UPDATE {
         .DownloadUpdate
+    } else if cmd == SM_SETTINGS_CMD_SET_UPDATE_CHANNEL {
+        let raw = wire_read_u8(payload, mut cursor)?
+        let .Some(channel) = SettingsWindow.UpdateChannel.from_wire(raw) else {
+            fail Error.wire("unknown settings update channel $raw")
+        }
+        .SetUpdateChannel { channel }
+    } else if cmd == SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH {
+        let sha256 = wire_read_str(payload, mut cursor)?
+        .ConfirmUpdateSwitch { sha256 }
     } else {
         fail Error.wire("unknown settings action command $cmd")
     }

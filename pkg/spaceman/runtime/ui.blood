@@ -199,6 +199,30 @@ pub fn UiHudEvent.display_of(
     .None
 }
 
+/// Interactive finger-tracked HUD scrub update (`[labs] swipe_scrub`, #831).
+@derive(Eq, Show)
+pub enum UiHudScrub {
+    /// Fingers are gliding horizontally across `row`'s workspaces at continuous `position`
+    /// (in workspace index units, softly rubber-banded past ends); `selected` is the workspace
+    /// that will commit on release.
+    Active {
+        row: UiHudEvent.Display
+        position: f32
+        selected: spaceman.WorkspaceId
+    }
+    /// Fingers lifted and committed `target`: snap the marker onto `target` while the worker
+    /// performs the single switch.
+    Commit {
+        display_id: str
+        target: spaceman.WorkspaceId
+    }
+    /// Fingers returned to the starting workspace or the gesture cancelled: snap back to the
+    /// active workspace and resume auto-dismiss.
+    Cancel {
+        display_id: str
+    }
+}
+
 /// One workspace chip inside a `UiWindowOverlay.Display`.
 @derive(Eq, Show)
 pub struct UiWindowOverlay.Workspace {

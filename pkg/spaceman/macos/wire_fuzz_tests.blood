@@ -6,7 +6,7 @@ namespace spaceman.macos
 priv struct WireFuzz {
 }
 
-priv const WIRE_FUZZ_KINDS: [u16; 14] = [
+priv const WIRE_FUZZ_KINDS: [u16; 16] = [
     0u16,
     SM_WIRE_DISPLAYS,
     SM_WIRE_OBSERVATION,
@@ -21,6 +21,8 @@ priv const WIRE_FUZZ_KINDS: [u16; 14] = [
     SM_WIRE_WINDOW_OVERLAY,
     SM_WIRE_WINDOWS_AT_POINT,
     SM_WIRE_SETTINGS,
+    SM_WIRE_GHOST_OVERLAY,
+    SM_WIRE_FOCUS_CUES,
 ]
 
 priv const WIRE_FUZZ_EVENT_KINDS: [u16; 10] = [
@@ -549,8 +551,17 @@ priv fn WireFuzz.build_settings_action(
         .CheckForUpdates
     } else if tag == SM_SETTINGS_CMD_INSTALL_UPDATE {
         .InstallUpdate
-    } else {
+    } else if tag == SM_SETTINGS_CMD_DOWNLOAD_UPDATE {
         .DownloadUpdate
+    } else if tag == SM_SETTINGS_CMD_SET_UPDATE_CHANNEL {
+        let raw = (1u64 + tape.pick(3u64)).to_u8()
+        wire_write_u8(mut out, raw)
+        let channel = SettingsWindow.UpdateChannel.from_wire(raw) ?? .Stable
+        .SetUpdateChannel { channel }
+    } else {
+        let sha256 = WireFuzz.text(mut tape)
+        wire_write_str(mut out, sha256)
+        .ConfirmUpdateSwitch { sha256 }
     }
     (out, expected)
 }
@@ -982,8 +993,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     events_test_push_frame(mut ring, SM_EVENT_OVERLAY_ACTION, p_ov)
     samples.push(move p_ov)
 
-    // 8. SettingsAction (random tag inside batch; all 38 tags checked directly below)
-    let batch_tag = (1u64 + tape.pick(38u64)).to_u8()
+    // 8. SettingsAction (random tag inside batch; all 40 tags checked directly below)
+    let batch_tag = (1u64 + tape.pick(40u64)).to_u8()
     let (p_set, exp_set) = WireFuzz.build_settings_action(mut tape, batch_tag)
     events_test_push_frame(mut ring, SM_EVENT_SETTINGS_ACTION, p_set)
     samples.push(move p_set)
@@ -1085,8 +1096,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     if events_decode_batch(0u32, 0u32, WireFuzz.with_trailing(ring, tail)).malformed != 1u32 { return false }
     samples.push(move ring)
 
-    // Exhaustively round-trip all 38 settings action tags + exact framing.
-    for raw_tag in 1u64..39u64 {
+    // Exhaustively round-trip all 40 settings action tags + exact framing.
+    for raw_tag in 1u64..41u64 {
         let (encoded, expected) = WireFuzz.build_settings_action(mut tape, raw_tag.to_u8())
         let .Ok(decoded) = try settings_decode_action(encoded) else { return false }
         if decoded != expected { return false }
@@ -1213,6 +1224,12 @@ priv fn WireFuzz.random_settings_snapshot(mut tape: std.Tape) -> SettingsWindow.
         2 => .Some(.Stable)
         _ => .Some(.Dev)
     }
+    snap.stamped_channel = match tape.pick(4u64) {
+        0 => .None
+        1 => .Some(.Beta)
+        2 => .Some(.Stable)
+        _ => .Some(.Dev)
+    }
     // Intentionally randomized for every status to verify encoder normalization to None.
     snap.update_detail = WireFuzz.optional_text(mut tape)
     snap.spacing = spaceman.Spacing {
@@ -1235,6 +1252,58 @@ priv fn WireFuzz.random_settings_snapshot(mut tape: std.Tape) -> SettingsWindow.
     snap
 }
 
+priv fn WireFuzz.random_ghost_displays(
+    mut tape: std.Tape,
+) -> Vec<spaceman.runtime.UiGhostDisplay> {
+    let count = tape.pick(10u64)
+    let out: Vec<spaceman.runtime.UiGhostDisplay> = []
+    for _ in 0u64..count {
+        let slot_count = tape.pick(6u64)
+        let slots: Vec<spaceman.runtime.UiGhostSlot> = []
+        for _ in 0u64..slot_count {
+            slots.push(spaceman.runtime.UiGhostSlot {
+                key: WireFuzz.u64_value(mut tape)
+                bundle_id: WireFuzz.text(mut tape)
+                frame: WireFuzz.rect(mut tape)
+                single: tape.bool()
+            })
+        }
+        let workspace: Option<spaceman.WorkspaceId> = if tape.bool() {
+            .Some(WireFuzz.workspace(mut tape))
+        } else {
+            .None
+        }
+        out.push(spaceman.runtime.UiGhostDisplay {
+            display_id: WireFuzz.text(mut tape)
+            screen: WireFuzz.rect(mut tape)
+            workspace
+            slots: move slots
+        })
+    }
+    out
+}
+
+priv fn WireFuzz.random_focus_cues(mut tape: std.Tape) -> spaceman.runtime.UiFocusCues {
+    let border: Option<spaceman.runtime.UiFocusBorder> = if tape.bool() {
+        .Some(spaceman.runtime.UiFocusBorder {
+            display_id: WireFuzz.text(mut tape)
+            screen: WireFuzz.rect(mut tape)
+            frame: WireFuzz.rect(mut tape)
+        })
+    } else {
+        .None
+    }
+    let dim_count = tape.pick(10u64)
+    let dimmed: Vec<str> = []
+    for _ in 0u64..dim_count {
+        dimmed.push(WireFuzz.text(mut tape))
+    }
+    spaceman.runtime.UiFocusCues {
+        border: move border
+        dimmed_displays: move dimmed
+    }
+}
+
 priv fn WireFuzz.probe_native(
     mut tape: std.Tape,
     payload: [u8],
@@ -1245,6 +1314,17 @@ priv fn WireFuzz.probe_native(
     let counts: [u32] = std.slice.new<u32>(if tape.bool() { 10u64 } else { 1u64 }, 0u32)
     let set_rc = TestNative.test_settings_decode(payload, mut counts)
     if set_rc != SM_OK && set_rc != SM_ERR_INVALID && set_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    let ghost_counts: [u32] = std.slice.new<u32>(if tape.bool() { 4u64 } else { 1u64 }, 0u32)
+    let ghost_rc = TestNative.test_ghost_overlay_decode(payload, mut ghost_counts)
+    if ghost_rc != SM_OK && ghost_rc != SM_ERR_INVALID && ghost_rc != SM_ERR_BUFFER_TOO_SMALL {
+        return false
+    }
+    let focus_counts: [u32] = std.slice.new<u32>(if tape.bool() { 3u64 } else { 1u64 }, 0u32)
+    let focus_cues_rc = TestNative.test_focus_cues_decode(payload, mut focus_counts)
+    if focus_cues_rc != SM_OK && focus_cues_rc != SM_ERR_INVALID
+        && focus_cues_rc != SM_ERR_BUFFER_TOO_SMALL {
         return false
     }
     let cls = TestNative.test_classify(payload)
@@ -1346,7 +1426,47 @@ priv fn WireFuzz.native_decoders_trial(mut tape: std.Tape) -> bool needs { TestN
             return false
         }
         let mutated_settings = WireFuzz.mutate(mut tape, encoded)
-        WireFuzz.probe_native(mut tape, mutated_settings)
+        if !WireFuzz.probe_native(mut tape, mutated_settings) { return false }
+
+        // Valid GhostOverlay encoded payload must decode with SM_OK, and reject truncation/tail.
+        let ghost_motion: MotionPolicy = if tape.bool() { .Reduced } else { .Full }
+        let ghost_displays = WireFuzz.random_ghost_displays(mut tape)
+        let ghost_encoded = present_encode_ghost_overlay(ghost_displays.view_of(), ghost_motion)
+        let ghost_counts: [u32] = std.slice.new<u32>(4u64, 0u32)
+        if TestNative.test_ghost_overlay_decode(ghost_encoded, mut ghost_counts) != SM_OK {
+            return false
+        }
+        let ghost_cut = tape.pick(ghost_encoded.len())
+        if TestNative.test_ghost_overlay_decode(ghost_encoded[0..ghost_cut], mut ghost_counts)
+            != SM_ERR_INVALID {
+            return false
+        }
+        let ghost_tail = WireFuzz.with_trailing(ghost_encoded, WireFuzz.byte(mut tape))
+        if TestNative.test_ghost_overlay_decode(ghost_tail, mut ghost_counts) != SM_ERR_INVALID {
+            return false
+        }
+        let mutated_ghost = WireFuzz.mutate(mut tape, ghost_encoded)
+        if !WireFuzz.probe_native(mut tape, mutated_ghost) { return false }
+
+        // Valid FocusCues encoded payload must decode with SM_OK, and reject truncation/tail.
+        let focus_motion: MotionPolicy = if tape.bool() { .Reduced } else { .Full }
+        let focus_cues = WireFuzz.random_focus_cues(mut tape)
+        let focus_encoded = present_encode_focus_cues(focus_cues, focus_motion)
+        let focus_counts: [u32] = std.slice.new<u32>(3u64, 0u32)
+        if TestNative.test_focus_cues_decode(focus_encoded, mut focus_counts) != SM_OK {
+            return false
+        }
+        let focus_cut = tape.pick(focus_encoded.len())
+        if TestNative.test_focus_cues_decode(focus_encoded[0..focus_cut], mut focus_counts)
+            != SM_ERR_INVALID {
+            return false
+        }
+        let focus_tail = WireFuzz.with_trailing(focus_encoded, WireFuzz.byte(mut tape))
+        if TestNative.test_focus_cues_decode(focus_tail, mut focus_counts) != SM_ERR_INVALID {
+            return false
+        }
+        let mutated_focus = WireFuzz.mutate(mut tape, focus_encoded)
+        WireFuzz.probe_native(mut tape, mutated_focus)
     }
 }
 

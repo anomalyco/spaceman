@@ -1,0 +1,419 @@
+/// Ported from frozen oracle `src/app/app_loop/scrub.rs` plus `AppLoop` integration tests for
+/// `[labs] swipe_scrub` (#831). Zero capabilities, zero FFI, zero unsafe.
+namespace spaceman.runtime
+
+@derive(Copy)
+priv struct ScrubSuite {
+}
+
+priv fn ScrubSuite.sample_display(
+    id: str,
+    visible: spaceman.WorkspaceId,
+    count: u8,
+) -> UiHudEvent.Display {
+    let order: Vec<spaceman.WorkspaceId> = []
+    let workspaces: Vec<UiHudEvent.Workspace> = []
+    for i in 0..count.to_u64() {
+        let workspace = test_ws((i + 1).to_u8())
+        order.push(workspace)
+        workspaces.push(UiHudEvent.Workspace {
+            workspace
+            fullscreen: false
+            front_tile: .None
+            tiles: []
+            floating: []
+        })
+    }
+    UiHudEvent.Display {
+        id: id.clone()
+        visible: .Some(visible)
+        from: .None
+        workspaces: move workspaces
+        order: move order
+        portrait: false
+    }
+}
+
+test "scrub: position maps interior linearly and rubber bands both ends" {
+    let eps: f32 = 0.00001
+    let loose_eps: f32 = 0.0001
+
+    // Interior travel from index 1 across 4 workspaces [0, 1, 2, 3].
+    let (pos1, sel1) = scrub_position(1, 4, 0.35, 0)
+    assert std.f32.abs(pos1 - 1.35) < eps
+    assert sel1 == 1
+
+    let (pos2, sel2) = scrub_position(1, 4, 1.60, 2)
+    assert std.f32.abs(pos2 - 2.60) < eps
+    assert sel2 == 3
+
+    // Past right boundary: selected clamps to 3, visual position rubber-bands strictly inside
+    // (3.0, 3.0 + SCRUB_MAX_OVERSHOOT).
+    let (pos_small, sel_small) = scrub_position(3, 4, SCRUB_MAX_OVERSHOOT, 0)
+    assert sel_small == 3
+    let expected_half: f32 = 3.0 + SCRUB_MAX_OVERSHOOT / 2.0
+    assert std.f32.abs(pos_small - expected_half) < loose_eps
+
+    let (pos_huge, sel_huge) = scrub_position(3, 4, 50.0, 50)
+    assert sel_huge == 3
+    let right_cap: f32 = 3.0 + SCRUB_MAX_OVERSHOOT
+    assert pos_huge > 3.25 && pos_huge < right_cap
+
+    // Past left boundary: selected clamps to 0, visual position rubber-bands strictly inside
+    // (-SCRUB_MAX_OVERSHOOT, 0.0).
+    let (pos_left, sel_left) = scrub_position(0, 4, -50.0, -50)
+    assert sel_left == 0
+    assert pos_left < -0.25 && pos_left > -SCRUB_MAX_OVERSHOOT
+}
+
+test "scrub: single workspace display stays clamped at zero" {
+    let (pos, sel) = scrub_position(0, 1, 1.0, 1)
+    assert sel == 0
+    assert pos > 0.0 && pos < SCRUB_MAX_OVERSHOOT
+}
+
+test "scrub: rapid chained and reverse flicks override stale snapshot until settled" {
+    provide { LoopHost.Memory } {
+        let now = LoopHost.now()
+        let eps: f32 = 0.00001
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        let ws3 = spaceman.WorkspaceId.three()
+        // Cached snapshot stays stale at visible = 1 while worker runs SelectWorkspace(2).
+        let stale_main = ScrubSuite.sample_display("main", ws1, 4)
+        let stale_secondary = ScrubSuite.sample_display("secondary", ws1, 4)
+        let last_commit: Option<(str, spaceman.WorkspaceId)> = .None
+        let pending = input_queue_default()
+
+        // Flick 1: 1 -> 2 commits SelectWorkspace(2) and records ("main", 2).
+        let .Some(flick1) = active_scrub_begin(stale_main, last_commit, now) else {
+            assert false
+            return
+        }
+        assert flick1.start_index == 0
+        assert flick1.start_workspace == ws1
+        assert flick1.row.visible == .Some(ws1)
+        let _ = active_scrub_update(mut flick1, 0.8, 1, now)
+        let (hud1, committed1) = active_scrub_commit(move flick1, 1)
+        assert hud1 == .Commit { display_id: "main", target: ws2 }
+        assert committed1 == .Some(("main", ws2))
+        assert input_queue_push(
+            mut pending,
+            .Action { action: .SelectWorkspace { workspace: ws2 } },
+        ).is_ok()
+        last_commit = move committed1
+
+        // An aborted pre-commit cycle publishing a stale snapshot while SelectWorkspace(2) is still
+        // queued in pending_inputs must not clear last_commit.
+        scrub_settle_commit(mut last_commit, pending)
+        assert last_commit == .Some(("main", ws2))
+
+        // Pop SelectWorkspace(2) to simulate worker dispatch; snapshot is still stale (ws1).
+        let _ = input_queue_pop(mut pending)
+
+        // Unrelated secondary display is unaffected by main's pending commit.
+        let .Some(sec_scrub) = active_scrub_begin(stale_secondary, last_commit, now) else {
+            assert false
+            return
+        }
+        assert sec_scrub.start_workspace == ws1
+        assert sec_scrub.row.visible == .Some(ws1)
+
+        // Chained forward flick (2 -> 3) before worker finishes starts cleanly from ws2.
+        let .Some(flick2) = active_scrub_begin(stale_main, last_commit, now) else {
+            assert false
+            return
+        }
+        assert flick2.start_index == 1
+        assert flick2.start_workspace == ws2
+        assert flick2.row.visible == .Some(ws2)
+        let updated2 = active_scrub_update(mut flick2, 0.25, 0, now)
+        let .Active { row, position, selected } = move updated2 else {
+            assert false
+            return
+        }
+        assert row.visible == .Some(ws2)
+        assert std.f32.abs(position - 1.25) < eps
+        assert selected == ws2
+        let (_, committed2) = active_scrub_commit(move flick2, 1)
+        assert committed2 == .Some(("main", ws3))
+        last_commit = move committed2
+
+        // Rapid reverse flick (3 -> 2 -> 1).
+        let .Some(flick3) = active_scrub_begin(stale_main, last_commit, now) else {
+            assert false
+            return
+        }
+        assert flick3.start_workspace == ws3
+        let (_, committed3) = active_scrub_commit(move flick3, -1)
+        assert committed3 == .Some(("main", ws2))
+        last_commit = move committed3
+        let .Some(flick4) = active_scrub_begin(stale_main, last_commit, now) else {
+            assert false
+            return
+        }
+        assert flick4.start_workspace == ws2
+        let (_, committed4) = active_scrub_commit(move flick4, -1)
+        assert committed4 == .Some(("main", ws1))
+        last_commit = move committed4
+
+        // Fresh snapshot arrives once worker finishes (queue empty): clears last_commit.
+        scrub_settle_commit(mut last_commit, pending)
+        assert last_commit is .None
+
+        // Workspace-changing actions cancel active scrubs and clear stale last_scrub_commit.
+        assert app_loop_action_changes_workspace(.SwitchWorkspace { workspace: ws1 })
+        assert app_loop_action_changes_workspace(.SelectWorkspace { workspace: ws1 })
+        assert app_loop_action_changes_workspace(.StepWorkspace { step: .Next })
+        assert app_loop_action_changes_workspace(.WorkspaceBackAndForth)
+        assert app_loop_action_changes_workspace(.Swipe {
+            swipe: .Left
+            fingers: .Three
+            point: (0, 0)
+        })
+        assert app_loop_action_changes_workspace(.SwitchTarget {
+            workspace: ws1
+            target: .None
+            origin: .Direct
+        })
+        assert app_loop_action_changes_workspace(.MoveFocusedFollow { workspace: ws2 })
+        assert app_loop_action_changes_workspace(.MoveFocusedStep { step: .Next, follow: .Follow })
+        assert app_loop_action_changes_workspace(.MoveWorkspaceToDisplay { target: .Next })
+        assert !app_loop_action_changes_workspace(.MoveFocused { workspace: ws2 })
+        assert !app_loop_action_changes_workspace(.MoveFocusedStep { step: .Next, follow: .Stay })
+        assert !app_loop_action_changes_workspace(.Retile)
+    }
+}
+
+test "scrub: AppLoop wires swipe_scrub with passive HUD off, idle cancel, hotkey cancel, and disable" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.settings.hud = false
+        init.settings.labs.swipe_scrub = true
+        let agent = AppLoop.new(move init)
+        let configs = LoopHost.TestControl.snapshot_host().swipe_configs
+        assert !configs.is_empty()
+        assert configs[configs.len() - 1].scrub_mode
+
+        // Finish boot retile with cached per-display HUD rows even though passive HUD is off.
+        let _ = LoopHost.TestControl.take_worker_commands()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws3 = spaceman.WorkspaceId.three()
+        let status = test_empty_status()
+        status.active = [ws1, test_ws(6)]
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move status)
+            focus_cues: UiFocusCues.default()
+            scrub_displays: .Some([ScrubSuite.sample_display("main-id", ws1, 4)])
+        })
+        assert agent.tick() == .Continue
+        app_loop_test_settle_boot(mut agent)
+
+        // Ignored while a pointer button is held.
+        let down_host = LoopHost.TestControl.snapshot_host()
+        down_host.is_mouse_down = true
+        LoopHost.TestControl.replace_host(move down_host)
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 0.8, target_offset: 1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert LoopHost.TestControl.recorded_hud_scrubs().is_empty()
+        let up_host = LoopHost.TestControl.snapshot_host()
+        up_host.is_mouse_down = false
+        LoopHost.TestControl.replace_host(move up_host)
+        assert agent.tick() == .Continue
+        app_loop_test_settle_boot(mut agent)
+
+        // Update -> Commit queues one SelectWorkspace(3) and publishes Active then Commit.
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 1.9, target_offset: 2 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub.is_some()
+        assert agent_timer_tolerance_input(agent).automatic_interactive
+
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Commit { steps: 2 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        let scrubs = LoopHost.TestControl.recorded_hud_scrubs()
+        assert scrubs.len() == 2
+        assert scrubs[0] is .Active { selected, .. } && selected == ws3
+        assert scrubs[1] == .Commit { display_id: "main-id", target: ws3 }
+        let commands = LoopHost.TestControl.take_worker_commands()
+        assert commands.len() == 1
+        assert commands[0] is .Action { action: .SelectWorkspace { workspace }, .. }
+            && workspace == ws3
+        assert agent.last_scrub_commit == .Some(("main-id", ws3))
+
+        // Fresh status settles last_scrub_commit once SelectWorkspace(3) has been dispatched.
+        let settled = test_empty_status()
+        settled.active = [ws3, test_ws(6)]
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move settled)
+            focus_cues: UiFocusCues.default()
+            scrub_displays: .Some([ScrubSuite.sample_display("main-id", ws3, 4)])
+        })
+        assert agent.tick() == .Continue
+        assert agent.last_scrub_commit is .None
+
+        // 4 s idle timeout cancels a wedged scrub.
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: -0.9, target_offset: -1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub.is_some()
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(4))
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+        let after_idle = LoopHost.TestControl.recorded_hud_scrubs()
+        assert after_idle[after_idle.len() - 1] == .Cancel { display_id: "main-id" }
+
+        // Hotkey cancels an active scrub and keeps the gesture spent until it ends.
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: -0.9, target_offset: -1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        LoopHost.TestControl.push_action(.Hotkey { id: 999 })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+        assert agent.scrub_spent_at.is_some()
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Cancel
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.scrub_spent_at is .None
+
+        // Disabling swipe_scrub via settings cancels an active scrub and clears cached rows.
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: -0.9, target_offset: -1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub.is_some()
+        let next_settings = SettingsSnapshot.from_config(spaceman.config.Config.default())
+        next_settings.hud = false
+        next_settings.labs.swipe_scrub = false
+        agent_apply_settings(mut agent, move next_settings)
+        assert agent.active_scrub is .None
+        assert agent.scrub_displays is .None
+        let latest_configs = LoopHost.TestControl.snapshot_host().swipe_configs
+        assert !latest_configs[latest_configs.len() - 1].scrub_mode
+    }
+}
+
+test "scrub: externally cancelled gesture stays spent until lift or idle timeout" {
+    provide { LoopHost.Memory, AppLoopInputPort.Memory } {
+        let init = app_loop_test_init()
+        init.settings.hud = false
+        init.settings.labs.swipe_scrub = true
+        let agent = AppLoop.new(move init)
+
+        let _ = LoopHost.TestControl.take_worker_commands()
+        let ws1 = spaceman.WorkspaceId.one()
+        let ws2 = spaceman.WorkspaceId.two()
+        let ws3 = spaceman.WorkspaceId.three()
+        let status = test_empty_status()
+        status.active = [ws1, test_ws(6)]
+        LoopHost.TestControl.push_worker_result(.Status {
+            result: .Ok(move status)
+            focus_cues: UiFocusCues.default()
+            scrub_displays: .Some([ScrubSuite.sample_display("main-id", ws1, 4)])
+        })
+        assert agent.tick() == .Continue
+        app_loop_test_settle_boot(mut agent)
+
+        // Update -> hotkey -> Update -> Commit must not reopen the scrub or queue a switch.
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 1.9, target_offset: 2 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub.is_some()
+
+        LoopHost.TestControl.push_action(.Hotkey { id: 999 })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+        assert agent.scrub_spent_at.is_some()
+        let scrubs_after_hotkey = LoopHost.TestControl.recorded_hud_scrubs().len()
+        let _ = LoopHost.TestControl.take_worker_commands()
+
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 2.1, target_offset: 2 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+        assert LoopHost.TestControl.recorded_hud_scrubs().len() == scrubs_after_hotkey
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Commit { steps: 2 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+        assert agent.scrub_spent_at is .None
+        assert LoopHost.TestControl.recorded_hud_scrubs().len() == scrubs_after_hotkey
+        assert LoopHost.TestControl.take_worker_commands().is_empty()
+
+        // A subsequent Update after Commit starts a fresh scrub normally.
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 0.9, target_offset: 1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub.is_some()
+        let after_fresh = LoopHost.TestControl.recorded_hud_scrubs()
+        assert after_fresh[after_fresh.len() - 1] is .Active { selected, .. } && selected == ws2
+
+        // A gesture's own Cancel does not mark the next gesture spent.
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Cancel
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+        assert agent.scrub_spent_at is .None
+
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 0.9, target_offset: 1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub.is_some()
+
+        // A workspace-changing action also marks the active gesture spent; if the lift is dropped,
+        // the 4 s idle timeout clears the spent latch so a later gesture can begin.
+        LoopHost.TestControl.push_action(.Worker {
+            action: .SelectWorkspace { workspace: ws3 }
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+        assert agent.scrub_spent_at.is_some()
+
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 0.9, target_offset: 1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub is .None
+
+        LoopHost.TestControl.advance_clock(spaceman.duration_from_secs(4))
+        assert agent.tick() == .Continue
+        assert agent.scrub_spent_at is .None
+
+        LoopHost.TestControl.push_action(.SwipeScrub {
+            event: .Update { progress: 0.9, target_offset: 1 }
+            point: (100, 100)
+        })
+        assert agent.tick() == .Continue
+        assert agent.active_scrub.is_some()
+    }
+}

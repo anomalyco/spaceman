@@ -333,8 +333,10 @@ typedef struct SmSettingsSliderRange {
 @property(nonatomic, assign) uint8_t swipeThreshold;
 @property(nonatomic, assign) uint8_t updateStatus;
 @property(nonatomic, assign) uint8_t updateChannel;
+@property(nonatomic, assign) uint8_t stampedChannel;
 @property(nonatomic, copy) NSString *updateVersion;
 @property(nonatomic, copy) NSString *updateDetail;
+@property(nonatomic, copy) NSString *updateSwitchSha256;
 @property(nonatomic, assign) int32_t gapInner;
 @property(nonatomic, assign) int32_t gapTop;
 @property(nonatomic, assign) int32_t gapBottom;

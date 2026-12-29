@@ -190,17 +190,25 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
     if (m.swipeThreshold < 3u || m.swipeThreshold > 40u) {
         ok = false;
     }
-    m.updateStatus = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_UPDATE_FAILED);
+    m.updateStatus = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_UPDATE_SWITCH);
     m.updateChannel = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_CHANNEL_DEV);
+    m.stampedChannel = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_CHANNEL_DEV);
     m.updateVersion = sm_read_opt_nsstring_ok(&r, &ok);
     m.updateDetail = sm_read_opt_nsstring_ok(&r, &ok);
+    if (ok && m.updateStatus == SM_SETTINGS_UPDATE_SWITCH) {
+        m.updateSwitchSha256 = sm_read_opt_nsstring_ok(&r, &ok);
+    }
     if (ok) {
         bool wantsVersion = m.updateStatus == SM_SETTINGS_UPDATE_READY
             || m.updateStatus == SM_SETTINGS_UPDATE_DOWNLOAD
-            || m.updateStatus == SM_SETTINGS_UPDATE_NEEDS_REOPEN;
+            || m.updateStatus == SM_SETTINGS_UPDATE_NEEDS_REOPEN
+            || m.updateStatus == SM_SETTINGS_UPDATE_SWITCH;
+        bool requiresDetail = m.updateStatus == SM_SETTINGS_UPDATE_SWITCH;
         bool allowsDetail = m.updateStatus == SM_SETTINGS_UPDATE_NEEDS_REOPEN
-            || m.updateStatus == SM_SETTINGS_UPDATE_FAILED;
+            || m.updateStatus == SM_SETTINGS_UPDATE_FAILED
+            || m.updateStatus == SM_SETTINGS_UPDATE_SWITCH;
         if ((m.updateVersion != nil) != wantsVersion
+            || (requiresDetail && m.updateDetail == nil)
             || (m.updateDetail != nil && !allowsDetail)) {
             ok = false;
         }
@@ -2042,6 +2050,7 @@ static SmSettingsRule *sm_settings_live_rule(SmSettingsModel *model, SmSettingsR
                 [self selectPane:(NSInteger)SM_SETTINGS_PANE_GENERAL notify:YES];
                 (void)sm_settings_emit((uint8_t)SM_SETTINGS_CMD_DOWNLOAD_UPDATE);
                 break;
+            case SM_SETTINGS_UPDATE_SWITCH:
             case SM_SETTINGS_UPDATE_NEEDS_REOPEN:
                 [self selectPane:(NSInteger)SM_SETTINGS_PANE_GENERAL notify:YES];
                 [self revealAnchor:@"updates"];
@@ -2207,6 +2216,11 @@ static SmSettingsRule *sm_settings_live_rule(SmSettingsModel *model, SmSettingsR
                 break;
             case SM_SETTINGS_UPDATE_DOWNLOAD:
                 label = @"Download update";
+                hasDot = YES;
+                dotColor = pal.accent;
+                break;
+            case SM_SETTINGS_UPDATE_SWITCH:
+                label = @"Review switch";
                 hasDot = YES;
                 dotColor = pal.accent;
                 break;

@@ -163,5 +163,16 @@ priv fn published_status(
     } else {
         UiFocusCues.default()
     }
-    .Status { result: move result, focus_cues: move focus_cues }
+    let scrub_displays: Option<Vec<UiHudEvent.Display>> =
+        if labs.swipe_scrub && runtime.gesture.is_none() {
+            let snapshot = hud_for(runtime, spaceman.WorkspaceId.one(), .Workspace, .None, outputs)
+            .Some(move snapshot.displays)
+        } else {
+            .None
+        }
+    .Status {
+        result: move result
+        focus_cues: move focus_cues
+        scrub_displays: move scrub_displays
+    }
 }

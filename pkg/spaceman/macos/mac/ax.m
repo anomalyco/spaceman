@@ -21,9 +21,6 @@
 /* `SZOMB` from `<sys/proc.h>`: exited process awaiting parent reap. */
 #define SM_ZOMBIE_PROCESS_STATUS 5u
 
-/* `NSNormalWindowLevel (0) - 1`: Ghost Slots launch-reservation overlay. */
-#define SM_LAYER_GHOST (-1)
-
 /* A real Dock tile strip is always thinner than this along its short edge;
  * macOS 26/27's full-display Dock backdrop spans the entire screen (#729). */
 #define SM_DOCK_STRIP_MAX_THICKNESS 200

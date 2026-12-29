@@ -75,6 +75,7 @@ pub struct SwipeMonitorConfig {
     pub mode: SwipeMonitorMode
     pub fingers: spaceman.Fingers
     pub threshold: spaceman.Swipe.Threshold
+    pub scrub_mode: bool
 }
 
 /// Main-thread settings read from `config.toml` at startup and whenever the background probe
@@ -212,6 +213,7 @@ pub service LoopHost {
     // UI publish and host callbacks
     fn publish_snapshot(move snapshot: UiAgentSnapshot, config: ConfigChange)
     fn publish_hud(move event: UiHudEvent)
+    fn publish_hud_scrub(move scrub: UiHudScrub)
     fn publish_toast(move toast: UiHudEvent.Toast)
     fn publish_window_overlay(move news: UiWindowOverlay.News)
     fn publish_drag_outline(outline: Option<UiDragOutline>)

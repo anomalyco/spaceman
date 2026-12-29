@@ -99,6 +99,8 @@ priv struct SettingsHostState {
     priv build_version: str
     priv update_channel: Option<spaceman.macos.SettingsWindow.UpdateChannel> = .None
     priv update_rejection: Option<str> = .None
+    priv update_switch_sha256: Option<str> = .None
+    priv pending_confirm_switches: Vec<str> = []
 }
 
 priv fn settings_host_state_new(
@@ -272,12 +274,18 @@ priv fn settings_secure_input_pauses(shortcuts: spaceman.Shortcuts) -> bool {
 /// Single source of truth for which `LabFeature` switches are wired in this build.
 priv fn settings_lab_is_supported(feature: spaceman.LabFeature) -> bool {
     match feature {
-        .WindowOverlay | .Scratchpad | .FocusFollowsMouse | .Activity => true
-        .FocusBorder | .DimInactiveDisplays | .CommandTab | .SwipeScrub => false
+        .WindowOverlay
+        | .Scratchpad
+        | .FocusFollowsMouse
+        | .FocusBorder
+        | .DimInactiveDisplays
+        | .SwipeScrub
+        | .Activity => true
+        .CommandTab => false
     }
 }
 
-/// Maps a `SetLab` key to a supported `LabFeature`, refusing the 4 deferred labs.
+/// Maps a `SetLab` key to a supported `LabFeature`, refusing the deferred `CommandTab` lab.
 priv fn settings_supported_lab(key: str) -> Option<spaceman.LabFeature> {
     let .Some(feature) = spaceman.LabFeature.parse(key) else {
         return .None
@@ -344,16 +352,23 @@ priv fn settings_build_labs(
         settings_lab_row(labs, SettingsLabSpec {
             feature: .FocusBorder
             slug: "focus-border"
-            group: "Not in this build"
+            group: "Focus"
             title: "Focus border"
             subtitle: "Highlights the focused window with a subtle ring"
         }),
         settings_lab_row(labs, SettingsLabSpec {
             feature: .DimInactiveDisplays
             slug: "dim-inactive-displays"
-            group: "Not in this build"
+            group: "Focus"
             title: "Dim inactive displays"
             subtitle: "Dims displays you are not typing on"
+        }),
+        settings_lab_row(labs, SettingsLabSpec {
+            feature: .SwipeScrub
+            slug: "swipe-scrub"
+            group: "Switching"
+            title: "Interactive swipe picker"
+            subtitle: "Glides across workspaces in the HUD while swiping"
         }),
         settings_lab_row(labs, SettingsLabSpec {
             feature: .CommandTab
@@ -361,13 +376,6 @@ priv fn settings_build_labs(
             group: "Not in this build"
             title: "Command-Tab switcher"
             subtitle: "Cycles windows across every workspace, most recent first"
-        }),
-        settings_lab_row(labs, SettingsLabSpec {
-            feature: .SwipeScrub
-            slug: "swipe-scrub"
-            group: "Not in this build"
-            title: "Interactive swipe picker"
-            subtitle: "Glides across workspaces in the HUD while swiping"
         }),
     ]
 }

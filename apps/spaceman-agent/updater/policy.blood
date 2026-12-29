@@ -66,6 +66,23 @@ pub fn Updater.Channel.to_str(channel: Updater.Channel) -> str {
     }
 }
 
+pub fn Updater.Channel.from_config(channel: spaceman.UpdateChannel) -> Updater.Channel {
+    match channel {
+        .Stable => .Stable
+        .Dev => .Dev
+    }
+}
+
+pub fn Updater.Channel.from_settings_channel(
+    channel: spaceman.macos.SettingsWindow.UpdateChannel,
+) -> Updater.Channel {
+    match channel {
+        .Beta => .Beta
+        .Stable => .Stable
+        .Dev => .Dev
+    }
+}
+
 pub fn Updater.Channel.to_settings_channel(
     channel: Updater.Channel,
 ) -> spaceman.macos.SettingsWindow.UpdateChannel {
@@ -73,6 +90,36 @@ pub fn Updater.Channel.to_settings_channel(
         .Beta => .Beta
         .Stable => .Stable
         .Dev => .Dev
+    }
+}
+
+/// Whether a build stamped with `stamped` may select `target` as its update channel.
+/// `beta` is only reachable from a `beta`-stamped build because `config.toml` rejects `"beta"`.
+pub fn Updater.Channel.allows_target(
+    stamped: Updater.Channel,
+    target: Updater.Channel,
+) -> bool {
+    match target {
+        .Beta => stamped is .Beta
+        .Stable | .Dev => true
+    }
+}
+
+/// Resolves the target release channel for a build stamped with `stamped`.
+/// `beta`-stamped builds stay on `beta` while `settings.update_channel` is omitted from
+/// `config.toml`, and follow an explicit `stable` or `dev` override. `stable`- and
+/// `dev`-stamped builds follow `config.update_channel()` (default `stable`).
+pub fn Updater.resolve_target_channel(
+    stamped: Updater.Channel,
+    config: spaceman.config.Config,
+) -> Updater.Channel {
+    match stamped {
+        .Beta => if config.update_channel_explicit() {
+            Updater.Channel.from_config(config.update_channel())
+        } else {
+            .Beta
+        }
+        .Stable | .Dev => Updater.Channel.from_config(config.update_channel())
     }
 }
 
@@ -147,14 +194,25 @@ pub fn Updater.Eligibility.settings_channel(
 /// CLI options accepted by the hidden `--internal-update-check` subprocess.
 @derive(Eq, Show)
 pub struct Updater.CheckOptions {
-    priv cleanup: Updater.CleanupMode
-    priv keep_name: Option<str>
+    priv cleanup: Updater.CleanupMode = .Skip
+    priv keep_name: Option<str> = .None
+    priv target_channel: Option<Updater.Channel> = .None
+    priv confirmed_sha256: Option<str> = .None
+}
+
+/// CLI options accepted by the hidden `--internal-update-stage` subprocess.
+@derive(Eq, Show)
+pub struct Updater.StageOptions {
+    priv target_channel: Option<Updater.Channel> = .None
+    priv confirmed_sha256: Option<str> = .None
 }
 
 /// Resolved inputs for `run_internal_update_check_with`.
 @derive(Eq, Show)
 pub struct Updater.CheckArgs {
     priv method: Updater.Method = .Direct
+    priv home_channel: Option<Updater.Channel> = .None
+    priv confirmed_sha256: Option<str> = .None
     priv bundle_path: str
     priv exe_path: str
     priv updates_dir: str
@@ -165,6 +223,8 @@ pub struct Updater.CheckArgs {
 /// Resolved inputs for `run_internal_update_stage_with`.
 @derive(Eq, Show)
 pub struct Updater.StageArgs {
+    priv home_channel: Option<Updater.Channel> = .None
+    priv confirmed_sha256: Option<str> = .None
     priv bundle_path: str
     priv exe_path: str
     priv updates_dir: str
@@ -176,6 +236,7 @@ pub struct Updater.StageArgs {
 pub enum Updater.Event {
     UpToDate
     Available { version: str, sha256: str, url: str }
+    Switch { channel: Updater.Channel, version: str, sha256: str }
     Staged { version: str, sha256: str, exe_sha256: str, stage_dir: str }
     Applied { version: str }
     Rollback { stage_dir: str }
@@ -220,7 +281,7 @@ priv fn has_ascii_control(text: str) -> bool {
 }
 
 /// Evaluates the 10-row updater eligibility matrix in strict top-to-bottom order.
-/// Stamped builds are always pinned to their stamped `SpacemanReleaseChannel`.
+/// The returned channel is the build's stamped home `SpacemanReleaseChannel`.
 pub fn Updater.classify(probe: Updater.BundleProbe) -> Updater.Eligibility {
     if probe.updates_disabled {
         return .Disabled { status: .Unavailable }
@@ -284,6 +345,26 @@ priv fn updater_config(channel: Updater.Channel, version: str) -> release.Config
         allow_insecure_loopback: false
         max_archive_bytes: UPDATER_MAX_ARCHIVE_BYTES
     }
+}
+
+/// True when `version` matches `0.0.0-dev-<digits>`, the manifest version emitted by legacy Rust
+/// `dev` releases whose `Info.plist` carries the `major.minor.patch` Cargo version.
+priv fn is_legacy_dev_manifest_version(version: str) -> bool {
+    let prefix = "0.0.0-dev-"
+    if !version.starts_with(prefix) || version.len() <= prefix.len() || !release.is_version(version) {
+        return false
+    }
+    for i in prefix.len()..version.len() {
+        if !std.text.is_ascii_digit(version.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `version` is a valid Release v1 `major.minor.patch` SemVer with no prerelease suffix.
+priv fn is_plain_semver(version: str) -> bool {
+    release.is_version(version) && !version.contains("-") && !version.contains("+")
 }
 
 /// Minimal sanitized environment passed to updater child tools and the relaunch shell.
@@ -510,6 +591,7 @@ pub fn Updater.Event.encode(event: Updater.Event) -> str {
     match event {
         .UpToDate => "UP_TO_DATE"
         .Available { version, sha256, url } => "AVAILABLE\t$version\t$sha256\t$url"
+        .Switch { channel, version, sha256 } => "SWITCH\t${channel.to_str()}\t$version\t$sha256"
         .Staged { version, sha256, exe_sha256, stage_dir } =>
             "STAGED\t$version\t$sha256\t$exe_sha256\t$stage_dir"
         .Applied { version } => "APPLIED\t$version"
@@ -551,6 +633,19 @@ pub fn Updater.Event.parse(line: str, bundle_path: str) -> Option<Updater.Event>
             version: version.clone()
             sha256: sha256.clone()
             url: url.clone()
+        })
+    } else if tag == "SWITCH" {
+        if parts.len() != 4u64 { return .None }
+        let .Some(channel) = Updater.Channel.parse(parts[1u64]) else { return .None }
+        let version = parts[2u64]
+        let sha256 = parts[3u64]
+        if !release.is_version(version) || !release.is_sha256(sha256) {
+            return .None
+        }
+        .Some(.Switch {
+            channel
+            version: version.clone()
+            sha256: sha256.clone()
         })
     } else if tag == "REJECTED" {
         if parts.len() != 3u64 { return .None }
@@ -603,10 +698,13 @@ pub fn Updater.Event.parse(line: str, bundle_path: str) -> Option<Updater.Event>
 }
 
 /// Parses `--internal-update-check` arguments (including `decoded[0]`).
-/// Accepts only optional `--cleanup` and optional `--keep <staging-basename>`.
+/// Accepts only optional `--cleanup`, `--keep <staging-basename>`, `--channel <beta|stable|dev>`,
+/// and `--confirm-sha256 <64-lower-hex>` (requires `--channel`).
 priv fn parse_internal_check_args(decoded: [str]) -> std.Result<Updater.CheckOptions, str> {
     let cleanup: Updater.CleanupMode = .Skip
     let keep_name: Option<str> = .None
+    let target_channel: Option<Updater.Channel> = .None
+    let confirmed_sha256: Option<str> = .None
     let i: u64 = 1u64
     while i < decoded.len() {
         let arg = decoded[i]
@@ -626,9 +724,69 @@ priv fn parse_internal_check_args(decoded: [str]) -> std.Result<Updater.CheckOpt
             }
             keep_name = .Some(raw_keep.clone())
             i += 2u64
+        } else if arg == "--channel" {
+            if target_channel.is_some() || i + 1u64 >= decoded.len() {
+                return .Err("--internal-update-check --channel requires one channel name")
+            }
+            let .Some(parsed) = Updater.Channel.parse(decoded[i + 1u64]) else {
+                return .Err("--internal-update-check channel is invalid")
+            }
+            target_channel = .Some(parsed)
+            i += 2u64
+        } else if arg == "--confirm-sha256" {
+            if confirmed_sha256.is_some() || i + 1u64 >= decoded.len() {
+                return .Err("--internal-update-check --confirm-sha256 requires one SHA-256 digest")
+            }
+            let raw_sha = decoded[i + 1u64]
+            if !release.is_sha256(raw_sha) {
+                return .Err("--internal-update-check confirm SHA-256 is invalid")
+            }
+            confirmed_sha256 = .Some(raw_sha.clone())
+            i += 2u64
         } else {
             return .Err("--internal-update-check does not accept argument: $arg")
         }
     }
-    .Ok(Updater.CheckOptions { cleanup, keep_name })
+    if confirmed_sha256.is_some() && target_channel.is_none() {
+        return .Err("--internal-update-check --confirm-sha256 requires --channel")
+    }
+    .Ok(Updater.CheckOptions { cleanup, keep_name, target_channel, confirmed_sha256 })
+}
+
+/// Parses `--internal-update-stage` arguments (including `decoded[0]`).
+/// Accepts only optional `--channel <beta|stable|dev>` and `--confirm-sha256 <64-lower-hex>`
+/// (requires `--channel`).
+priv fn parse_internal_stage_args(decoded: [str]) -> std.Result<Updater.StageOptions, str> {
+    let target_channel: Option<Updater.Channel> = .None
+    let confirmed_sha256: Option<str> = .None
+    let i: u64 = 1u64
+    while i < decoded.len() {
+        let arg = decoded[i]
+        if arg == "--channel" {
+            if target_channel.is_some() || i + 1u64 >= decoded.len() {
+                return .Err("--internal-update-stage --channel requires one channel name")
+            }
+            let .Some(parsed) = Updater.Channel.parse(decoded[i + 1u64]) else {
+                return .Err("--internal-update-stage channel is invalid")
+            }
+            target_channel = .Some(parsed)
+            i += 2u64
+        } else if arg == "--confirm-sha256" {
+            if confirmed_sha256.is_some() || i + 1u64 >= decoded.len() {
+                return .Err("--internal-update-stage --confirm-sha256 requires one SHA-256 digest")
+            }
+            let raw_sha = decoded[i + 1u64]
+            if !release.is_sha256(raw_sha) {
+                return .Err("--internal-update-stage confirm SHA-256 is invalid")
+            }
+            confirmed_sha256 = .Some(raw_sha.clone())
+            i += 2u64
+        } else {
+            return .Err("--internal-update-stage does not accept argument: $arg")
+        }
+    }
+    if confirmed_sha256.is_some() && target_channel.is_none() {
+        return .Err("--internal-update-stage --confirm-sha256 requires --channel")
+    }
+    .Ok(Updater.StageOptions { target_channel, confirmed_sha256 })
 }

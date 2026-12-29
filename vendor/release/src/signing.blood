@@ -88,12 +88,56 @@ pub fn audit_unpacked_symlinks(bundle: str) needs { std.sys.Fs } fails { Fault }
     walk(root, root, 0, mut remaining)?
 }
 
+/// True when `s` matches `0.0.0-dev-<digits>`, the manifest version emitted by legacy Rust `dev`
+/// builds whose `Info.plist` keeps the `major.minor.patch` crate version.
+priv fn is_legacy_dev_manifest_version(s: str) -> bool {
+    let prefix = "0.0.0-dev-"
+    if !s.starts_with(prefix) || s.len() <= prefix.len() || !is_version(s) {
+        return false
+    }
+    for i in prefix.len()..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` is a valid Release v1 SemVer with no prerelease or build suffix.
+priv fn is_plain_semver(s: str) -> bool {
+    if !is_version(s) { return false }
+    let parsed = semver.Version.parse(s) ?? return false
+    !parsed.is_prerelease() && !parsed.has_build()
+}
+
+/// True only when `plutil` confirms `key` is absent from `path`. Fails closed on spawn errors,
+/// timeouts, wrong types, or present values (including empty strings).
+priv fn plist_key_absent(path: str, key: str) -> bool needs { std.sys.Process } {
+    let cmd = tool("/usr/bin/plutil", [
+        "-extract", key.clone(), "raw", "-expect", "string", "-n", "-o", "-", "--", path.clone(),
+    ], 5)
+    let result = std.sys.Process.run_status(cmd) ?? return false
+    if result.timed_out { return false }
+    (result.status is .Code { code: 1 }) && result.stderr.contains("No value at that key path")
+}
+
 priv fn verify_bundle(bundle: str, expected_version: str, policy: SigningPolicy)
     needs { std.sys.Fs, std.sys.Process, Signature } fails { Fault } {
     policy.validate()?
     audit_unpacked_symlinks(bundle)?
     let plist = bundle_plist(bundle, policy.bundle_id())?
     let version = plist_string(plist, "CFBundleShortVersionString", .Version)?
-    if version != expected_version || !is_version(version) { fail .Version }
+    if !is_version(version) { fail .Version }
+    if version != expected_version {
+        // Legacy Rust `dev` releases of `anomaly.spaceman` publish `0.0.0-dev-<run>` in the
+        // manifest while keeping the `major.minor.patch` Cargo version in `Info.plist` and
+        // omitting `SpacemanReleaseChannel`. Callers still enforce channel and switch policy, and
+        // SHA-256, bundle ID, symlink audit, and `Signature.verify` remain mandatory.
+        let allow_legacy_dev = policy.bundle_id() == "anomaly.spaceman"
+            && is_legacy_dev_manifest_version(expected_version)
+            && is_plain_semver(version)
+            && plist_key_absent(plist, "SpacemanReleaseChannel")
+        if !allow_legacy_dev { fail .Version }
+    }
     Signature.verify(bundle, policy)?
 }

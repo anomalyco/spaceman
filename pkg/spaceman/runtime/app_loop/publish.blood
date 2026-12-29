@@ -94,6 +94,10 @@ priv fn agent_apply_settings(
     agent.swipe_fingers = swipe_fingers
     agent.swipe_threshold = swipe_threshold
     agent.trackpad_swipe_suppress_scroll = suppress_scroll
+    if labs.swipe_scrub && !agent.swipe_scrub {
+        LoopHost.invalidate_events()
+    }
+    agent.swipe_scrub = labs.swipe_scrub
     let focus_cues_changed = agent.focus_border != labs.focus_border
         || agent.dim_inactive_displays != labs.dim_inactive_displays
     agent.focus_border = labs.focus_border
@@ -105,6 +109,10 @@ priv fn agent_apply_settings(
         agent_sync_focus_cues(mut agent)
     }
     agent_sync_swipe_monitor(mut agent)
+    if !agent.swipe_scrub {
+        agent.scrub_displays = .None
+        agent_cancel_active_scrub(mut agent)
+    }
     LoopHost.set_status_visible(if menu_bar_icon != .Off { .On } else { .Off })
     agent.focus_follows_mouse = labs.focus_follows_mouse
     hover_tracker_interrupt(mut agent.hover)

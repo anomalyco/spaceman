@@ -76,6 +76,14 @@ pub service Host {
         outline: Option<spaceman.runtime.UiDragOutline>,
         motion: MotionPolicy,
     ) fails { Error }
+    fn apply_ghost_overlay(
+        displays: [spaceman.runtime.UiGhostDisplay],
+        motion: MotionPolicy,
+    ) fails { Error }
+    fn apply_focus_cues(
+        cues: spaceman.runtime.UiFocusCues,
+        motion: MotionPolicy,
+    ) fails { Error }
     fn apply_settings(command: SettingsWindow.Command) fails { Error }
     fn show_permission_guide()
     fn close_permission_guide()
@@ -481,7 +489,7 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             enabled
             fingers: config.fingers.count()
             threshold_pct: config.threshold.percent()
-            scrub_mode: 0u8
+            scrub_mode: if config.scrub_mode { 1u8 } else { 0u8 }
             suppress_scroll: suppress
             pad0: 0u8
             pad1: 0u8
@@ -557,6 +565,26 @@ pub layer Host.Live: Host needs { MainNative, WorkerNative } {
             }
         }
         if rc != SM_OK { fail error_from_status(rc, "drag_overlay_apply") }
+    }
+
+    fn apply_ghost_overlay(
+        displays: [spaceman.runtime.UiGhostDisplay],
+        motion: MotionPolicy,
+    ) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = present_encode_ghost_overlay(displays, motion)
+        let rc = MainNative.ghost_overlay_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "ghost_overlay_apply") }
+    }
+
+    fn apply_focus_cues(
+        cues: spaceman.runtime.UiFocusCues,
+        motion: MotionPolicy,
+    ) fails { Error } {
+        if !(std.os.target() is .MacOs) { fail Error.unsupported() }
+        let payload = present_encode_focus_cues(cues, motion)
+        let rc = MainNative.focus_cues_apply(payload)
+        if rc != SM_OK { fail error_from_status(rc, "focus_cues_apply") }
     }
 
     fn apply_settings(command: SettingsWindow.Command) fails { Error } {

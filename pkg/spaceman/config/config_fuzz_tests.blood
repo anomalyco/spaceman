@@ -183,7 +183,7 @@ priv fn ConfigFuzz.pick_modifier(mut tape: std.Tape) -> spaceman.Modifiers {
 
 priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -> Edit {
     let revision = source_revision(source)
-    match tape.pick(22) {
+    match tape.pick(23) {
         0 => .SetHud { state: ConfigFuzz.pick_toggle(mut tape) }
         1 => .SetHudMode { mode: CONFIG_FUZZ_HUD_MODES[tape.pick(3)] }
         2 => .SetHudPosition { position: if tape.bool() { .Bottom } else { .Top } }
@@ -257,6 +257,13 @@ priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -
                 active_named
             }
         }
+        21 => .SetUpdateChannel {
+            channel: match tape.pick(3) {
+                0 => .None
+                1 => .Some(.Stable)
+                _ => .Some(.Dev)
+            }
+        }
         _ => .ResetShortcuts
     }
 }
@@ -279,6 +286,7 @@ priv fn ConfigFuzz.must_succeed(edit: Edit) -> bool {
         | .SetMouseFollowsFocus
         | .SetPauseOnBuiltinDisplay
         | .SetLayout
+        | .SetUpdateChannel
         | .SetPerDisplayWorkspaces
         | .SetSwipeMode
         | .SetSwipeThreshold
@@ -395,6 +403,10 @@ priv fn ConfigFuzz.check_postcondition(
         .SetMouseFollowsFocus { mode } => after.mouse_follows_focus() == mode
         .SetPauseOnBuiltinDisplay { state } => after.pause_on_builtin_display() == state.is_on()
         .SetLayout { mode } => after.layout() == mode
+        .SetUpdateChannel { channel } => match channel {
+            .Some(value) => after.update_channel() == value && after.update_channel_explicit()
+            .None => after.update_channel() == .Stable && !after.update_channel_explicit()
+        }
         .SetSpacing { spacing } => after.spacing() == spacing
         .SetPerDisplayWorkspaces { state } => after.per_display_workspaces() == state.is_on()
         .SetWorkspaceMonitor { workspace, selector, absent_default } => {

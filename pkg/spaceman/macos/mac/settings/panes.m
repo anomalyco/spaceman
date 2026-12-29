@@ -151,6 +151,19 @@ static NSString *sm_active_workspaces_text(SmSettingsModel *m) {
         : [NSString stringWithFormat:@"Active on workspaces %@", joined];
 }
 
+static NSString *sm_update_channel_name(uint8_t channel) {
+    switch (channel) {
+        case SM_SETTINGS_CHANNEL_BETA:
+            return @"Beta";
+        case SM_SETTINGS_CHANNEL_STABLE:
+            return @"Stable";
+        case SM_SETTINGS_CHANNEL_DEV:
+            return @"Dev";
+        default:
+            return nil;
+    }
+}
+
 static NSString *sm_update_channel_detail(uint8_t channel) {
     switch (channel) {
         case SM_SETTINGS_CHANNEL_BETA:
@@ -164,6 +177,35 @@ static NSString *sm_update_channel_detail(uint8_t channel) {
     }
 }
 
+static NSString *sm_update_channel_copy(uint8_t channel) {
+    switch (channel) {
+        case SM_SETTINGS_CHANNEL_BETA:
+            return @"Early preview releases";
+        case SM_SETTINGS_CHANNEL_STABLE:
+            return @"Tested releases";
+        case SM_SETTINGS_CHANNEL_DEV:
+            return @"Every change merged to dev";
+        default:
+            return nil;
+    }
+}
+
+static NSString *sm_update_switch_channel_label(NSString *raw, uint8_t fallback) {
+    if ([raw isEqualToString:@"beta"]) {
+        return @"Beta";
+    }
+    if ([raw isEqualToString:@"stable"]) {
+        return @"Stable";
+    }
+    if ([raw isEqualToString:@"dev"]) {
+        return @"Dev";
+    }
+    if (raw.length > 0) {
+        return raw;
+    }
+    return sm_update_channel_name(fallback) ?: @"channel";
+}
+
 static void sm_settings_build_updates_card(SmSettingsPaneView *v, SmSettingsModel *m) {
     NSString *ch = sm_update_channel_detail(m.updateChannel);
     NSString *title = @"Updates unavailable";
@@ -172,6 +214,7 @@ static void sm_settings_build_updates_card(SmSettingsPaneView *v, SmSettingsMode
     NSString *buttonLabel = nil;
     SmSettingsButtonTone buttonTone = SmSettingsButtonStandard;
     uint8_t buttonCmd = 0u;
+    NSString *switchSha = nil;
 
     switch (m.updateStatus) {
         case SM_SETTINGS_UPDATE_SOURCE_BUILD:
@@ -207,6 +250,16 @@ static void sm_settings_build_updates_card(SmSettingsPaneView *v, SmSettingsMode
             buttonTone = SmSettingsButtonAccent;
             buttonCmd = (uint8_t)SM_SETTINGS_CMD_INSTALL_UPDATE;
             break;
+        case SM_SETTINGS_UPDATE_SWITCH: {
+            NSString *targetLabel = sm_update_switch_channel_label(m.updateDetail, m.updateChannel);
+            title = [NSString stringWithFormat:@"Spaceman %@ is on %@", m.updateVersion ?: @"", targetLabel];
+            detail = @"Switching installs it";
+            buttonLabel = [NSString stringWithFormat:@"Switch to %@", targetLabel];
+            buttonTone = SmSettingsButtonAccent;
+            buttonCmd = (uint8_t)SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH;
+            switchSha = [m.updateSwitchSha256 copy] ?: @"";
+            break;
+        }
         case SM_SETTINGS_UPDATE_DOWNLOAD:
             title = [NSString stringWithFormat:@"Spaceman %@ is out", m.updateVersion ?: @""];
             detail = @"Move Spaceman to Applications to update in place";
@@ -248,12 +301,83 @@ static void sm_settings_build_updates_card(SmSettingsPaneView *v, SmSettingsMode
     NSRect updateRow = sm_b_row(v, detail.length > 0 ? SM_DS_DESC_ROW_H : SM_DS_ROW_H);
     CGFloat trailingW = 0.0;
     if (buttonLabel != nil) {
-        CGFloat buttonW = sm_b_row_buttons(v, updateRow, @"general.updates", @[ buttonLabel ], @[ @"" ], buttonTone,
-            SM_EMIT_BUTTON_BLOCK(buttonCmd));
+        CGFloat buttonW = 0.0;
+        if (buttonCmd == (uint8_t)SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH) {
+            NSString *offerSha = switchSha ?: @"";
+            buttonW = sm_b_row_buttons(v, updateRow, @"general.updates", @[ buttonLabel ], @[ @"" ], buttonTone,
+                ^(SmSettingsPaneView *pv_, NSInteger index_) {
+                    SM_SETTINGS_UNUSED(pv_);
+                    SM_SETTINGS_UNUSED(index_);
+                    SmBuf b;
+                    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH);
+                    sm_settings_buf_put_nsstring(&b, offerSha);
+                    (void)sm_settings_buf_send(&b);
+                });
+        } else {
+            buttonW = sm_b_row_buttons(v, updateRow, @"general.updates", @[ buttonLabel ], @[ @"" ], buttonTone,
+                SM_EMIT_BUTTON_BLOCK(buttonCmd));
+        }
         trailingW = buttonW + 12.0;
     }
     sm_b_row_text(v, updateRow, @"arrow.triangle.2.circlepath", title, detail, detailInk, trailingW);
     sm_b_anchor(v, @"updates", updateRow);
+
+    BOOL updatesEnabled = m.updateStatus != SM_SETTINGS_UPDATE_SOURCE_BUILD
+        && m.updateStatus != SM_SETTINGS_UPDATE_UNAVAILABLE
+        && m.stampedChannel != SM_SETTINGS_CHANNEL_NONE;
+    if (updatesEnabled) {
+        BOOL isBetaBuild = m.stampedChannel == SM_SETTINGS_CHANNEL_BETA;
+        NSArray<NSString *> *channelLabels = isBetaBuild
+            ? @[ @"Beta", @"Stable", @"Dev" ]
+            : @[ @"Stable", @"Dev" ];
+        NSInteger selected = 0;
+        if (isBetaBuild) {
+            if (m.updateChannel == SM_SETTINGS_CHANNEL_STABLE) {
+                selected = 1;
+            } else if (m.updateChannel == SM_SETTINGS_CHANNEL_DEV) {
+                selected = 2;
+            }
+        } else if (m.updateChannel == SM_SETTINGS_CHANNEL_DEV) {
+            selected = 1;
+        }
+        NSInteger shown = (NSInteger)llround([v optimisticValueForKey:@"general.updateChannel" fallback:(double)selected]);
+        uint8_t shownChannel = (uint8_t)SM_SETTINGS_CHANNEL_STABLE;
+        if (isBetaBuild) {
+            shownChannel = shown == 0 ? (uint8_t)SM_SETTINGS_CHANNEL_BETA
+                : (shown == 2 ? (uint8_t)SM_SETTINGS_CHANNEL_DEV : (uint8_t)SM_SETTINGS_CHANNEL_STABLE);
+        } else if (shown == 1) {
+            shownChannel = (uint8_t)SM_SETTINGS_CHANNEL_DEV;
+        }
+        NSString *channelCopy = sm_update_channel_copy(shownChannel);
+        NSRect channelRow = sm_b_row(v, channelCopy.length > 0 ? SM_DS_DESC_ROW_H : SM_DS_ROW_H);
+        sm_b_row_text(v, channelRow, @"arrow.triangle.branch", @"Update channel", channelCopy, SmSettingsInkSecondary,
+            sm_settings_segmented_w(channelLabels, SmSettingsSegmentRegular) + 12.0);
+        sm_b_segmented(v, channelRow, @"general.updateChannel", channelLabels, selected,
+            ^BOOL(SmSettingsPaneView *pv, NSInteger index) {
+                SM_SETTINGS_UNUSED(pv);
+                uint8_t wire = 0u;
+                if (isBetaBuild) {
+                    if (index == 0) {
+                        wire = (uint8_t)SM_SETTINGS_CHANNEL_BETA;
+                    } else if (index == 1) {
+                        wire = (uint8_t)SM_SETTINGS_CHANNEL_STABLE;
+                    } else if (index == 2) {
+                        wire = (uint8_t)SM_SETTINGS_CHANNEL_DEV;
+                    }
+                } else {
+                    if (index == 0) {
+                        wire = (uint8_t)SM_SETTINGS_CHANNEL_STABLE;
+                    } else if (index == 1) {
+                        wire = (uint8_t)SM_SETTINGS_CHANNEL_DEV;
+                    }
+                }
+                if (wire == 0u) {
+                    return NO;
+                }
+                return sm_settings_emit_u8((uint8_t)SM_SETTINGS_CMD_SET_UPDATE_CHANNEL, wire) ? YES : NO;
+            });
+        sm_b_anchor(v, @"update-channel", channelRow);
+    }
     sm_b_end_card(v);
 }
 

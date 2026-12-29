@@ -47,7 +47,7 @@ test "SwipeGate recognizes 3-finger horizontal swipe and latches scroll directio
 test "SwipeGate suppresses swipe on pointer press until all fingers lift" {
     let gate = SwipeGate.new(.Three, spaceman.Swipe.Threshold.short())
     let _ = gate.sample(swipe_test_sample(2.0, 0.2, 3, .Natural, .Up))
-    gate.pointer_pressed()
+    let _ = gate.pointer_pressed()
     gate.pointer_released()
     // Even after releasing the button, the active touch sequence stays suppressed.
     let moved = gate.sample(swipe_test_sample(2.05, 0.7, 0, .Natural, .Up))
@@ -76,7 +76,7 @@ test "SwipeGate resets cleanly" {
     let gate = SwipeGate.new(.Four, spaceman.Swipe.Threshold.normal())
     assert gate.fingers() == .Four
     let _ = gate.sample(swipe_test_sample(0.0, 0.2, 3, .Standard, .Up))
-    gate.reset()
+    let _ = gate.reset()
     assert !gate.is_scroll_armed()
     assert !gate.may_slide_spaces()
     assert !gate.take_space_gesture_note()
@@ -309,8 +309,10 @@ priv fn SwipeGateParitySuite.sweep(
             _ => .Up
         }
         let touches = SwipeGateParitySuite.fingers(x, y, 3)
-        if gate.frame_event(start + step.to_f64() * 0.01, touches, pointer) is .Some(hit) {
-            out.push(hit)
+        if gate.frame_event(start + step.to_f64() * 0.01, touches, pointer)
+            is .Some(.Step { swipe, fingers })
+        {
+            out.push((swipe, fingers))
         }
     }
     out
@@ -365,7 +367,7 @@ test "swipes: three finger drag with left button down never fires a swipe" {
 
 test "swipes: an ordinary click before a swipe does not suppress the swipe" {
     let gate = SwipeGate.default()
-    gate.pointer_pressed()
+    let _ = gate.pointer_pressed()
     let swipes = SwipeGateParitySuite.sweep(mut gate, 0.1, (0.6, 0.5), (0.2, 0.5), .None)
     assert swipes.len() == 1
     assert swipes[0] == (.Left, .Three)
@@ -468,7 +470,7 @@ test "swipes: a thumb lifting mid swipe still arms space hold" {
 test "swipes: a missed mouse release does not suppress the first swipe after a gap" {
     let gate = SwipeGate.default()
     // LeftMouseDown with no fingers touching; its LeftMouseUp is lost.
-    gate.pointer_pressed()
+    let _ = gate.pointer_pressed()
 
     // A held button (live down) still suppresses a fresh swipe.
     assert SwipeGateParitySuite.sample_sweep(mut gate, 1.0, .Down).is_empty()
@@ -492,7 +494,7 @@ test "swipes: a missed mouse release does not suppress the first swipe after a g
         report: landed
     }
     assert gate.sample(land_sample).step is .None
-    gate.pointer_pressed()
+    let _ = gate.pointer_pressed()
     let moved = SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.7, 0.5, 3), 0)
     assert !gate.starts_touch_sequence(60.01, moved)
     let move_sample = TouchSample {
@@ -533,7 +535,7 @@ test "swipes: custom threshold survives drag suppression tap reset and live relo
     let left = SwipeGateParitySuite.sweep(mut gate, 0.35, (0.5, 0.5), (0.46, 0.5), .None)
     assert left.len() == 1
     assert left[0] == (.Left, .Three)
-    gate.reset()
+    let _ = gate.reset()
     let right = SwipeGateParitySuite.sweep(mut gate, 0.65, (0.5, 0.5), (0.54, 0.5), .None)
     assert right.len() == 1
     assert right[0] == (.Right, .Three)
@@ -578,7 +580,7 @@ test "swipes: swipe gate suppresses filtered swipe and momentum and respects liv
 
     // Crossing 15% fires swipe, lifting arms momentum, and MomentumPhase.End clears it.
     let crossed = SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.42, 0.5, 3), 0)
-    assert gate.report_event(0.04, crossed, .Up) == .Some((.Left, .Three))
+    assert gate.report_event(0.04, crossed, .Up) == .Some(.Step { swipe: .Left, fingers: .Three })
     let lift = spaceman.TouchReport.new(empty, 0, .Lifted, no_ids)
     assert gate.report_event(0.06, lift, .Up) is .None
     assert gate.should_suppress_scroll(0.10, spaceman.ScrollEvent {
@@ -603,16 +605,358 @@ test "swipes: swipe gate suppresses filtered swipe and momentum and respects liv
     let start_report = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.6, 0.5, 3), 3, .None, first_ids)
     assert gate.report_event(0.50, start_report, .Up) is .None
     let fire_report = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.4, 0.5, 3), 0, .None, first_ids)
-    assert gate.report_event(0.53, fire_report, .Up) == .Some((.Left, .Three))
+    assert gate.report_event(0.53, fire_report, .Up) == .Some(.Step { swipe: .Left, fingers: .Three })
     assert gate.is_scroll_armed()
     let fresh_two = spaceman.TouchReport.new(SwipeGateParitySuite.fingers(0.5, 0.5, 2), 0, .None, second_ids)
     assert gate.report_event(0.56, fresh_two, .Up) is .None
     assert !gate.is_scroll_armed()
 
     // Switching live to four-finger mode disarms three-finger scroll suppression.
-    gate.set_fingers(.Four)
+    assert gate.set_fingers(.Four) is .None
     let after_switch = SwipeGateParitySuite.sweep(mut gate, 1.2, (0.6, 0.5), (0.3, 0.5), .None)
     assert after_switch.len() == 1
     assert after_switch[0] == (.Left, .Three)
     assert !gate.is_scroll_armed()
+}
+
+priv fn SwipeGateParitySuite.horiz(
+    phase: spaceman.ScrollPhase,
+    delta_x: f64,
+) -> spaceman.ScrollEvent {
+    spaceman.ScrollEvent {
+        is_continuous: true
+        phase
+        momentum: .None
+        delta_x
+        delta_y: 0.0
+    }
+}
+
+priv fn SwipeGateParitySuite.coast(
+    momentum: spaceman.MomentumPhase,
+    delta_x: f64,
+) -> spaceman.ScrollEvent {
+    spaceman.ScrollEvent {
+        is_continuous: true
+        phase: .None
+        momentum
+        delta_x
+        delta_y: 0.0
+    }
+}
+
+test "swipes: scrub mode keeps scroll suppressed across long scrub reversals peel off and momentum" {
+    let gate = SwipeGate.new(.Three, spaceman.Swipe.Threshold.normal())
+    assert gate.set_scrub_mode(.On) is .None
+    let empty: [(f64, f64); 0] = []
+
+    // Land 3 fingers and move horizontally past engage threshold.
+    assert gate.frame_event(0.0, SwipeGateParitySuite.fingers(0.70, 0.5, 3), .Up) is .None
+    assert gate.frame_event(0.02, SwipeGateParitySuite.fingers(0.55, 0.5, 3), .Up)
+        is .Some(.Scrub { event: .Update { target_offset: 1, .. } })
+    assert gate.is_scroll_armed()
+    assert gate.should_suppress_scroll(0.025, SwipeGateParitySuite.horiz(.Began, -10.0))
+
+    // Scrub further and then reverse all the way back through dx == 0: stays armed throughout.
+    assert gate.frame_event(0.10, SwipeGateParitySuite.fingers(0.40, 0.5, 3), .Up)
+        is .Some(.Scrub { event: .Update { target_offset: 1, .. } })
+    assert gate.should_suppress_scroll(0.105, SwipeGateParitySuite.horiz(.Changed, -8.0))
+
+    assert gate.frame_event(0.20, SwipeGateParitySuite.fingers(0.70, 0.5, 3), .Up)
+        is .Some(.Scrub { event: .Update { target_offset: 0, .. } })
+    assert gate.is_scroll_armed()
+    assert gate.should_suppress_scroll(0.205, SwipeGateParitySuite.horiz(.Changed, 4.0))
+
+    // Move to +2 and peel off 3 -> 2 -> 0: commits +2 on 3 -> 2, suppresses peel-off and
+    // post-lift momentum, then disarms on MomentumPhase.End.
+    assert gate.frame_event(0.30, SwipeGateParitySuite.fingers(0.10, 0.5, 3), .Up)
+        is .Some(.Scrub { event: .Update { target_offset: 2, .. } })
+    assert gate.frame_event(0.32, SwipeGateParitySuite.fingers(0.10, 0.5, 2), .Up)
+        == .Some(.Scrub { event: .Commit { steps: 2 } })
+    assert gate.is_scroll_armed()
+    assert gate.should_suppress_scroll(0.33, SwipeGateParitySuite.horiz(.Changed, -3.0))
+
+    assert gate.frame_event(0.34, empty, .Up) is .None
+    assert gate.is_scroll_armed()
+    assert gate.should_suppress_scroll(0.36, SwipeGateParitySuite.coast(.Begin, -6.0))
+    assert gate.should_suppress_scroll(0.40, SwipeGateParitySuite.coast(.Continue, -6.0))
+    assert gate.should_suppress_scroll(0.44, SwipeGateParitySuite.coast(.End, -6.0))
+    assert !gate.is_scroll_armed()
+}
+
+test "swipes: scrub mode fails open on cancel pointer drag fresh two finger scroll and missed lift" {
+    let gate = SwipeGate.new(.Three, spaceman.Swipe.Threshold.normal())
+    assert gate.set_scrub_mode(.On) is .None
+    let empty: [(f64, f64); 0] = []
+
+    // 1. Returning to 0 and lifting cancels the scrub, suppresses residual momentum, and a fresh
+    //    2-finger scroll immediately disarms momentum.
+    assert gate.frame_event(0.0, SwipeGateParitySuite.fingers(0.60, 0.5, 3), .Up) is .None
+    assert gate.frame_event(0.02, SwipeGateParitySuite.fingers(0.42, 0.5, 3), .Up) is .Some(_)
+    assert gate.frame_event(0.06, SwipeGateParitySuite.fingers(0.58, 0.5, 3), .Up)
+        is .Some(.Scrub { event: .Update { target_offset: 0, .. } })
+    assert gate.frame_event(0.08, empty, .Up) == .Some(.Scrub { event: .Cancel })
+    assert gate.is_scroll_armed()
+    assert !gate.should_suppress_scroll(0.10, SwipeGateParitySuite.horiz(.MayBegin, 0.0))
+    assert !gate.is_scroll_armed()
+
+    // 2. Pointer press (Three Finger Drag) mid-scrub cancels immediately and fails open.
+    assert gate.frame_event(1.0, SwipeGateParitySuite.fingers(0.60, 0.5, 3), .Up) is .None
+    assert gate.frame_event(1.02, SwipeGateParitySuite.fingers(0.42, 0.5, 3), .Up) is .Some(_)
+    assert gate.pointer_pressed() == .Some(.Cancel)
+    assert !gate.is_scroll_armed()
+    assert gate.frame_event(1.05, SwipeGateParitySuite.fingers(0.20, 0.5, 3), .Up) is .None
+    assert gate.frame_event(1.08, empty, .Up) is .None
+
+    // 3. Missed lift followed by a brand-new set of 3 fingers cancels the stale scrub instead of
+    //    committing it, and lets the new scrub begin cleanly.
+    let first_ids: [u64; 3] = [1u64, 2u64, 3u64]
+    let second_ids: [u64; 3] = [4u64, 5u64, 6u64]
+    let start = spaceman.TouchReport.new(
+        SwipeGateParitySuite.fingers(0.70, 0.5, 3),
+        3,
+        .None,
+        first_ids,
+    )
+    assert gate.report_event(2.0, start, .Up) is .None
+    let moved = spaceman.TouchReport.new(
+        SwipeGateParitySuite.fingers(0.40, 0.5, 3),
+        0,
+        .None,
+        first_ids,
+    )
+    assert gate.report_event(2.02, moved, .Up)
+        is .Some(.Scrub { event: .Update { target_offset: 1, .. } })
+    let fresh = spaceman.TouchReport.new(
+        SwipeGateParitySuite.fingers(0.70, 0.5, 3),
+        3,
+        .None,
+        second_ids,
+    )
+    assert gate.report_event(2.10, fresh, .Up) == .Some(.Scrub { event: .Cancel })
+}
+
+test "swipes: scrub motionless pause then peel off commits while fresh two finger landing cancels" {
+    let gate = SwipeGate.new(.Three, spaceman.Swipe.Threshold.normal())
+    assert gate.set_scrub_mode(.On) is .None
+    let empty: [(f64, f64); 0] = []
+    let no_ids: [u64; 0] = []
+    let ids_three: [u64; 3] = [1u64, 2u64, 3u64]
+    let ids_two: [u64; 2] = [1u64, 2u64]
+
+    // (a) Scrub -> 0.8s motionless pause -> natural 3 -> 2 peel-off (lifted) commits and
+    //     suppresses the peel-off and post-lift momentum tail.
+    let land = spaceman.TouchReport.new(
+        SwipeGateParitySuite.fingers(0.75, 0.5, 3),
+        3,
+        .None,
+        ids_three,
+    )
+    assert gate.report_event(0.0, land, .Up) is .None
+    let move_one = spaceman.TouchReport.new(
+        SwipeGateParitySuite.fingers(0.45, 0.5, 3),
+        0,
+        .None,
+        ids_three,
+    )
+    assert gate.report_event(0.02, move_one, .Up)
+        is .Some(.Scrub { event: .Update { target_offset: 1, .. } })
+    let peel = spaceman.TouchReport.new(
+        SwipeGateParitySuite.fingers(0.45, 0.5, 2),
+        0,
+        .Lifted,
+        ids_two,
+    )
+    assert gate.report_event(0.82, peel, .Up) == .Some(.Scrub { event: .Commit { steps: 1 } })
+    assert gate.is_scroll_armed()
+    assert gate.should_suppress_scroll(0.83, SwipeGateParitySuite.horiz(.Changed, -3.0))
+    let lift = spaceman.TouchReport.new(empty, 0, .Lifted, no_ids)
+    assert gate.report_event(0.85, lift, .Up) is .None
+    assert gate.should_suppress_scroll(0.87, SwipeGateParitySuite.coast(.Begin, -4.0))
+    assert gate.should_suppress_scroll(0.90, SwipeGateParitySuite.coast(.End, -4.0))
+    assert !gate.is_scroll_armed()
+
+    // (b) Scrub -> missed lift -> fresh 2-finger scroll at both 0.2s and 0.8s later immediately
+    //     cancels scrub and fails scroll open.
+    let cases: [(f64, f64); 2] = [(2.0, 0.2), (5.0, 0.8)]
+    let scrub_ids: [u64; 3] = [10u64, 11u64, 12u64]
+    let scroll_ids: [u64; 2] = [20u64, 21u64]
+    for (start, delay) in cases {
+        let s_land = spaceman.TouchReport.new(
+            SwipeGateParitySuite.fingers(0.75, 0.5, 3),
+            3,
+            .None,
+            scrub_ids,
+        )
+        assert gate.report_event(start, s_land, .Up) is .None
+        let s_move = spaceman.TouchReport.new(
+            SwipeGateParitySuite.fingers(0.45, 0.5, 3),
+            0,
+            .None,
+            scrub_ids,
+        )
+        assert gate.report_event(start + 0.02, s_move, .Up)
+            is .Some(.Scrub { event: .Update { target_offset: 1, .. } })
+        let at = start + 0.02 + delay
+        let two = spaceman.TouchReport.new(
+            SwipeGateParitySuite.fingers(0.50, 0.5, 2),
+            2,
+            .None,
+            scroll_ids,
+        )
+        assert gate.report_event(at, two, .Up) == .Some(.Scrub { event: .Cancel })
+        assert !gate.is_scroll_armed()
+        assert !gate.should_suppress_scroll(at + 0.01, SwipeGateParitySuite.horiz(.Began, -8.0))
+        let clear = spaceman.TouchReport.new(empty, 0, .Lifted, no_ids)
+        assert gate.report_event(at + 0.05, clear, .Up) is .None
+    }
+}
+
+test "swipes: scrub hold keeps scroll suppressed across long picker pauses and zero offset release" {
+    let gate = SwipeGate.new(.Three, spaceman.Swipe.Threshold.normal())
+    assert gate.set_scrub_mode(.On) is .None
+    let empty: [(f64, f64); 0] = []
+    let no_ids: [u64; 0] = []
+
+    // 1. Hold fingers motionless on the HUD picker across 0.5s..4.0s including a partial-report
+    //    hold(), then resume scrubbing and commit cleanly.
+    assert gate.report_event(
+        0.0,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.70, 0.5, 3), 3),
+        .Up,
+    ) is .None
+    assert gate.report_event(
+        0.02,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.45, 0.5, 3), 0),
+        .Up,
+    ) is .Some(.Scrub { event: .Update { target_offset: 1, .. } })
+    assert gate.should_suppress_scroll(0.025, SwipeGateParitySuite.horiz(.Began, -12.0))
+    assert gate.report_event(1.60, SwipeGateParitySuite.touching(empty, 0), .Up) is .None
+    assert gate.is_scroll_armed()
+    assert gate.should_suppress_scroll(3.60, SwipeGateParitySuite.horiz(.Changed, -8.0))
+    assert gate.report_event(
+        3.62,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.15, 0.5, 3), 0),
+        .Up,
+    ) is .Some(.Scrub { event: .Update { target_offset: 2, .. } })
+    let lift_one = spaceman.TouchReport.new(empty, 0, .Lifted, no_ids)
+    assert gate.report_event(3.65, lift_one, .Up) == .Some(.Scrub { event: .Commit { steps: 2 } })
+    assert gate.should_suppress_scroll(3.70, SwipeGateParitySuite.coast(.Begin, -6.0))
+    assert gate.should_suppress_scroll(3.80, SwipeGateParitySuite.coast(.End, -6.0))
+    assert !gate.is_scroll_armed()
+
+    // 2. Sliding back to target_offset == 0 after a 1.2s pause and finishing via peel-off
+    //    (3 -> 2 -> 0) suppresses residual coasting momentum.
+    assert gate.report_event(
+        5.0,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.70, 0.5, 3), 3),
+        .Up,
+    ) is .None
+    assert gate.report_event(
+        5.02,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.45, 0.5, 3), 0),
+        .Up,
+    ) is .Some(_)
+    assert gate.report_event(
+        6.20,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.70, 0.5, 3), 0),
+        .Up,
+    ) is .Some(.Scrub { event: .Update { target_offset: 0, .. } })
+    let peel = spaceman.TouchReport.new(
+        SwipeGateParitySuite.fingers(0.70, 0.5, 2),
+        0,
+        .Lifted,
+        no_ids,
+    )
+    assert gate.report_event(6.25, peel, .Up) == .Some(.Scrub { event: .Cancel })
+    assert gate.is_scroll_armed()
+    assert gate.should_suppress_scroll(6.26, SwipeGateParitySuite.horiz(.Changed, 4.0))
+    let lift_two = spaceman.TouchReport.new(empty, 0, .Lifted, no_ids)
+    assert gate.report_event(6.29, lift_two, .Up) is .None
+    assert gate.should_suppress_scroll(6.30, SwipeGateParitySuite.coast(.Begin, -6.0))
+    assert gate.should_suppress_scroll(6.35, SwipeGateParitySuite.coast(.Continue, -6.0))
+    assert gate.should_suppress_scroll(6.40, SwipeGateParitySuite.coast(.End, -6.0))
+    assert !gate.is_scroll_armed()
+
+    // 3. Mode-reset cancellation and > 4.0s stale timeout both fail scroll open immediately.
+    assert gate.report_event(
+        8.0,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.70, 0.5, 3), 3),
+        .Up,
+    ) is .None
+    assert gate.report_event(
+        8.02,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.45, 0.5, 3), 0),
+        .Up,
+    ) is .Some(_)
+    assert gate.is_scroll_armed()
+    assert gate.set_scrub_mode(.Off) == .Some(.Cancel)
+    assert !gate.is_scroll_armed()
+    assert gate.set_scrub_mode(.On) is .None
+
+    assert gate.report_event(
+        10.0,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.70, 0.5, 3), 3),
+        .Up,
+    ) is .None
+    assert gate.report_event(
+        10.02,
+        SwipeGateParitySuite.touching(SwipeGateParitySuite.fingers(0.45, 0.5, 3), 0),
+        .Up,
+    ) is .Some(_)
+    assert gate.is_scroll_armed()
+    assert !gate.should_suppress_scroll(14.10, SwipeGateParitySuite.horiz(.Changed, -8.0))
+    assert !gate.is_scroll_armed()
+}
+
+test "SwipeGate sample maps scrub direction without emitting redundant ScrubCommit note" {
+    let gate = SwipeGate.new(.Three, spaceman.Swipe.Threshold.normal())
+    assert gate.set_scrub_mode(.On) is .None
+
+    // Standard scrolling flips left-ward finger travel from +1 to -1.
+    let first = gate.sample(swipe_test_sample(1.0, 0.70, 3, .Standard, .Up))
+    assert first.scrub is .None
+    assert first.native_note is .None
+
+    let moved = gate.sample(swipe_test_sample(1.02, 0.45, 0, .Natural, .Up))
+    assert moved.step is .None
+    assert moved.scrub is .Some(.Update { target_offset: -1, .. })
+    assert moved.native_note is .None
+
+    let empty: [(f64, f64); 0] = []
+    let no_ids: [u64; 0] = []
+    let lift = TouchSample {
+        at_sec: 1.05
+        pointer: (500, 300)
+        button_down: false
+        natural_scroll: true
+        pointer_pressed: false
+        pointer_released: false
+        report: spaceman.TouchReport.new(empty, 0, .Lifted, no_ids)
+    }
+    let released = gate.sample(lift)
+    assert released.scrub == .Some(.Commit { steps: -1 })
+    assert released.native_note is .None
+    assert gate.is_scroll_armed()
+
+    // Partial finger peel-off (3 -> 2 with explicit lift) also commits locally without a delayed
+    // native ScrubCommit note that could re-arm suppression after a newer gesture or click.
+    let _ = gate.sample(swipe_test_sample(3.0, 0.70, 3, .Natural, .Up))
+    let moved2 = gate.sample(swipe_test_sample(3.02, 0.45, 0, .Natural, .Up))
+    assert moved2.scrub is .Some(.Update { target_offset: 1, .. })
+    let two: [(f64, f64); 2] = [(0.45, 0.5), (0.50, 0.5)]
+    let two_ids: [u64; 2] = [1u64, 2u64]
+    let peel = TouchSample {
+        at_sec: 3.05
+        pointer: (500, 300)
+        button_down: false
+        natural_scroll: true
+        pointer_pressed: false
+        pointer_released: false
+        report: spaceman.TouchReport.new(two, 0, .Lifted, two_ids)
+    }
+    let peeled = gate.sample(peel)
+    assert peeled.scrub == .Some(.Commit { steps: 1 })
+    assert peeled.native_note is .None
+    assert gate.is_scroll_armed()
 }

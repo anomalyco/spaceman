@@ -1,5 +1,5 @@
 /// SMW1 encoders for Blood-to-C UI surfaces (`StatusItem.Snapshot`, `Hud.Command`,
-/// `UiWindowOverlay.News`, and `PreviewScene`).
+/// `UiWindowOverlay.News`, `UiGhostDisplay`, `UiFocusCues`, and `PreviewScene`).
 ///
 /// Privacy invariant: none of these encoders accept or emit window titles or `AXDocument` values.
 /// Display identifiers are encoded as length-prefixed UTF-8 UUID strings (resolved by `displays.m`).
@@ -8,6 +8,9 @@ namespace spaceman.macos
 priv const OVERLAY_MAX_DISPLAYS: u64 = 8
 priv const OVERLAY_MAX_APPS: u64 = 4
 priv const OVERLAY_MAX_WINDOWS: u64 = 32
+priv const GHOST_MAX_DISPLAYS: u64 = 8
+priv const GHOST_MAX_SLOTS: u64 = 32
+priv const FOCUS_MAX_DIMMED_DISPLAYS: u64 = 8
 
 /// Offscreen PNG preview scene passed to `Host.render_preview_png`.
 @derive(Eq, Show)
@@ -19,6 +22,9 @@ pub enum PreviewScene {
     PermissionGuideLegacy
     PermissionGuideProtected
     Settings { command: SettingsWindow.Command }
+    GhostSlots { displays: Vec<spaceman.runtime.UiGhostDisplay>, motion: MotionPolicy }
+    FocusBorder { cues: spaceman.runtime.UiFocusCues, motion: MotionPolicy }
+    FocusDim { cues: spaceman.runtime.UiFocusCues, motion: MotionPolicy }
 }
 
 /// Encodes a `StatusItem.Snapshot` as `SM_WIRE_STATUS_ITEM`.
@@ -312,6 +318,61 @@ priv fn present_encode_window_overlay(
     out
 }
 
+/// Encodes active `UiGhostDisplay` launch reservations as `SM_WIRE_GHOST_OVERLAY`.
+///
+/// Caps at 8 displays and 32 slots per display; an empty slice encodes a hide-all payload.
+priv fn present_encode_ghost_overlay(
+    displays: [spaceman.runtime.UiGhostDisplay],
+    motion: MotionPolicy,
+) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_GHOST_OVERLAY, 128)
+    wire_write_u8(mut out, if motion.is_reduced() { 1u8 } else { 0u8 })
+    let display_n = std.num.min(displays.len(), GHOST_MAX_DISPLAYS)
+    wire_write_u8(mut out, display_n.to_u8())
+    for i in 0..display_n {
+        let display = displays[i]
+        wire_write_str(mut out, display.display_id)
+        wire_write_rect(mut out, display.screen)
+        wire_write_optional_workspace(mut out, display.workspace)
+        let slot_n = std.num.min(display.slots.len(), GHOST_MAX_SLOTS)
+        wire_write_u8(mut out, slot_n.to_u8())
+        for j in 0..slot_n {
+            let slot = display.slots[j]
+            wire_write_u64(mut out, slot.key)
+            wire_write_str(mut out, slot.bundle_id)
+            wire_write_rect(mut out, slot.frame)
+            wire_write_u8(mut out, if slot.single { 1u8 } else { 0u8 })
+        }
+    }
+    out
+}
+
+/// Encodes `UiFocusCues` as `SM_WIRE_FOCUS_CUES` (caps dimmed displays at 8).
+priv fn present_encode_focus_cues(
+    cues: spaceman.runtime.UiFocusCues,
+    motion: MotionPolicy,
+) -> Vec<u8> {
+    let out = wire_begin(SM_WIRE_FOCUS_CUES, 128)
+    wire_write_u8(mut out, if motion.is_reduced() { 1u8 } else { 0u8 })
+    match cues.border {
+        .Some(border) => {
+            wire_write_u8(mut out, 1u8)
+            wire_write_str(mut out, border.display_id)
+            wire_write_rect(mut out, border.screen)
+            wire_write_rect(mut out, border.frame)
+        }
+        .None => {
+            wire_write_u8(mut out, 0u8)
+        }
+    }
+    let dimmed_n = std.num.min(cues.dimmed_displays.len(), FOCUS_MAX_DIMMED_DISPLAYS)
+    wire_write_u8(mut out, dimmed_n.to_u8())
+    for i in 0..dimmed_n {
+        wire_write_str(mut out, cues.dimmed_displays[i])
+    }
+    out
+}
+
 /// Encodes a `PreviewScene` into its `(scene_id, payload)` pair for `render_preview_png`.
 priv fn present_encode_preview(scene: PreviewScene) -> (u32, Vec<u8>) {
     match scene {
@@ -331,5 +392,17 @@ priv fn present_encode_preview(scene: PreviewScene) -> (u32, Vec<u8>) {
         .PermissionGuideLegacy => (SM_PREVIEW_GUIDE_LEGACY, [])
         .PermissionGuideProtected => (SM_PREVIEW_GUIDE_PROTECTED, [])
         .Settings { command } => (SM_PREVIEW_SETTINGS, settings_encode(command))
+        .GhostSlots { displays, motion } => (
+            SM_PREVIEW_GHOST_SLOTS,
+            present_encode_ghost_overlay(displays.view_of(), motion),
+        )
+        .FocusBorder { cues, motion } => (
+            SM_PREVIEW_FOCUS_BORDER,
+            present_encode_focus_cues(cues, motion),
+        )
+        .FocusDim { cues, motion } => (
+            SM_PREVIEW_FOCUS_DIM,
+            present_encode_focus_cues(cues, motion),
+        )
     }
 }

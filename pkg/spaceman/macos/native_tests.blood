@@ -149,6 +149,19 @@ priv shareable extern service TestNative {
         height_pt: u32,
         mut out_info: [u32],
     ) -> i32 = "spaceman_mac_test_wo_shadow_cache"
+    priv fn test_ghost_overlay_decode(
+        payload: [u8],
+        mut out_counts: [u32],
+    ) -> i32 = "spaceman_mac_test_ghost_overlay_decode"
+    priv fn test_ghost_slot_tier(
+        width: f64,
+        height: f64,
+        mut out_info: [u32],
+    ) -> i32 = "spaceman_mac_test_ghost_slot_tier"
+    priv fn test_focus_cues_decode(
+        payload: [u8],
+        mut out_counts: [u32],
+    ) -> i32 = "spaceman_mac_test_focus_cues_decode"
 }
 
 // ---------------------------------------------------------------------------
@@ -2307,6 +2320,7 @@ priv struct NativeSettingsOffsets {
     priv swipe_threshold_at: u64
     priv update_status_at: u64
     priv update_channel_at: u64
+    priv stamped_channel_at: u64
     priv update_version_tag_at: u64
     priv update_end_at: u64
     priv active_count_at: u64
@@ -2354,6 +2368,8 @@ priv fn native_settings_locate_offsets(
     let update_status_at = cursor.at
     let _ = wire_read_u8(bytes, mut cursor)?
     let update_channel_at = cursor.at
+    let _ = wire_read_u8(bytes, mut cursor)?
+    let stamped_channel_at = cursor.at
     let _ = wire_read_u8(bytes, mut cursor)?
     let update_version_tag_at = cursor.at
     let _ = wire_read_optional_str(bytes, mut cursor)? // update_version
@@ -2477,6 +2493,7 @@ priv fn native_settings_locate_offsets(
         swipe_threshold_at
         update_status_at
         update_channel_at
+        stamped_channel_at
         update_version_tag_at
         update_end_at
         active_count_at
@@ -2620,6 +2637,7 @@ priv fn native_settings_splice_update(
     out.push_bytes(base[0u64..offsets.update_status_at])
     wire_write_u8(mut out, status)
     wire_write_u8(mut out, channel)
+    wire_write_u8(mut out, channel)
     wire_write_optional_str(mut out, version)
     wire_write_optional_str(mut out, detail)
     out.push_bytes(base[offsets.update_end_at..base.len()])
@@ -2640,7 +2658,7 @@ test "native settings decode validates all update statuses, channels, and opt_st
     provide { TestNative, std.mem.Arena } {
         let counts: [u32] = std.slice.new<u32>(10u64, 0u32)
 
-        // All 11 wire update_status values (plus deferred .Switch -> UNAVAILABLE, and optional detail on NeedsReopen / Failed).
+        // All 12 wire update_status values (including .Switch and optional detail on NeedsReopen / Failed).
         let valid_payloads: Vec<Vec<u8>> = [
             settings_test_encode_update(.Unavailable, .None, .None),
             settings_test_encode_update(.SourceBuild, .None, .None),
@@ -2672,10 +2690,14 @@ test "native settings decode validates all update statuses, channels, and opt_st
                 native_with_byte(base, offsets.update_channel_at, ch),
                 mut counts,
             ) == SM_OK
+            assert TestNative.test_settings_decode(
+                native_with_byte(base, offsets.stamped_channel_at, ch),
+                mut counts,
+            ) == SM_OK
         }
 
-        // Out-of-range update_status, update_channel, and opt_str tag.
-        for bad_status in [11u8, 255u8] {
+        // Out-of-range update_status, update_channel, stamped_channel, and opt_str tag.
+        for bad_status in [12u8, 255u8] {
             assert TestNative.test_settings_decode(
                 native_with_byte(base, offsets.update_status_at, bad_status),
                 mut counts,
@@ -2684,6 +2706,10 @@ test "native settings decode validates all update statuses, channels, and opt_st
         for bad_channel in [4u8, 255u8] {
             assert TestNative.test_settings_decode(
                 native_with_byte(base, offsets.update_channel_at, bad_channel),
+                mut counts,
+            ) == SM_ERR_INVALID
+            assert TestNative.test_settings_decode(
+                native_with_byte(base, offsets.stamped_channel_at, bad_channel),
                 mut counts,
             ) == SM_ERR_INVALID
         }
@@ -2701,6 +2727,8 @@ test "native settings decode validates all update statuses, channels, and opt_st
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .None, .Some("boom")),
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_IDLE, SM_SETTINGS_CHANNEL_BETA, .None, .Some("")),
             native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_READY, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .Some("boom")),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_SWITCH, SM_SETTINGS_CHANNEL_BETA, .None, .Some("stable")),
+            native_settings_splice_update(base, offsets, SM_SETTINGS_UPDATE_SWITCH, SM_SETTINGS_CHANNEL_BETA, .Some("0.4.0"), .None),
         ]
         for i in 0..invalid_payloads.len() {
             assert TestNative.test_settings_decode(invalid_payloads[i], mut counts) == SM_ERR_INVALID
@@ -4723,5 +4751,167 @@ test "is_stamped_release_channel allows only beta, stable, and dev" {
     }
     for bad_channel in ["", "nightly", "BETA", "check"] {
         assert !is_stamped_release_channel(bad_channel)
+    }
+}
+
+test "native ghost overlay and focus cues decoders and SlotTier match oracle" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { TestNative, std.mem.Arena } {
+        let ghost_counts: [u32] = std.slice.new<u32>(4u64, 0u32)
+        let ghost_small: [u32] = std.slice.new<u32>(3u64, 0u32)
+
+        let no_displays: Vec<spaceman.runtime.UiGhostDisplay> = []
+        let empty_ghost = present_encode_ghost_overlay(no_displays.view_of(), .Full)
+        assert TestNative.test_ghost_overlay_decode(empty_ghost, mut ghost_counts) == SM_OK
+        assert ghost_counts[0u64] == 0u32
+        assert ghost_counts[1u64] == 0u32
+        assert ghost_counts[2u64] == 0u32
+        assert ghost_counts[3u64] == 0u32
+        assert TestNative.test_ghost_overlay_decode(empty_ghost, mut ghost_small)
+            == SM_ERR_BUFFER_TOO_SMALL
+
+        let displays: Vec<spaceman.runtime.UiGhostDisplay> = [
+            spaceman.runtime.UiGhostDisplay {
+                display_id: "main"
+                screen: spaceman.Rect { x: 0, y: 0, width: 1280, height: 720 }
+                workspace: .Some(spaceman.WorkspaceId.one())
+                slots: [
+                    spaceman.runtime.UiGhostSlot {
+                        key: 1u64
+                        bundle_id: "com.apple.Safari"
+                        frame: spaceman.Rect { x: 16, y: 40, width: 740, height: 664 }
+                        single: true
+                    },
+                    spaceman.runtime.UiGhostSlot {
+                        key: 2u64
+                        bundle_id: "com.apple.Terminal"
+                        frame: spaceman.Rect { x: 772, y: 40, width: 492, height: 324 }
+                        single: false
+                    },
+                ]
+            },
+        ]
+        let valid_ghost = present_encode_ghost_overlay(displays.view_of(), .Reduced)
+        assert TestNative.test_ghost_overlay_decode(valid_ghost, mut ghost_counts) == SM_OK
+        assert ghost_counts[0u64] == 1u32
+        assert ghost_counts[1u64] == 1u32
+        assert ghost_counts[2u64] == 2u32
+        assert ghost_counts[3u64] == 1u32
+
+        // Reject empty, truncated, trailing-byte, bad reduced flag, and over-cap counts.
+        let none_bytes: [u8; 0] = []
+        assert TestNative.test_ghost_overlay_decode(none_bytes, mut ghost_counts) == SM_ERR_INVALID
+        assert TestNative.test_ghost_overlay_decode(
+            valid_ghost[0..valid_ghost.len() - 1u64],
+            mut ghost_counts,
+        ) == SM_ERR_INVALID
+        let ghost_tail = valid_ghost.clone()
+        ghost_tail.push(0u8)
+        assert TestNative.test_ghost_overlay_decode(ghost_tail, mut ghost_counts) == SM_ERR_INVALID
+
+        let ghost_bad_flag = wire_begin(SM_WIRE_GHOST_OVERLAY, 16)
+        wire_write_u8(mut ghost_bad_flag, 2u8)
+        wire_write_u8(mut ghost_bad_flag, 0u8)
+        assert TestNative.test_ghost_overlay_decode(ghost_bad_flag, mut ghost_counts)
+            == SM_ERR_INVALID
+
+        let ghost_over_displays = wire_begin(SM_WIRE_GHOST_OVERLAY, 16)
+        wire_write_u8(mut ghost_over_displays, 0u8)
+        wire_write_u8(mut ghost_over_displays, 9u8)
+        assert TestNative.test_ghost_overlay_decode(ghost_over_displays, mut ghost_counts)
+            == SM_ERR_INVALID
+
+        let ghost_over_slots = wire_begin(SM_WIRE_GHOST_OVERLAY, 48)
+        wire_write_u8(mut ghost_over_slots, 0u8)
+        wire_write_u8(mut ghost_over_slots, 1u8)
+        wire_write_str(mut ghost_over_slots, "main")
+        wire_write_rect(mut ghost_over_slots, spaceman.Rect { x: 0, y: 0, width: 1280, height: 720 })
+        wire_write_u8(mut ghost_over_slots, 0u8)
+        wire_write_u8(mut ghost_over_slots, 33u8)
+        assert TestNative.test_ghost_overlay_decode(ghost_over_slots, mut ghost_counts)
+            == SM_ERR_INVALID
+
+        let ghost_bad_ws = wire_begin(SM_WIRE_GHOST_OVERLAY, 48)
+        wire_write_u8(mut ghost_bad_ws, 0u8)
+        wire_write_u8(mut ghost_bad_ws, 1u8)
+        wire_write_str(mut ghost_bad_ws, "main")
+        wire_write_rect(mut ghost_bad_ws, spaceman.Rect { x: 0, y: 0, width: 1280, height: 720 })
+        wire_write_u8(mut ghost_bad_ws, 107u8)
+        wire_write_u8(mut ghost_bad_ws, 0u8)
+        assert TestNative.test_ghost_overlay_decode(ghost_bad_ws, mut ghost_counts) == SM_ERR_INVALID
+
+        // SlotTier parity with oracle `agent/src/ghost_overlay.rs`.
+        let tier_info: [u32] = std.slice.new<u32>(4u64, 0u32)
+        assert TestNative.test_ghost_slot_tier(1256.0, 748.0, mut tier_info) == SM_OK
+        assert tier_info[0u64] == 0u32 && tier_info[1u64] == 1u32
+            && tier_info[2u64] == 1u32 && tier_info[3u64] == 6400u32
+
+        assert TestNative.test_ghost_slot_tier(400.0, 360.0, mut tier_info) == SM_OK
+        assert tier_info[0u64] == 1u32 && tier_info[1u64] == 1u32
+            && tier_info[2u64] == 1u32 && tier_info[3u64] == 4800u32
+
+        assert TestNative.test_ghost_slot_tier(307.0, 369.0, mut tier_info) == SM_OK
+        assert tier_info[0u64] == 1u32 && tier_info[1u64] == 1u32
+            && tier_info[2u64] == 1u32 && tier_info[3u64] == 4000u32
+
+        assert TestNative.test_ghost_slot_tier(160.0, 360.0, mut tier_info) == SM_OK
+        assert tier_info[0u64] == 2u32 && tier_info[1u64] == 1u32
+            && tier_info[2u64] == 0u32 && tier_info[3u64] == 2800u32
+
+        assert TestNative.test_ghost_slot_tier(92.0, 140.0, mut tier_info) == SM_OK
+        assert tier_info[0u64] == 3u32 && tier_info[1u64] == 0u32
+            && tier_info[2u64] == 0u32 && tier_info[3u64] == 2400u32
+
+        assert TestNative.test_ghost_slot_tier(20.0, 20.0, mut tier_info) == SM_OK
+        assert tier_info[0u64] == 3u32 && tier_info[3u64] == 1600u32
+
+        assert TestNative.test_ghost_slot_tier(400.0, 300.0, mut ghost_small) == SM_ERR_INVALID
+
+        // Focus cues decoder.
+        let focus_counts: [u32] = std.slice.new<u32>(3u64, 0u32)
+        let focus_small: [u32] = std.slice.new<u32>(2u64, 0u32)
+        let cues = spaceman.runtime.UiFocusCues {
+            border: .Some(spaceman.runtime.UiFocusBorder {
+                display_id: "left"
+                screen: spaceman.Rect { x: 0, y: 0, width: 1280, height: 720 }
+                frame: spaceman.Rect { x: 16, y: 40, width: 616, height: 664 }
+            })
+            dimmed_displays: ["right", "third"]
+        }
+        let valid_focus = present_encode_focus_cues(cues, .Full)
+        assert TestNative.test_focus_cues_decode(valid_focus, mut focus_counts) == SM_OK
+        assert focus_counts[0u64] == 0u32
+        assert focus_counts[1u64] == 1u32
+        assert focus_counts[2u64] == 2u32
+        assert TestNative.test_focus_cues_decode(valid_focus, mut focus_small)
+            == SM_ERR_BUFFER_TOO_SMALL
+
+        assert TestNative.test_focus_cues_decode(none_bytes, mut focus_counts) == SM_ERR_INVALID
+        assert TestNative.test_focus_cues_decode(
+            valid_focus[0..valid_focus.len() - 1u64],
+            mut focus_counts,
+        ) == SM_ERR_INVALID
+        let focus_tail = valid_focus.clone()
+        focus_tail.push(1u8)
+        assert TestNative.test_focus_cues_decode(focus_tail, mut focus_counts) == SM_ERR_INVALID
+
+        let focus_bad_border = wire_begin(SM_WIRE_FOCUS_CUES, 16)
+        wire_write_u8(mut focus_bad_border, 0u8)
+        wire_write_u8(mut focus_bad_border, 2u8)
+        wire_write_u8(mut focus_bad_border, 0u8)
+        assert TestNative.test_focus_cues_decode(focus_bad_border, mut focus_counts)
+            == SM_ERR_INVALID
+
+        let focus_over_dim = wire_begin(SM_WIRE_FOCUS_CUES, 16)
+        wire_write_u8(mut focus_over_dim, 0u8)
+        wire_write_u8(mut focus_over_dim, 0u8)
+        wire_write_u8(mut focus_over_dim, 9u8)
+        assert TestNative.test_focus_cues_decode(focus_over_dim, mut focus_counts) == SM_ERR_INVALID
+
+        // Cross-kind header rejection.
+        assert TestNative.test_ghost_overlay_decode(valid_focus, mut ghost_counts) == SM_ERR_INVALID
+        assert TestNative.test_focus_cues_decode(valid_ghost, mut focus_counts) == SM_ERR_INVALID
     }
 }

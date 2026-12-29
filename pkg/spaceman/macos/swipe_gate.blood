@@ -1,12 +1,18 @@
-/// Pure trackpad swipe gate wrapping `spaceman.{TouchFilter, Swipe.Tracker, SpaceSlide,
-/// ScrollSuppressor}` plus pointer-button and natural-scroll latching.
+/// Pure trackpad swipe gate wrapping `spaceman.{TouchFilter, Swipe.Tracker, ScrubTracker,
+/// SpaceSlide, ScrollSuppressor}` plus pointer-button and natural-scroll latching.
 ///
 /// Mirrors oracle `src/macos/swipes.rs` (`SwipeGate` + `pointer_held` + scroll-direction mapping).
-/// Interactive `swipe_scrub` (`ScrubTracker`) is intentionally deferred until `AppLoop` enables it.
 namespace spaceman.macos
 
 /// How often an active horizontal 3- or 4-finger slide refreshes the Space-gesture hold (seconds).
 pub const SPACE_GESTURE_REFRESH_SECONDS: f64 = 0.5
+
+/// Whether `SwipeGate` tracks continuous interactive workspace scrubs (`[labs] swipe_scrub`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ScrubMode {
+    Off
+    On
+}
 
 /// Hint forwarded to `Host.swipes_note` to keep the synchronous C `ScrollSuppressor` mirror aligned.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -24,19 +30,29 @@ pub struct SwipeGate.Step {
     pub point: (i32, i32)
 }
 
+/// Raw (pre-scroll-direction) event emitted by `SwipeGate.report_event` and `SwipeGate.frame_event`.
+@derive(Copy, Eq, Show)
+pub enum SwipeGate.Output {
+    Step { swipe: spaceman.Swipe, fingers: spaceman.Fingers }
+    Scrub { event: spaceman.ScrubEvent }
+}
+
 /// Output produced by feeding one `TouchSample` into `SwipeGate.sample`.
 @derive(Copy, Eq, Show)
 pub struct SwipeGate.Outcome {
     pub step: Option<SwipeGate.Step> = .None
+    pub scrub: Option<spaceman.ScrubEvent> = .None
     pub note_space_gesture: bool = false
     pub native_note: Option<SwipeNote> = .None
 }
 
-/// Gates `Swipe.Tracker` and `ScrollSuppressor` so pointer drags (including macOS Accessibility
-/// "Three Finger Drag") never trigger workspace swipes or scroll suppression.
+/// Gates `Swipe.Tracker`, `ScrubTracker`, and `ScrollSuppressor` so pointer drags (including macOS
+/// Accessibility "Three Finger Drag") never trigger workspace swipes or scroll suppression.
 pub struct SwipeGate {
     priv touches: spaceman.TouchFilter
     priv tracker: spaceman.Swipe.Tracker
+    priv scrub: spaceman.ScrubTracker
+    priv scrub_mode: bool
     priv space_slide: spaceman.SpaceSlide
     priv scroll: spaceman.ScrollSuppressor
     priv touching: bool
@@ -56,6 +72,8 @@ pub fn SwipeGate.new(
     SwipeGate {
         touches: spaceman.TouchFilter.new()
         tracker: spaceman.Swipe.Tracker.new(threshold)
+        scrub: spaceman.ScrubTracker.new(fingers, threshold)
+        scrub_mode: false
         space_slide: spaceman.SpaceSlide.new()
         scroll: spaceman.ScrollSuppressor.new(fingers)
         touching: false
@@ -79,10 +97,31 @@ impl std.Default for SwipeGate {
 
 pub fn SwipeGate.set_threshold(mut gate: SwipeGate, threshold: spaceman.Swipe.Threshold) {
     gate.tracker.set_threshold(threshold)
+    gate.scrub.set_threshold(threshold)
 }
 
-pub fn SwipeGate.set_fingers(mut gate: SwipeGate, fingers: spaceman.Fingers) {
+pub fn SwipeGate.set_fingers(
+    mut gate: SwipeGate,
+    fingers: spaceman.Fingers,
+) -> Option<spaceman.ScrubEvent> {
     gate.scroll.set_fingers(fingers)
+    gate.scrub.set_fingers(fingers)
+}
+
+/// Enables or disables interactive scrub mode, resetting trackers and returning `.Cancel` if a
+/// scrub was active when the mode changed.
+pub fn SwipeGate.set_scrub_mode(
+    mut gate: SwipeGate,
+    mode: ScrubMode,
+) -> Option<spaceman.ScrubEvent> {
+    let enabled = mode is .On
+    if gate.scrub_mode != enabled {
+        gate.scrub_mode = enabled
+        gate.tracker.reset()
+        gate.scroll.reset()
+        return gate.scrub.reset()
+    }
+    .None
 }
 
 pub fn SwipeGate.fingers(gate: SwipeGate) -> spaceman.Fingers {
@@ -105,9 +144,18 @@ pub fn SwipeGate.should_suppress_scroll(
     gate.scroll.should_suppress_scroll(at, event)
 }
 
-pub fn SwipeGate.reset(mut gate: SwipeGate) {
+priv fn SwipeGate.stale_limit(gate: SwipeGate) -> f64 {
+    if gate.scrub_mode && gate.scrub.is_scrubbing() {
+        spaceman.SCRUB_HOLD_STALE_SECONDS
+    } else {
+        spaceman.SWIPE_STALE_SECONDS
+    }
+}
+
+pub fn SwipeGate.reset(mut gate: SwipeGate) -> Option<spaceman.ScrubEvent> {
     gate.touches.reset()
     gate.tracker.reset()
+    let cancelled = gate.scrub.reset()
     gate.scroll.reset()
     gate.touching = false
     gate.suppressed = false
@@ -118,9 +166,10 @@ pub fn SwipeGate.reset(mut gate: SwipeGate) {
     gate.last_frame = .None
     gate.last_space_note = .None
     gate.space_gesture_note_due = false
+    cancelled
 }
 
-priv fn SwipeGate.suppress_for_pointer_press(mut gate: SwipeGate) {
+priv fn SwipeGate.suppress_for_pointer_press(mut gate: SwipeGate) -> Option<spaceman.ScrubEvent> {
     gate.scroll.pointer_pressed()
     if gate.touching {
         gate.suppressed = true
@@ -129,10 +178,12 @@ priv fn SwipeGate.suppress_for_pointer_press(mut gate: SwipeGate) {
         gate.last_space_note = .None
         gate.space_gesture_note_due = false
         gate.tracker.reset()
+        return gate.scrub.cancel()
     }
+    gate.scrub.reset()
 }
 
-pub fn SwipeGate.pointer_pressed(mut gate: SwipeGate) {
+pub fn SwipeGate.pointer_pressed(mut gate: SwipeGate) -> Option<spaceman.ScrubEvent> {
     gate.cached_pointer_down = true
     gate.suppress_for_pointer_press()
 }
@@ -153,8 +204,9 @@ pub fn SwipeGate.starts_touch_sequence(
     if !gate.touching {
         return true
     }
+    let stale_limit = gate.stale_limit()
     let stale = match gate.last_frame {
-        .Some(last) => !(at >= last && at - last <= spaceman.SWIPE_STALE_SECONDS)
+        .Some(last) => !(at >= last && at - last <= stale_limit)
         .None => true
     }
     if stale {
@@ -163,45 +215,107 @@ pub fn SwipeGate.starts_touch_sequence(
     gate.touches.are_all_new(report.identities[0..report.identity_count])
 }
 
-/// Feeds one raw `TouchReport` and returns a recognized raw (pre-scroll-direction) swipe, if any.
+/// Feeds one raw `TouchReport` and returns a recognized raw (pre-scroll-direction) event, if any.
 pub fn SwipeGate.report_event(
     mut gate: SwipeGate,
     at: f64,
     report: spaceman.TouchReport,
     pointer: spaceman.MouseButton,
-) -> Option<(spaceman.Swipe, spaceman.Fingers)> {
+) -> Option<SwipeGate.Output> {
     let freshness = gate.touches.freshness(report.identities[0..report.identity_count])
+    let all_new = freshness is .AllNew
     gate.scroll.note_raw_report(report, freshness)
-    let .Some(accepted) = gate.touches.report_with_stale(
-        at,
-        report,
-        spaceman.SWIPE_STALE_SECONDS,
-    ) else {
+    let count = report.len()
+    // A fresh multi-finger gesture at a non-configured finger count (e.g. a brand-new two-finger
+    // scroll after a lost scrub lift) must cancel the scrub immediately and fail scroll open
+    // instead of being held as a partial report or committing as peel-off.
+    if gate.scrub_mode
+        && gate.scrub.is_scrubbing()
+        && count >= 2
+        && (report.began == count || all_new)
+        && spaceman.Fingers.of(count) != .Some(gate.scrub.fingers())
+    {
+        let cancelled = gate.scrub.reset()
+        gate.touches.reset()
+        gate.tracker.reset()
+        gate.scroll.reset()
+        gate.suppressed = false
+        gate.sliding_spaces = false
+        gate.latched_direction = .None
+        gate.space_slide.reset()
+        gate.last_space_note = .None
+        gate.space_gesture_note_due = false
+        let _ = gate.touches.report(at, report)
+        let _ = SwipeGate.frame_event_with_lift(
+            mut gate,
+            at,
+            report.touching[0..count],
+            pointer,
+            report.lift(),
+        )
+        return match cancelled {
+            .Some(event) => .Some(.Scrub { event })
+            .None => .None
+        }
+    }
+    let stale_limit = gate.stale_limit()
+    let .Some(accepted) = gate.touches.report_with_stale(at, report, stale_limit) else {
         // Keep stale timers in step: a skipped partial report is not a gap (#781).
         gate.last_frame = .Some(at)
         gate.tracker.hold(at)
+        gate.scrub.hold(at)
         gate.scroll.hold(at)
         if gate.sliding_spaces {
             gate.space_gesture_note_due = true
         }
         return .None
     }
+    let cancelled: Option<spaceman.ScrubEvent> = .None
     if accepted.restart {
+        // The old fingers' lift was missed: cancel any stale scrub and end that gesture before
+        // starting the fresh touch sequence.
+        if gate.scrub_mode {
+            cancelled = gate.scrub.reset()
+        }
         let empty: [(f64, f64); 0] = []
-        let _ = SwipeGate.frame_event(mut gate, at, empty, pointer)
+        let _ = SwipeGate.frame_event_with_lift(mut gate, at, empty, pointer, .None)
     }
-    SwipeGate.frame_event(mut gate, at, accepted.touches[0..accepted.count], pointer)
+    let output = SwipeGate.frame_event_with_lift(
+        mut gate,
+        at,
+        accepted.touches[0..accepted.count],
+        pointer,
+        report.lift(),
+    )
+    match output {
+        .Some(item) => .Some(item)
+        .None => match cancelled {
+            .Some(event) => .Some(.Scrub { event })
+            .None => .None
+        }
+    }
 }
 
-/// Feeds one already-filtered touch frame.
+/// Feeds one already-filtered touch frame without an explicit lift signal.
 pub fn SwipeGate.frame_event(
     mut gate: SwipeGate,
     at: f64,
     touches: [(f64, f64)],
     pointer: spaceman.MouseButton,
-) -> Option<(spaceman.Swipe, spaceman.Fingers)> {
+) -> Option<SwipeGate.Output> {
+    SwipeGate.frame_event_with_lift(mut gate, at, touches, pointer, .None)
+}
+
+priv fn SwipeGate.frame_event_with_lift(
+    mut gate: SwipeGate,
+    at: f64,
+    touches: [(f64, f64)],
+    pointer: spaceman.MouseButton,
+    lift: spaceman.TouchLift,
+) -> Option<SwipeGate.Output> {
+    let stale_limit = gate.stale_limit()
     let stale = match gate.last_frame {
-        .Some(last) => !(at >= last && at - last <= spaceman.SWIPE_STALE_SECONDS)
+        .Some(last) => !(at >= last && at - last <= stale_limit)
         .None => false
     }
     if stale {
@@ -226,9 +340,25 @@ pub fn SwipeGate.frame_event(
         if was_sliding {
             gate.space_gesture_note_due = true
         }
-        let output = gate.tracker.frame(at, touches)
+        let (output, scrub_released): (Option<SwipeGate.Output>, bool) = if gate.scrub_mode {
+            let (event, released) = gate.scrub.frame_outcome(at, touches, lift)
+            let mapped: Option<SwipeGate.Output> = match event {
+                .Some(scrub_event) => .Some(.Scrub { event: scrub_event })
+                .None => .None
+            }
+            (mapped, released)
+        } else {
+            let mapped: Option<SwipeGate.Output> = match gate.tracker.frame(at, touches) {
+                .Some((swipe, fingers)) => .Some(.Step { swipe, fingers })
+                .None => .None
+            }
+            (mapped, false)
+        }
         gate.scroll.on_frame(at, touches, .None)
         gate.scroll.set_scrub_hold(.Disabled)
+        if scrub_released {
+            gate.scroll.note_scrub_committed(at, touches)
+        }
         return output
     }
     gate.touching = true
@@ -240,21 +370,45 @@ pub fn SwipeGate.frame_event(
         gate.last_space_note = .None
         gate.space_gesture_note_due = false
         gate.tracker.reset()
-        return .None
+        return match gate.scrub.cancel() {
+            .Some(event) => .Some(.Scrub { event })
+            .None => .None
+        }
     }
     if gate.suppressed {
         gate.scroll.pointer_pressed()
         return .None
     }
-    let output = gate.tracker.frame(at, touches)
-    let fired = match output {
-        .Some((_, count)) => count == gate.scroll.fingers()
-        .None => false
-    }
-    let fire: spaceman.SwipeFire = if fired { .Fired } else { .None }
-    let hold: spaceman.ScrubHold = if fired { .Enabled } else { .Disabled }
+    let (output, recognized, scrub_released): (Option<SwipeGate.Output>, bool, bool) =
+        if gate.scrub_mode {
+            let (event, released) = gate.scrub.frame_outcome(at, touches, lift)
+            let active = gate.scrub.is_scrubbing()
+            let mapped: Option<SwipeGate.Output> = match event {
+                .Some(scrub_event) => .Some(.Scrub { event: scrub_event })
+                .None => .None
+            }
+            (mapped, active, released)
+        } else {
+            let swipe = gate.tracker.frame(at, touches)
+            let fired = match swipe {
+                .Some((_, count)) => count == gate.scroll.fingers()
+                .None => false
+            }
+            let mapped: Option<SwipeGate.Output> = match swipe {
+                .Some((direction, fingers)) => .Some(.Step { swipe: direction, fingers })
+                .None => .None
+            }
+            (mapped, fired, false)
+        }
+    let fire: spaceman.SwipeFire = if recognized { .Fired } else { .None }
+    let hold: spaceman.ScrubHold = if recognized { .Enabled } else { .Disabled }
     gate.scroll.on_frame(at, touches, fire)
     gate.scroll.set_scrub_hold(hold)
+    if scrub_released {
+        gate.scroll.note_scrub_committed(at, touches)
+    } else if gate.scrub_mode && output is .Some(.Scrub { event: .Cancel }) {
+        gate.scroll.reset()
+    }
 
     // Tracked apart from the workspace swipe so macOS desktop slides stay covered (#677).
     let slid = gate.space_slide.frame(touches)
@@ -286,24 +440,26 @@ pub fn SwipeGate.take_space_gesture_note(mut gate: SwipeGate) -> bool {
 /// latching `natural_scroll` across each touch sequence.
 pub fn SwipeGate.sample(mut gate: SwipeGate, sample: TouchSample) -> SwipeGate.Outcome {
     if sample.tap_reset {
-        gate.reset()
-        return SwipeGate.Outcome {}
+        let cancelled = gate.reset()
+        return SwipeGate.Outcome { scrub: cancelled }
     }
+    let pointer_cancelled: Option<spaceman.ScrubEvent> = .None
     if sample.pointer_pressed {
         // Only left-button presses set `button_down`; right/other buttons have no matching release
         // event in the swipe tap mask, so they suppress the active touch without latching.
         if sample.button_down {
             gate.cached_pointer_down = true
         }
-        gate.suppress_for_pointer_press()
+        let cancelled = gate.suppress_for_pointer_press()
         if sample.report.is_empty() && !(sample.report.lift() is .Lifted) {
-            return SwipeGate.Outcome {}
+            return SwipeGate.Outcome { scrub: cancelled }
         }
+        pointer_cancelled = cancelled
     }
     if sample.pointer_released {
         gate.pointer_released()
         if sample.report.is_empty() && !(sample.report.lift() is .Lifted) {
-            return SwipeGate.Outcome {}
+            return SwipeGate.Outcome { scrub: pointer_cancelled }
         }
     }
     let starts_sequence = gate.starts_touch_sequence(sample.at_sec, sample.report)
@@ -332,19 +488,27 @@ pub fn SwipeGate.sample(mut gate: SwipeGate, sample: TouchSample) -> SwipeGate.O
         gate.latched_direction = .Some(sample_dir)
     }
     let note_space = gate.take_space_gesture_note()
-    // `mac/swipes.m` invokes `sm_suppress_hold` synchronously in the tap callback; emitting a
-    // delayed `.Hold` from the drained ring could reset a newer live `ScrollSuppressor` state.
-    let step: Option<SwipeGate.Step> = match raw {
-        .Some((swipe, fingers)) => .Some(SwipeGate.Step {
-            swipe: swipe.for_scroll_direction(direction)
-            fingers
-            point: sample.pointer
-        })
-        .None => .None
+    // `mac/swipes.m` invokes `sm_suppress_hold` and `sm_suppress_note_scrub_committed`
+    // synchronously in the tap callback; emitting a delayed `.Hold` or `.ScrubCommit` from the
+    // drained ring could reset or re-arm a newer live `ScrollSuppressor` state (for example after
+    // a pointer press or a new 2-finger gesture).
+    let native_note: Option<SwipeNote> = .None
+    let (step, scrub): (Option<SwipeGate.Step>, Option<spaceman.ScrubEvent>) = match raw {
+        .Some(.Step { swipe, fingers }) => (
+            .Some(SwipeGate.Step {
+                swipe: swipe.for_scroll_direction(direction)
+                fingers
+                point: sample.pointer
+            }),
+            pointer_cancelled,
+        )
+        .Some(.Scrub { event }) => (.None, .Some(event.for_scroll_direction(direction)))
+        .None => (.None, pointer_cancelled)
     }
     SwipeGate.Outcome {
         step
+        scrub
         note_space_gesture: note_space
-        native_note: .None
+        native_note
     }
 }

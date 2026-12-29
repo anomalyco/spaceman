@@ -39,6 +39,7 @@
 #define SM_KERNEL_START_LAG_MS    10000ull
 
 /* Shared window layers (matches oracle `src/macos/ax.rs`). */
+#define SM_LAYER_GHOST            (-1)
 #define SM_LAYER_NORMAL           0
 #define SM_LAYER_FLOATING         3
 #define SM_LAYER_CLICK_THROUGH    4
@@ -203,4 +204,7 @@ NSView *sm_preview_build_window_overlay(const uint8_t *payload, size_t len, CGSi
 NSView *sm_preview_build_drag_outline(const uint8_t *payload, size_t len, CGSize size);
 NSView *sm_preview_build_permission_guide(bool protected_mode, CGSize size);
 NSView *sm_preview_build_settings(const uint8_t *payload, size_t len, CGSize size);
+NSView *sm_preview_build_ghost_slots(const uint8_t *payload, size_t len, CGSize size);
+NSView *sm_preview_build_focus_border(const uint8_t *payload, size_t len, CGSize size);
+NSView *sm_preview_build_focus_dim(const uint8_t *payload, size_t len, CGSize size);
 #endif

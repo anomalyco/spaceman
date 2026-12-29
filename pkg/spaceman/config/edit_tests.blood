@@ -460,6 +460,22 @@ test "scalar settings and labs unset on default and prune emptied tables" {
     assert layout.config.layout() == .Columns
     assert !apply_edit(layout.source, .SetLayout { mode: .Dwindle })?.source.contains("[settings]")
 
+    assert !Config.default().update_channel_explicit()
+    assert !Config.parse(base)?.update_channel_explicit()
+    let ch_stable = apply_edit(base, .SetUpdateChannel { channel: .Some(.Stable) })?
+    assert ch_stable.config.update_channel() == .Stable
+    assert ch_stable.config.update_channel_explicit()
+    assert ch_stable.source.contains("update_channel = \"stable\"")
+    let ch_dev = apply_edit(ch_stable.source, .SetUpdateChannel { channel: .Some(.Dev) })?
+    assert ch_dev.config.update_channel() == .Dev
+    assert ch_dev.config.update_channel_explicit()
+    assert ch_dev.source.contains("update_channel = \"dev\"")
+    let ch_clear = apply_edit(ch_dev.source, .SetUpdateChannel { channel: .None })?
+    assert ch_clear.config.update_channel() == .Stable
+    assert !ch_clear.config.update_channel_explicit()
+    assert !ch_clear.source.contains("[settings]")
+    assert (try Config.parse("version = 1\n[settings]\nupdate_channel = \"beta\"\n")).is_err()
+
     let per_disp = apply_edit(base, .SetPerDisplayWorkspaces { state: .On })?
     assert per_disp.config.per_display_workspaces()
     assert !apply_edit(per_disp.source, .SetPerDisplayWorkspaces { state: .Off })?.source.contains("[settings]")

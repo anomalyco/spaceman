@@ -211,9 +211,11 @@ priv fn updater_test_count_stage_dirs(parent: str) -> u64 needs { std.sys.Fs } {
 
 priv struct UpdaterTestProcessFixture {
     priv manifest_json: str
+    priv manifest_channel: str = "beta"
     priv archive_bytes: Vec<u8>
     priv expected_version: str
     priv fail_plutil_key: Option<str> = .None
+    priv wrong_type_plutil_key: Option<str> = .None
     priv fail_ditto: bool = false
 }
 
@@ -231,7 +233,8 @@ priv layer Process.UpdaterFixture(
                 return refused
             }
             let url = args[args.len() - 1u64]
-            if url.ends_with("/spaceman/desktop/beta.json") {
+            let manifest_suffix = "/spaceman/desktop/${fixture.manifest_channel}.json"
+            if url.ends_with(manifest_suffix) {
                 updater_test_write_bytes(dest, fixture.manifest_json)?
                 return std.sys.Output { status: .Code { code: 0 }, stdout: "200", stderr: "" }
             }
@@ -247,6 +250,13 @@ priv layer Process.UpdaterFixture(
                 fail std.sys.io(.WouldBlock, "/usr/bin/plutil")
             }
             let path = args[args.len() - 1u64]
+            if fixture.wrong_type_plutil_key is .Some(bad_type_key) && bad_type_key == key {
+                return std.sys.Output {
+                    status: .Code { code: 1 }
+                    stdout: ""
+                    stderr: "$path: Could not extract value, error: Value was expected to be string, but was integer"
+                }
+            }
             let xml = std.sys.Fs.read_text(path) ?? return refused
             let .Some(value) = updater_test_extract_plist(xml, key) else {
                 return std.sys.Output {
@@ -566,6 +576,10 @@ test "updater_config_matches_requirement_and_hidden_cli" {
             "--cleanup",
             "--keep",
             valid_keep.clone(),
+            "--channel",
+            "stable",
+            "--confirm-sha256",
+            TEST_SHA_A,
         ])
         assert parse_launch_args(check_opts.view_of()) is .InternalUpdateCheck
 
@@ -578,6 +592,13 @@ test "updater_config_matches_requirement_and_hidden_cli" {
             ["--internal-update-check", "--keep", ".spaceman-update-backup"],
             ["--internal-update-check", "--keep", "/Applications/$valid_keep"],
             ["--internal-update-check", "--keep", valid_keep.clone(), "--keep", valid_keep],
+            ["--internal-update-check", "--channel"],
+            ["--internal-update-check", "--channel", "nightly"],
+            ["--internal-update-check", "--channel", "stable", "--channel", "dev"],
+            ["--internal-update-check", "--confirm-sha256", TEST_SHA_A],
+            ["--internal-update-check", "--channel", "stable", "--confirm-sha256"],
+            ["--internal-update-check", "--channel", "stable", "--confirm-sha256", "short"],
+            ["--internal-update-check", "--channel", "stable", "--confirm-sha256", TEST_SHA_A, "--confirm-sha256", TEST_SHA_B],
         ]
         for raw in bad_checks {
             let encoded = updater_test_bytes_args(raw.view_of())
@@ -586,8 +607,29 @@ test "updater_config_matches_requirement_and_hidden_cli" {
 
         let stage_args = updater_test_bytes_args(["--internal-update-stage"])
         assert parse_launch_args(stage_args.view_of()) is .InternalUpdateStage
-        for extra in ["--bundle", "--updates-dir", "--cleanup", "beta"] {
-            let bad_stage = updater_test_bytes_args(["--internal-update-stage", extra.clone()])
+        let stage_opts = updater_test_bytes_args([
+            "--internal-update-stage",
+            "--channel",
+            "dev",
+            "--confirm-sha256",
+            TEST_SHA_A,
+        ])
+        assert parse_launch_args(stage_opts.view_of()) is .InternalUpdateStage
+        let bad_stages: Vec<Vec<str>> = [
+            ["--internal-update-stage", "--bundle"],
+            ["--internal-update-stage", "--updates-dir"],
+            ["--internal-update-stage", "--cleanup"],
+            ["--internal-update-stage", "beta"],
+            ["--internal-update-stage", "--channel"],
+            ["--internal-update-stage", "--channel", "nightly"],
+            ["--internal-update-stage", "--channel", "stable", "--channel", "dev"],
+            ["--internal-update-stage", "--confirm-sha256", TEST_SHA_A],
+            ["--internal-update-stage", "--channel", "stable", "--confirm-sha256"],
+            ["--internal-update-stage", "--channel", "stable", "--confirm-sha256", "NOTHEX"],
+            ["--internal-update-stage", "--channel", "stable", "--confirm-sha256", TEST_SHA_A, "--confirm-sha256", TEST_SHA_B],
+        ]
+        for raw in bad_stages {
+            let bad_stage = updater_test_bytes_args(raw.view_of())
             assert parse_launch_args(bad_stage.view_of()) is .Invalid
         }
     }
@@ -630,6 +672,8 @@ test "updater_event_codec_round_trip_and_rejections" {
     let events: Vec<Updater.Event> = [
         .UpToDate,
         .Available { version: "0.4.0-beta.2", sha256: TEST_SHA_A, url: url.clone() },
+        .Switch { channel: .Stable, version: "0.4.0", sha256: TEST_SHA_A },
+        .Switch { channel: .Dev, version: "0.0.0-dev-42", sha256: TEST_SHA_B },
         .Staged {
             version: "0.4.0-beta.2"
             sha256: TEST_SHA_A
@@ -659,7 +703,10 @@ test "updater_event_codec_round_trip_and_rejections" {
         "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttps://evil.example/release/spaceman/files/$TEST_SHA_A/Spaceman.zip",
         "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttps://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip?x=1",
         "AVAILABLE\t0.4.0-beta.2\t$TEST_SHA_A\thttps://anoma.ly/release/spaceman/files/$TEST_SHA_A/Space man.zip",
-        "SWITCH\tstable\t0.4.0\t$TEST_SHA_A",
+        "SWITCH\tnightly\t0.4.0\t$TEST_SHA_A",
+        "SWITCH\tstable\t0.4.0+meta\t$TEST_SHA_A",
+        "SWITCH\tstable\t0.4.0\tshort",
+        "SWITCH\tstable\t0.4.0",
         "REJECTED\tshort\tRequires macOS 26.0 or later",
         "REJECTED\t$TEST_SHA_A\t",
         "STAGED\t0.4.0-beta.2\t$TEST_SHA_A\t$TEST_SHA_B\t/tmp/.spaceman-update-0.4.0-beta.2-0123456789abcdef01234567",
@@ -1164,15 +1211,28 @@ test "updater_cleanup_stale_staging_and_fetches" {
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum UpdaterTestConfirm {
+    None
+    Match
+    Wrong
+}
+
 priv struct UpdaterTestStageCase {
     priv label: str
     priv min_os: Option<str>
     priv channel: Option<str> = .Some("beta")
+    priv home_channel: Updater.Channel = .Beta
+    priv target_channel: Updater.Channel = .Beta
+    priv target_version: str = "0.4.0-beta.2"
+    priv bundle_version: Option<str> = .None
+    priv confirm: UpdaterTestConfirm = .None
     priv host_os: str
     priv marker: UpdaterTestRollbackMarker
     priv stdin_text: str
     priv initial_retained: Option<str> = .None
     priv fail_plutil_key: Option<str> = .None
+    priv wrong_type_plutil_key: Option<str> = .None
     priv fail_ditto: bool = false
 }
 
@@ -1202,23 +1262,35 @@ priv fn updater_test_run_stage_case(
     let bundle = updater_test_create_installed_bundle(apps, "0.4.0-beta.1")?
     let exe = "$bundle/Contents/MacOS/spaceman-agent"
 
-    let archive = updater_test_bundle_zip("0.4.0-beta.2", case.min_os, case.channel, case.marker)?
+    let bundle_version = match case.bundle_version {
+        .Some(ver) => ver.clone()
+        .None => case.target_version.clone()
+    }
+    let archive = updater_test_bundle_zip(bundle_version, case.min_os, case.channel, case.marker)?
     let zip_sha = std.enc.hex_32(std.crypto.sha256(archive.view_of()))
     let zip_len = archive.len()
-    let config = updater_config(.Beta, "0.4.0-beta.1")
+    let confirmed_sha256: Option<str> = match case.confirm {
+        .None => .None
+        .Match => .Some(zip_sha.clone())
+        .Wrong => .Some(TEST_SHA_B)
+    }
+    let target_name = case.target_channel.to_str()
+    let config = updater_config(case.target_channel, "0.4.0-beta.1")
     let manifest = updater_test_manifest(UpdaterTestManifestSpec {
         app: "spaceman"
-        channel: "beta"
+        channel: target_name.clone()
         target: config.target.clone()
-        version: "0.4.0-beta.2"
+        version: case.target_version.clone()
         size: zip_len
         sha256: zip_sha
     })
     let fixture = UpdaterTestProcessFixture {
         manifest_json: manifest
+        manifest_channel: target_name
         archive_bytes: move archive
-        expected_version: "0.4.0-beta.2"
+        expected_version: bundle_version
         fail_plutil_key: case.fail_plutil_key.clone()
+        wrong_type_plutil_key: case.wrong_type_plutil_key.clone()
         fail_ditto: case.fail_ditto
     }
     let stdio_state = std.sync.Shared.new_mutex<UpdaterTestStdioState>(UpdaterTestStdioState {
@@ -1229,6 +1301,8 @@ priv fn updater_test_run_stage_case(
     })
     let stdio_share = stdio_state.share()
     let args = Updater.StageArgs {
+        home_channel: .Some(case.home_channel)
+        confirmed_sha256
         bundle_path: bundle.clone()
         exe_path: exe.clone()
         updates_dir: updates.clone()
@@ -1505,6 +1579,667 @@ test "updater_subprocess_check_and_stage_with_fakes" {
     }
 }
 
+priv fn updater_test_run_check_switch(
+    label: str,
+    home: Updater.Channel,
+    target: Updater.Channel,
+    method: Updater.Method,
+    version: str,
+    confirmed_sha256: Option<str>,
+) -> (u8, str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { std.sys.IoError } {
+    let root = updater_test_scratch(label)?
+    defer updater_test_remove_tree(root)
+    let apps = std.path.join(root, "Applications")
+    let updates = std.path.join(root, "updates")
+    std.sys.Fs.make_dir_all(apps)?
+    let bundle = updater_test_create_installed_bundle(apps, "0.4.0-beta.1")?
+    let exe = "$bundle/Contents/MacOS/spaceman-agent"
+    let config = updater_config(target, "0.4.0-beta.1")
+    let target_name = target.to_str()
+    let manifest = updater_test_manifest(UpdaterTestManifestSpec {
+        app: "spaceman"
+        channel: target_name.clone()
+        target: config.target.clone()
+        version: version.clone()
+        size: 128u64
+        sha256: TEST_SHA_A
+    })
+    let stdio_state = std.sync.Shared.new_mutex<UpdaterTestStdioState>(UpdaterTestStdioState {
+        input: []
+        cursor: 0u64
+        stdout: std.bytes.Bytes.new()
+        stderr: std.bytes.Bytes.new()
+    })
+    let stdio_share = stdio_state.share()
+    let fixture = UpdaterTestProcessFixture {
+        manifest_json: manifest
+        manifest_channel: target_name
+        archive_bytes: []
+        expected_version: version.clone()
+    }
+    let check_args = Updater.CheckArgs {
+        method
+        home_channel: .Some(home)
+        confirmed_sha256: confirmed_sha256.clone()
+        bundle_path: bundle
+        exe_path: exe
+        updates_dir: updates
+        cleanup: .Skip
+        keep_name: .None
+    }
+    let code = provide {
+        Process.UpdaterFixture(move fixture),
+        Stdio.UpdaterMemory(move stdio_share),
+    } {
+        run_internal_update_check_with(check_args, config)
+    }
+    let out = stdio_state.with_mutex { s => std.text.from_utf8_lossy(s.stdout.view_of()) }
+    std.sync.Shared.release_mutex(move stdio_state)
+    (code, out)
+}
+
+test "updater_channel_resolution_and_core_switching" {
+    let unset = spaceman.config.Config.parse("version = 1\n")?
+    let explicit_stable = spaceman.config.Config.parse(
+        "version = 1\n[settings]\nupdate_channel = \"stable\"\n",
+    )?
+    let explicit_dev = spaceman.config.Config.parse(
+        "version = 1\n[settings]\nupdate_channel = \"dev\"\n",
+    )?
+    assert (try spaceman.config.Config.parse(
+        "version = 1\n[settings]\nupdate_channel = \"beta\"\n",
+    )).is_err()
+
+    // Beta-stamped builds stay on beta when update_channel is omitted.
+    assert Updater.resolve_target_channel(.Beta, unset) == .Beta
+    assert Updater.resolve_target_channel(.Beta, explicit_stable) == .Stable
+    assert Updater.resolve_target_channel(.Beta, explicit_dev) == .Dev
+    // Stable- and dev-stamped builds follow config.update_channel() (default stable).
+    assert Updater.resolve_target_channel(.Stable, unset) == .Stable
+    assert Updater.resolve_target_channel(.Stable, explicit_stable) == .Stable
+    assert Updater.resolve_target_channel(.Stable, explicit_dev) == .Dev
+    assert Updater.resolve_target_channel(.Dev, unset) == .Stable
+    assert Updater.resolve_target_channel(.Dev, explicit_stable) == .Stable
+    assert Updater.resolve_target_channel(.Dev, explicit_dev) == .Dev
+
+    assert Updater.Channel.Beta.allows_target(.Beta)
+    assert Updater.Channel.Beta.allows_target(.Stable)
+    assert Updater.Channel.Beta.allows_target(.Dev)
+    assert !Updater.Channel.Stable.allows_target(.Beta)
+    assert !Updater.Channel.Dev.allows_target(.Beta)
+    assert Updater.Channel.Stable.allows_target(.Dev)
+    assert Updater.Channel.Dev.allows_target(.Stable)
+
+    let t0 = std.time.Instant { ns: 1_000u64 }
+    let url_a = "https://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip"
+    let stage_a = "/Applications/.spaceman-update-0.3.11-0123456789abcdef01234567"
+    let core = Updater.Core.new(.Enabled { method: .Direct, channel: .Beta }, t0)
+    assert core.selected_channel == .Some(.Beta)
+    assert !core.confirm_switch()
+
+    // Switch beta -> stable: SWITCH surfaces without starting stage.
+    let ch1 = core.select_channel(.Stable)
+    assert ch1 == Updater.ChannelChange { changed: true, discard_staged: false, abort_active: false }
+    assert core.selected_channel == .Some(.Stable)
+    core.note_active_started(.Check, t0)
+    let tr_sw = core.apply_event(
+        .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_A },
+        t0,
+    )
+    assert tr_sw == .None
+    assert core.status() == .Switch { channel: "stable", version: "0.3.11" }
+    assert !core.is_ready()
+
+    // Confirming records the SHA and requests an immediate check.
+    assert core.confirm_switch()
+    assert core.status() == .Checking
+    assert core.check_requested
+    assert core.confirmed_sha_for(.Stable) == .Some(TEST_SHA_A)
+    assert core.confirmed_sha_for(.Dev).is_none()
+
+    // Confirmed check returns AVAILABLE -> StartStage; stage consumes the confirmation once.
+    core.note_active_started(.Check, t0)
+    assert core.apply_event(
+        .Available { version: "0.3.11", sha256: TEST_SHA_A, url: url_a.clone() },
+        t0,
+    ) == .StartStage
+    assert core.take_confirmed_sha_for(.Stable) == .Some(TEST_SHA_A)
+    assert core.take_confirmed_sha_for(.Stable).is_none()
+
+    core.note_active_started(.Stage, t0)
+    assert core.apply_event(
+        .Staged {
+            version: "0.3.11"
+            sha256: TEST_SHA_A
+            exe_sha256: TEST_SHA_B
+            stage_dir: stage_a.clone()
+        },
+        t0,
+    ) == .PromoteActiveToStaged
+    assert core.is_ready()
+    assert core.status() == .Ready { version: "0.3.11" }
+
+    // A later background check returning SWITCH for the already-staged SHA keeps it ready.
+    core.note_active_started(.Check, t0)
+    assert core.apply_event(
+        .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_A },
+        t0,
+    ) == .None
+    assert core.is_ready()
+    assert core.status() == .Ready { version: "0.3.11" }
+
+    // Changing channel back to beta discards the staged stable bundle.
+    let ch_back = core.select_channel(.Beta)
+    assert ch_back == Updater.ChannelChange { changed: true, discard_staged: true, abort_active: false }
+    assert !core.is_ready()
+    assert core.status() == .Idle
+    assert core.confirmed_sha_for(.Stable).is_none()
+
+    // Changing channel mid-stage requests aborting the active helper and clears confirmation.
+    let _ = core.select_channel(.Dev)
+    core.note_active_started(.Check, t0)
+    let _ = core.apply_event(
+        .Switch { channel: .Dev, version: "0.0.0-dev-9", sha256: TEST_SHA_A },
+        t0,
+    )
+    assert core.next_check == spaceman.instant_add(
+        t0,
+        spaceman.duration_from_secs(UPDATER_DEV_CHECK_INTERVAL_SECS),
+    )
+    assert core.confirm_switch()
+    core.cleanup_done = true
+    core.note_active_started(.Stage, t0)
+    let ch_mid = core.select_channel(.Beta)
+    assert ch_mid == Updater.ChannelChange { changed: true, discard_staged: false, abort_active: true }
+    assert !core.cleanup_done
+    assert core.confirmed_sha_for(.Dev).is_none()
+    assert core.active_kind is .None
+
+    // Stale STAGED event whose active_channel differs from selected_channel returns DiscardActive.
+    core.note_active_started(.Stage, t0)
+    core.selected_channel = .Some(.Stable)
+    assert core.apply_event(
+        .Staged {
+            version: "0.3.11"
+            sha256: TEST_SHA_A
+            exe_sha256: TEST_SHA_B
+            stage_dir: stage_a
+        },
+        t0,
+    ) == .DiscardActive
+    assert !core.is_ready()
+
+    // Stale offer confirmation is rejected when offer A is replaced by offer B (even same version).
+    let offer_core = Updater.Core.new(.Enabled { method: .Direct, channel: .Beta }, t0)
+    let _ = offer_core.select_channel(.Stable)
+    assert offer_core.switch_sha256().is_none()
+    assert !offer_core.confirm_switch_for(TEST_SHA_A)
+    offer_core.note_active_started(.Check, t0)
+    assert offer_core.apply_event(
+        .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_A },
+        t0,
+    ) == .None
+    assert offer_core.switch_sha256() == .Some(TEST_SHA_A)
+    let rev_a = offer_core.revision
+    offer_core.note_active_started(.Check, t0)
+    assert offer_core.apply_event(
+        .Switch { channel: .Stable, version: "0.3.11", sha256: TEST_SHA_B },
+        t0,
+    ) == .None
+    assert offer_core.revision != rev_a
+    assert offer_core.switch_sha256() == .Some(TEST_SHA_B)
+    assert !offer_core.confirm_switch_for(TEST_SHA_A)
+    assert !offer_core.confirm_switch_for("")
+    assert !offer_core.confirm_switch_for("not-a-sha")
+    assert offer_core.status() == .Switch { channel: "stable", version: "0.3.11" }
+    assert offer_core.confirmed_sha_for(.Stable).is_none()
+    assert offer_core.confirm_switch_for(TEST_SHA_B)
+    assert offer_core.status() == .Checking
+    assert offer_core.confirmed_sha_for(.Stable) == .Some(TEST_SHA_B)
+    assert offer_core.switch_sha256().is_none()
+
+    // Stable-stamped build switches stable <-> dev and rejects beta.
+    let stable_core = Updater.Core.new(.Enabled { method: .Direct, channel: .Stable }, t0)
+    assert !stable_core.select_channel(.Beta).changed
+    assert stable_core.selected_channel == .Some(.Stable)
+    assert stable_core.select_channel(.Dev).changed
+    assert stable_core.selected_channel == .Some(.Dev)
+    assert stable_core.select_channel(.Stable).changed
+    assert stable_core.selected_channel == .Some(.Stable)
+}
+
+test "updater_subprocess_channel_switch_and_stamp_policy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        // Check: beta -> stable emits SWITCH until confirmed SHA matches.
+        let (c_unconf, out_unconf) = updater_test_run_check_switch(
+            "sw-chk-unconf", .Beta, .Stable, .Direct, "0.3.11", .None,
+        )?
+        assert c_unconf == 0u8
+        assert out_unconf == "SWITCH\tstable\t0.3.11\t$TEST_SHA_A\n"
+
+        let (c_wrong, out_wrong) = updater_test_run_check_switch(
+            "sw-chk-wrong", .Beta, .Stable, .Direct, "0.3.11", .Some(TEST_SHA_B),
+        )?
+        assert c_wrong == 0u8
+        assert out_wrong == "SWITCH\tstable\t0.3.11\t$TEST_SHA_A\n"
+
+        let (c_conf, out_conf) = updater_test_run_check_switch(
+            "sw-chk-conf", .Beta, .Stable, .Direct, "0.3.11", .Some(TEST_SHA_A),
+        )?
+        assert c_conf == 0u8
+        assert out_conf
+            == "AVAILABLE\t0.3.11\t$TEST_SHA_A\thttps://anoma.ly/release/spaceman/files/$TEST_SHA_A/Spaceman.zip\n"
+
+        // DownloadOnly offers AVAILABLE even on a channel switch (matching oracle plan()).
+        let (c_dl, out_dl) = updater_test_run_check_switch(
+            "sw-chk-dl", .Beta, .Dev, .DownloadOnly, "0.0.0-dev-5", .None,
+        )?
+        assert c_dl == 0u8
+        assert out_dl.starts_with("AVAILABLE\t0.0.0-dev-5\t$TEST_SHA_A\t")
+
+        // Stable <-> dev check emits SWITCH when unconfirmed.
+        let (c_sd, out_sd) = updater_test_run_check_switch(
+            "sw-chk-sd", .Stable, .Dev, .Direct, "0.0.0-dev-5", .None,
+        )?
+        assert c_sd == 0u8
+        assert out_sd == "SWITCH\tdev\t0.0.0-dev-5\t$TEST_SHA_A\n"
+
+        provide { Darwin.TestSwap } {
+            // Unconfirmed and wrong-SHA stage requests are refused.
+            let (s_unconf, so_unconf, n_unconf, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-unconf"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Stable
+                target_version: "0.3.11"
+                confirm: .None
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_unconf == 1u8
+            assert so_unconf == "ERROR\tchannel switch is not confirmed for this release\n"
+            assert n_unconf == 0u64
+
+            let (s_wrong, so_wrong, n_wrong, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-wrong"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Stable
+                target_version: "0.3.11"
+                confirm: .Wrong
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_wrong == 1u8
+            assert so_wrong == "ERROR\tchannel switch is not confirmed for this release\n"
+            assert n_wrong == 0u64
+
+            // Confirmed switch beta -> stable allows absent SpacemanReleaseChannel (Rust 0.3.11).
+            let (s_rust_stable, so_rust_stable, n_rs, exe_rs, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-rust-stable"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Stable
+                target_version: "0.3.11"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_rust_stable == 0u8
+            assert so_rust_stable.starts_with("STAGED\t0.3.11\t")
+            assert so_rust_stable.ends_with("\nAPPLIED\t0.3.11\n")
+            assert n_rs == 0u64
+            assert exe_rs == "agent-0.3.11"
+
+            // Confirmed switch beta -> dev allows absent SpacemanReleaseChannel.
+            let (s_rust_dev, so_rust_dev, n_rd, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-rust-dev"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Dev
+                target_version: "0.0.0-dev-7"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_rust_dev == 0u8
+            assert so_rust_dev.starts_with("STAGED\t0.0.0-dev-7\t")
+            assert so_rust_dev.ends_with("\nAPPLIED\t0.0.0-dev-7\n")
+            assert n_rd == 0u64
+
+            // Empty, wrong-type, and mismatched SpacemanReleaseChannel are rejected on stable/dev.
+            let (s_empty, so_empty, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-empty"
+                min_os: .Some("15.0")
+                channel: .Some("")
+                home_channel: .Beta
+                target_channel: .Stable
+                target_version: "0.3.11"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_empty == 1u8
+            assert so_empty.starts_with("REJECTED\t")
+            assert so_empty.ends_with("\tstaged update is missing SpacemanReleaseChannel\n")
+
+            let (s_type, so_type, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-type"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Stable
+                target_version: "0.3.11"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+                wrong_type_plutil_key: .Some("SpacemanReleaseChannel")
+            })?
+            assert s_type == 1u8
+            assert so_type.starts_with("REJECTED\t")
+            assert so_type.ends_with("\tstaged update has invalid SpacemanReleaseChannel\n")
+
+            let (s_mis_s, so_mis_s, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-mis-s"
+                min_os: .Some("15.0")
+                channel: .Some("dev")
+                home_channel: .Beta
+                target_channel: .Stable
+                target_version: "0.3.11"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_mis_s == 1u8
+            assert so_mis_s.ends_with("\tstaged update channel does not match stable\n")
+
+            let (s_mis_d, so_mis_d, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-mis-d"
+                min_os: .Some("15.0")
+                channel: .Some("stable")
+                home_channel: .Beta
+                target_channel: .Dev
+                target_version: "0.0.0-dev-7"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_mis_d == 1u8
+            assert so_mis_d.ends_with("\tstaged update channel does not match dev\n")
+
+            // Non-switch stable -> stable still requires SpacemanReleaseChannel.
+            let (s_same_miss, so_same_miss, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-same-miss"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Stable
+                target_channel: .Stable
+                target_version: "0.4.0"
+                confirm: .None
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_same_miss == 1u8
+            assert so_same_miss.ends_with("\tstaged update is missing SpacemanReleaseChannel\n")
+
+            // Non-switch dev -> dev also requires SpacemanReleaseChannel.
+            let (s_same_dev, so_same_dev, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-same-dev-miss"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Dev
+                target_channel: .Dev
+                target_version: "0.0.0-dev-448"
+                bundle_version: .Some("0.3.11")
+                confirm: .None
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_same_dev == 1u8
+            assert so_same_dev.ends_with("\tstaged update is missing SpacemanReleaseChannel\n")
+
+            // Same-channel stage refuses --confirm-sha256.
+            let (s_same_conf, so_same_conf, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-same-conf"
+                min_os: .Some("15.0")
+                channel: .Some("beta")
+                home_channel: .Beta
+                target_channel: .Beta
+                target_version: "0.4.0-beta.2"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_same_conf == 1u8
+            assert so_same_conf == "ERROR\tchannel switch confirmation is only valid for cross-channel updates\n"
+
+            // Legacy Rust dev (manifest 0.0.0-dev-448, Info.plist 0.3.11, no channel stamp) is
+            // allowed ONLY on a confirmed cross-channel switch to dev.
+            let (s_leg_ok, so_leg_ok, n_leg_ok, exe_leg_ok, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-legacy-dev"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Dev
+                target_version: "0.0.0-dev-448"
+                bundle_version: .Some("0.3.11")
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_leg_ok == 0u8
+            assert so_leg_ok.starts_with("STAGED\t0.0.0-dev-448\t")
+            assert so_leg_ok.ends_with("\nAPPLIED\t0.0.0-dev-448\n")
+            assert n_leg_ok == 0u64
+            assert exe_leg_ok == "agent-0.3.11"
+
+            // Stamped dev build must still match CFBundleShortVersionString == manifest.version.
+            let (s_leg_stamped, so_leg_stamped, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-legacy-dev-stamped"
+                min_os: .Some("15.0")
+                channel: .Some("dev")
+                home_channel: .Beta
+                target_channel: .Dev
+                target_version: "0.0.0-dev-448"
+                bundle_version: .Some("0.3.11")
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_leg_stamped == 1u8
+            assert so_leg_stamped == "ERROR\tbundle version missing or mismatched\n"
+
+            // Unstamped legacy dev version mismatch is rejected on stable and beta.
+            let (s_leg_stable, so_leg_stable, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-legacy-dev-stable"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Stable
+                target_version: "0.0.0-dev-448"
+                bundle_version: .Some("0.3.11")
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_leg_stable == 1u8
+            assert so_leg_stable.starts_with("REJECTED\t")
+            assert so_leg_stable.ends_with("\tstaged update version does not match 0.0.0-dev-448\n")
+
+            let (s_leg_beta, so_leg_beta, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-legacy-dev-beta"
+                min_os: .Some("15.0")
+                channel: .None
+                home_channel: .Beta
+                target_channel: .Beta
+                target_version: "0.0.0-dev-448"
+                bundle_version: .Some("0.3.11")
+                confirm: .None
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_leg_beta == 1u8
+            assert so_leg_beta.starts_with("REJECTED\t")
+            assert so_leg_beta.ends_with("\tstaged update is missing SpacemanReleaseChannel\n")
+
+            let (s_leg_beta_st, so_leg_beta_st, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-legacy-dev-beta-st"
+                min_os: .Some("15.0")
+                channel: .Some("beta")
+                home_channel: .Beta
+                target_channel: .Beta
+                target_version: "0.0.0-dev-448"
+                bundle_version: .Some("0.3.11")
+                confirm: .None
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_leg_beta_st == 1u8
+            assert so_leg_beta_st == "ERROR\tbundle version missing or mismatched\n"
+
+            // Confirmed switch stable -> dev with matching stamp succeeds.
+            let (s_sd, so_sd, _, _, _) = updater_test_run_stage_case(UpdaterTestStageCase {
+                label: "sw-stg-sd"
+                min_os: .Some("15.0")
+                channel: .Some("dev")
+                home_channel: .Stable
+                target_channel: .Dev
+                target_version: "0.4.0-dev.1"
+                confirm: .Match
+                host_os: "15.4.0"
+                marker: .None
+                stdin_text: "APPLY\n"
+            })?
+            assert s_sd == 0u8
+            assert so_sd.ends_with("\nAPPLIED\t0.4.0-dev.1\n")
+        }
+    }
+}
+
+test "updater_helper_binds_channel_to_resolved_config" {
+    // Pure target-channel binding checks.
+    assert resolve_helper_target_channel(.Beta, .Some(.Beta), .None, .None) == .Ok(.Beta)
+    assert resolve_helper_target_channel(.Beta, .Some(.Beta), .Some(.Beta), .None) == .Ok(.Beta)
+    assert resolve_helper_target_channel(.Beta, .Some(.Beta), .Some(.Stable), .Some(TEST_SHA_A)).is_err()
+    assert resolve_helper_target_channel(.Beta, .Some(.Beta), .Some(.Beta), .Some(TEST_SHA_A)).is_err()
+    assert resolve_helper_target_channel(.Beta, .None, .Some(.Stable), .Some(TEST_SHA_A)).is_err()
+    assert resolve_helper_target_channel(.Beta, .None, .Some(.Beta), .None).is_err()
+    assert resolve_helper_target_channel(.Beta, .Some(.Stable), .Some(.Stable), .Some(TEST_SHA_A)) == .Ok(.Stable)
+    assert resolve_helper_target_channel(.Beta, .Some(.Stable), .Some(.Dev), .Some(TEST_SHA_A)).is_err()
+    assert resolve_helper_target_channel(.Beta, .Some(.Stable), .None, .Some(TEST_SHA_A)).is_err()
+
+    // An unset beta install (no config.toml -> initial_channel = .Beta) rejects
+    // `--channel stable --confirm-sha256 <sha>` on both check and stage without touching disk.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, Darwin.TestSwap } {
+        let root = updater_test_scratch("bind-cfg")?
+        defer updater_test_remove_tree(root)
+        let config_path = std.path.join(root, "config.toml")
+        let updates = std.path.join(root, "updates")
+        let .Ok(unset_config) = try load_config_or_default_at(config_path) else {
+            assert false
+            return
+        }
+        let unset_channel = Updater.resolve_target_channel(.Beta, unset_config)
+        assert unset_channel == .Beta
+
+        let t0 = std.time.Instant { ns: 1_000u64 }
+        let check_init = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: std.path.join(root, "Spaceman.app")
+            exe_path: std.path.join(root, "Spaceman.app/Contents/MacOS/spaceman-agent")
+            updates_dir: updates.clone()
+            agent_log: std.path.join(root, "agent.log")
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            config_path: .Some(config_path.clone())
+            initial_channel: .Some(unset_channel)
+        }
+        let stage_init = Updater.Init {
+            eligibility: .Enabled { method: .Direct, channel: .Beta }
+            version: "0.4.0-beta.1"
+            bundle_path: std.path.join(root, "Spaceman.app")
+            exe_path: std.path.join(root, "Spaceman.app/Contents/MacOS/spaceman-agent")
+            updates_dir: updates.clone()
+            agent_log: std.path.join(root, "agent.log")
+            host_os: spaceman.macos.OsVersion { major: 15u32, minor: 4u32, patch: 0u32 }
+            started_at: t0
+            config_path: .Some(config_path.clone())
+            initial_channel: .Some(unset_channel)
+        }
+        let fixture = UpdaterTestProcessFixture {
+            manifest_json: ""
+            archive_bytes: []
+            expected_version: "0.3.11"
+        }
+        let stdio_state = std.sync.Shared.new_mutex<UpdaterTestStdioState>(UpdaterTestStdioState {
+            input: []
+            cursor: 0u64
+            stdout: std.bytes.Bytes.new()
+            stderr: std.bytes.Bytes.new()
+        })
+        let stdio_share = stdio_state.share()
+        let (cc, sc) = provide {
+            Process.UpdaterFixture(move fixture),
+            Stdio.UpdaterMemory(move stdio_share),
+        } {
+            let c = run_internal_update_check_for(move check_init, Updater.CheckOptions {
+                target_channel: .Some(.Stable)
+                confirmed_sha256: .Some(TEST_SHA_A)
+            })
+            let s = run_internal_update_stage_for(move stage_init, Updater.StageOptions {
+                target_channel: .Some(.Stable)
+                confirmed_sha256: .Some(TEST_SHA_A)
+            })
+            (c, s)
+        }
+        let stdout = stdio_state.with_mutex { s => std.text.from_utf8_lossy(s.stdout.view_of()) }
+        std.sync.Shared.release_mutex(move stdio_state)
+        assert cc == 1u8
+        assert sc == 1u8
+        assert stdout == "ERROR\trequested update channel does not match configured channel\nERROR\trequested update channel does not match configured channel\n"
+        assert !(std.sys.Fs.exists(updates)?)
+
+        // Writing update_channel = "stable" resolves initial_channel to .Stable and passes binding.
+        updater_test_write_bytes(config_path, "version = 1\n[settings]\nupdate_channel = \"stable\"\n")?
+        let .Ok(stable_config) = try load_config_or_default_at(config_path) else {
+            assert false
+            return
+        }
+        let stable_channel = Updater.resolve_target_channel(.Beta, stable_config)
+        assert resolve_helper_target_channel(
+            .Beta,
+            .Some(stable_channel),
+            .Some(.Stable),
+            .Some(TEST_SHA_A),
+        ) == .Ok(.Stable)
+    }
+}
+
 test "updater_internal_entrypoints_refuse_unbundled_without_mutation" {
     provide {
         std.sys.SystemEnv,
@@ -1544,7 +2279,7 @@ test "updater_internal_entrypoints_refuse_unbundled_without_mutation" {
                 cleanup: .Run
                 keep_name: .None
             })
-            let sc = run_internal_update_stage()
+            let sc = run_internal_update_stage(Updater.StageOptions {})
             (cc, sc)
         }
         let stdout = stdio_state.with_mutex { s => std.text.from_utf8_lossy(s.stdout.view_of()) }
@@ -1860,8 +2595,8 @@ test "updater_macos_csreq_two_macho_and_path_writable" {
             "<plist version=\"1.0\"><dict><key>S</key><string>beta</string><key>N</key><integer>5</integer></dict></plist>",
         )?
         assert read_plist_string(probe_plist, "S") == .Value { text: "beta" }
-        assert read_plist_string(probe_plist, "Missing") is .MissingOrWrongType
-        assert read_plist_string(probe_plist, "N") is .MissingOrWrongType
+        assert read_plist_string(probe_plist, "Missing") is .Missing
+        assert read_plist_string(probe_plist, "N") is .WrongType
         assert read_plist_string("$probe_plist.absent", "S") is .Transient
 
         // 2. `Host.path_writable` on writable dir, 0555 dir, and `/System`.

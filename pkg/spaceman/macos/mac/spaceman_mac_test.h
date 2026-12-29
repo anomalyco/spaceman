@@ -306,6 +306,30 @@ SM_TEST_HOOK int32_t spaceman_mac_test_wo_shadow_cache(
     uint32_t scale, uint32_t width_pt, uint32_t height_pt,
     uint32_t *out_info, uint64_t out_info_cap
 );
+/* Pure SM_WIRE_GHOST_OVERLAY decode hook (creates zero windows and touches no NSApp).
+ * Requires out_cap >= 4 when out_counts != NULL. On SM_OK writes:
+ *   [0]=reduced, [1]=display_count, [2]=total_slots, [3]=single_slots.
+ * Returns SM_ERR_INVALID on malformed, truncated, over-cap, or trailing bytes. */
+SM_TEST_HOOK int32_t spaceman_mac_test_ghost_overlay_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+);
+/* Pure Ghost Slots `SlotTier` classification hook (`ghost_overlay.m`).
+ * Requires out_info != NULL and out_cap >= 4. Writes:
+ *   [0]=tier (0=Hero, 1=Regular, 2=Compact, 3=Micro), [1]=shows_title (0/1),
+ *   [2]=shows_status (0/1), [3]=round(icon_size * 100). */
+SM_TEST_HOOK int32_t spaceman_mac_test_ghost_slot_tier(
+    double width, double height,
+    uint32_t *out_info, uint64_t out_cap
+);
+/* Pure SM_WIRE_FOCUS_CUES decode hook (creates zero windows and touches no NSApp).
+ * Requires out_cap >= 3 when out_counts != NULL. On SM_OK writes:
+ *   [0]=reduced, [1]=has_border, [2]=dimmed_count.
+ * Returns SM_ERR_INVALID on malformed, truncated, over-cap, or trailing bytes. */
+SM_TEST_HOOK int32_t spaceman_mac_test_focus_cues_decode(
+    const uint8_t *payload, uint64_t payload_len,
+    uint32_t *out_counts, uint64_t out_cap
+);
 
 #ifdef __cplusplus
 }
