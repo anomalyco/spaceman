@@ -45,7 +45,8 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck -x scripts/*.sh
-          shellcheck -x -e SC1091,SC2164 .github/release/*.sh
+          # Shared release helpers from dev use [ ... ] && [ ... ] || die (SC2015 on ShellCheck 0.9).
+          shellcheck -x -e SC1091,SC2015,SC2164 .github/release/*.sh
       - name: Check installer refuses unmanaged destinations
         run: |
           set -euo pipefail
@@ -55,10 +56,11 @@ jobs:
           if BLOOD_INSTALL_DIR="$guard/shared" bash scripts/install-toolchain.sh; then exit 1; fi
           if BLOOD_INSTALL_DIR="$guard/shared" bash scripts/install-toolchain.sh --force; then exit 1; fi
           [ "$(cat "$guard/shared/sentinel")" = "keep" ]
-          ln -s "$guard/shared" "$guard/link"
+          mkdir -p "$guard/empty"
+          ln -s "$guard/empty" "$guard/link"
           if BLOOD_INSTALL_DIR="$guard/link" bash scripts/install-toolchain.sh --force; then exit 1; fi
           if BLOOD_INSTALL_DIR="$guard/link/" bash scripts/install-toolchain.sh --force; then exit 1; fi
-          [ "$(cat "$guard/shared/sentinel")" = "keep" ]
+          [ -L "$guard/link" ] && [ -d "$guard/empty" ]
           rm -rf "$guard"
       - name: Install pinned Blood toolchain
         run: bash scripts/install-toolchain.sh

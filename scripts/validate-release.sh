@@ -136,7 +136,9 @@ fi
 
 for executable in $expected_executables; do
   path="$bundle/Contents/MacOS/$executable"
-  [ -f "$path" ] && [ -x "$path" ] || fail "missing executable: $executable"
+  if [ ! -f "$path" ] || [ ! -x "$path" ]; then
+    fail "missing executable: $executable"
+  fi
   archs=$(/usr/bin/lipo -archs "$path")
   [ "$archs" = "$expected_arch" ] || \
     fail "$executable architecture is '$archs' (expected '$expected_arch')"
