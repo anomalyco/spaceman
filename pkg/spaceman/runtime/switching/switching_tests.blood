@@ -3,12 +3,13 @@
 ///
 /// Oracle sources (under `src/app/tests/`):
 /// - `switching.rs` (25 tests)
-/// - `switch_batch.rs` (16 tests)
+/// - `switch_batch.rs` (19 tests)
 /// - `ctl_switch_target.rs` (3 tests)
 /// - `workspace_order.rs` (7 tests)
 /// - `workspace_steps.rs` (7 tests)
 /// - `reported/slow_float_switch.rs` (4 tests)
 /// - `reported/slow_float_departure.rs` (4 tests, upstream #1037)
+/// - Additional switching regressions (11 tests)
 namespace spaceman.runtime
 
 @derive(Copy)
@@ -1198,7 +1199,7 @@ test "switching: reveal confirms a window missing from onscreen list from the fu
 }
 
 // ---------------------------------------------------------------------------
-// switch_batch.rs (16 tests)
+// switch_batch.rs (19 tests)
 // ---------------------------------------------------------------------------
 
 test "switching: batch writes parked windows once per side however many windows move" {
@@ -2524,6 +2525,10 @@ test "switching: tile whose park does not land still rolls back a switch away" {
         assert park_table_contains(departure.runtime.parked, departure.incoming)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Additional switching regressions (11 tests)
+// ---------------------------------------------------------------------------
 
 test "switching: focus_workspace_entry does not overwrite departure guard with own process" {
     provide { Backend.Memory } {

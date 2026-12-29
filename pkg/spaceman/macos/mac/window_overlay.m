@@ -1081,11 +1081,22 @@ static CGRect wo_card_rect_value(SmWoCard *card) {
     return CGRectMake(card->x.value, card->y.value, card->w.value, card->h.value);
 }
 
+static CGRect wo_card_rect_target(SmWoCard *card) {
+    return CGRectMake(card->x.target, card->y.target, card->w.target, card->h.target);
+}
+
 static CGRect wo_dim_bounds(SmWoCard *card) {
     if (!(card->dimW.value > 0.0) || !(card->dimH.value > 0.0)) {
         return CGRectNull;
     }
     return CGRectInset(CGRectMake(card->dimX.value, card->dimY.value, card->dimW.value, card->dimH.value), -2.0, -2.0);
+}
+
+static CGRect wo_dim_target_bounds(SmWoCard *card) {
+    if (!(card->dimW.target > 0.0) || !(card->dimH.target > 0.0)) {
+        return CGRectNull;
+    }
+    return CGRectInset(CGRectMake(card->dimX.target, card->dimY.target, card->dimW.target, card->dimH.target), -2.0, -2.0);
 }
 
 /* Steps `s`, sets `*moving = YES` if still animating, and returns `YES` if `value` changed. */
@@ -1152,6 +1163,19 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
     for (SmWoCard *card in cards) {
         out = CGRectUnion(out, wo_dim_bounds(card));
         out = CGRectUnion(out, wo_card_shadow_bounds(wo_card_rect_value(card)));
+    }
+    return out;
+}
+
+/* Union of current and target bounds for all live cards so a traveling card expands its
+ * panel once instead of reallocating backing stores on every spring frame. */
+- (CGRect)panelBounds {
+    CGRect out = CGRectNull;
+    for (SmWoCard *card in cards) {
+        out = CGRectUnion(out, wo_dim_bounds(card));
+        out = CGRectUnion(out, wo_dim_target_bounds(card));
+        out = CGRectUnion(out, wo_card_shadow_bounds(wo_card_rect_value(card)));
+        out = CGRectUnion(out, wo_card_shadow_bounds(wo_card_rect_target(card)));
     }
     return out;
 }
@@ -1437,18 +1461,27 @@ static NSArray<NSValue *> *wo_fronts(SmWoDisplay *display, NSUInteger index, BOO
         return;
     }
     CGContextSaveGState(ctx);
-    CGContextSetAlpha(ctx, alpha);
-    /* One bounded layer, so cut pieces darken the window once, and covers that overlap each
-     * other still clear (no even-odd cancelling). */
-    CGContextBeginTransparencyLayerWithRect(ctx, wash, NULL);
-    sm_draw_fill_round(ctx, wash, WO_DIM_RADIUS, sm_draw_rgb(0x080a0eu, 1.0));
-    CGContextSetBlendMode(ctx, kCGBlendModeClear);
+    CGRect outer = CGRectInset(wash, -2.0, -2.0);
+    CGContextClipToRect(ctx, outer);
+    /* Subtract each intersecting cover in its own even-odd clip step so overlapping covers
+     * never cancel each other out, earlier cards' dims stay intact, and no full-window
+     * offscreen transparency layer is allocated. */
     for (NSValue *value in card->covers) {
         CGRect cover = NSRectToCGRect(value.rectValue);
-        sm_draw_fill_round(ctx, cover, WO_DIM_RADIUS, sm_draw_black(1.0));
+        if (CGRectIsEmpty(CGRectIntersection(cover, wash))) {
+            continue;
+        }
+        CGPathRef hole = sm_draw_create_round_path(cover, WO_DIM_RADIUS);
+        if (hole == NULL) {
+            continue;
+        }
+        CGContextBeginPath(ctx);
+        CGContextAddRect(ctx, outer);
+        CGContextAddPath(ctx, hole);
+        CGContextEOClip(ctx);
+        CGPathRelease(hole);
     }
-    CGContextSetBlendMode(ctx, kCGBlendModeNormal);
-    CGContextEndTransparencyLayer(ctx);
+    sm_draw_fill_round(ctx, wash, WO_DIM_RADIUS, sm_draw_rgb(0x080a0eu, alpha));
     CGContextRestoreGState(ctx);
 }
 
@@ -1727,6 +1760,7 @@ static void wo_emit(WoControl control, SmWindowId window) {
 /* ------------------------------------------------------------------------- */
 
 static void wo_display_watch_update(void);
+static void wo_pointer_watch_update(void);
 static void wo_share_pointer(uint8_t slot, BOOL here, BOOL notifyPeers);
 
 /* The panel whose display currently has a hovered window (or held card), shared so the others
@@ -1738,6 +1772,8 @@ static NSInteger g_wo_pointing = -1;
 @interface SmWoView : NSView
 @property(nonatomic, strong) SmWoScene *scene;
 @property(nonatomic, weak) SmWoPanel *owner;
+/* Origin of this view's bounded panel inside display-local flipped coordinates. */
+@property(nonatomic, assign) CGPoint contentOrigin;
 @end
 
 @interface SmWoPanel : NSObject {
@@ -1749,7 +1785,13 @@ static NSInteger g_wo_pointing = -1;
     SmDisplayLinkDriver *driver;
     SmHitRegionTracker *tracker;
     NSData *displayId;
+    __weak NSScreen *attachedScreen;
+    /* Full display rect in AppKit bottom-up screen coordinates; kept while `panel == nil`. */
+    NSRect screenFrame;
+    /* Current `panel` bounds in display-local flipped coordinates (`CGRectNull` when none). */
+    CGRect panelLocalRect;
     BOOL leaving;
+    BOOL sampling;
     uint64_t generation;
     BOOL hasPointer;
     SmWindowId pointerWindow;
@@ -1769,6 +1811,7 @@ static NSInteger g_wo_pointing = -1;
 }
 - (instancetype)initWithSlot:(uint8_t)slotIndex;
 - (void)refresh:(BOOL)instant;
+- (void)sample:(NSPoint)screenPoint inside:(BOOL)inside;
 - (void)releaseNowNotifyPeers:(BOOL)notifyPeers;
 - (void)pressAt:(CGPoint)p;
 - (void)releaseAt:(CGPoint)p;
@@ -1797,19 +1840,31 @@ static NSInteger g_wo_pointing = -1;
     (void)dirtyRect;
     SmWoScene *scene = self.scene;
     CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
-    if (ctx == NULL || scene == nil) {
+    if (ctx == NULL || scene == nil || scene->cards.count == 0) {
         return;
     }
     sm_draw_metrics_for_view(self, ctx, 1.0, &scene->hairline, &scene->shadowScale);
-    [scene drawInContext:ctx];
+    CGPoint origin = self.contentOrigin;
+    if (origin.x != 0.0 || origin.y != 0.0) {
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, -origin.x, -origin.y);
+        [scene drawInContext:ctx];
+        CGContextRestoreGState(ctx);
+    } else {
+        [scene drawInContext:ctx];
+    }
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    [self.owner pressAt:[self convertPoint:event.locationInWindow fromView:nil]];
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    CGPoint origin = self.contentOrigin;
+    [self.owner pressAt:CGPointMake(p.x + origin.x, p.y + origin.y)];
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    [self.owner releaseAt:[self convertPoint:event.locationInWindow fromView:nil]];
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    CGPoint origin = self.contentOrigin;
+    [self.owner releaseAt:CGPointMake(p.x + origin.x, p.y + origin.y)];
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
@@ -1825,6 +1880,8 @@ static NSInteger g_wo_pointing = -1;
     if (self) {
         slot = slotIndex;
         scene = [SmWoScene new];
+        screenFrame = NSZeroRect;
+        panelLocalRect = CGRectNull;
         activeIndex = -1;
         downControl = kWoNoControl;
         lastHit = CGRectNull;
@@ -1873,18 +1930,97 @@ static NSInteger g_wo_pointing = -1;
         completionHandler:nil];
 }
 
-- (void)orderOutEmpty {
-    if (panel == nil) {
-        return;
+- (void)releasePanelSurface {
+    [tracker invalidate];
+    tracker = nil;
+    [driver invalidate];
+    driver = nil;
+    if (view != nil) {
+        view.layer.contents = nil;
+        view.scene = nil;
+        view.owner = nil;
+        view = nil;
     }
-    panel.ignoresMouseEvents = YES;
-    [panel orderOut:nil];
-    view.layer.contents = nil;
+    if (panel != nil) {
+        panel.ignoresMouseEvents = YES;
+        sm_overlay_panel_release(&panel);
+    }
+    panelLocalRect = CGRectNull;
+    lastHit = CGRectNull;
+    pendingHitClear = NO;
     needsFullRedraw = YES;
 }
 
+- (void)orderOutEmpty {
+    if (panel == nil && view == nil && driver == nil && tracker == nil) {
+        return;
+    }
+    [self clearPress];
+    [self setPointingCursor:NO];
+    [self releasePanelSurface];
+    wo_pointer_watch_update();
+    wo_display_watch_update();
+}
+
+- (CGRect)desiredPanelLocalRect {
+    if (!(screenFrame.size.width > 0.0) || !(screenFrame.size.height > 0.0)) {
+        return CGRectNull;
+    }
+    CGRect bounds = [scene panelBounds];
+    if (CGRectIsNull(bounds) || !(bounds.size.width > 0.0) || !(bounds.size.height > 0.0)) {
+        return CGRectNull;
+    }
+    CGRect displayBounds = CGRectMake(0.0, 0.0, screenFrame.size.width, screenFrame.size.height);
+    CGRect clipped = CGRectIntersection(CGRectIntegral(bounds), displayBounds);
+    if (CGRectIsNull(clipped) || !(clipped.size.width > 0.0) || !(clipped.size.height > 0.0)) {
+        return CGRectNull;
+    }
+    return clipped;
+}
+
+/* Lazily creates and sizes `panel` to the union of live cards/dims clipped to `screenFrame`.
+ * Grows immediately when content exceeds `panelLocalRect`; shrinks only when `allowShrink` is
+ * YES (settled or instant/fresh) to avoid per-frame backing-store reallocations. */
+- (BOOL)syncPanelFrameAllowShrink:(BOOL)allowShrink {
+    CGRect desired = [self desiredPanelLocalRect];
+    if (CGRectIsNull(desired)) {
+        [self orderOutEmpty];
+        return NO;
+    }
+    NSRect targetScreenRect = sm_overlay_screen_rect_from_view(screenFrame, desired);
+    if (panel == nil) {
+        NSScreen *screen = attachedScreen;
+        if (screen == nil && displayId.length > 0) {
+            screen = sm_screen_for_uuid((const uint8_t *)displayId.bytes, displayId.length);
+            attachedScreen = screen;
+        }
+        if (screen == nil) {
+            return NO;
+        }
+        [self createPanel:targetScreenRect];
+        panelLocalRect = desired;
+        view.contentOrigin = desired.origin;
+        [driver attachToScreen:screen];
+        wo_pointer_watch_update();
+        wo_display_watch_update();
+        return YES;
+    }
+    BOOL needResize = CGRectIsNull(panelLocalRect)
+        || (allowShrink ? !CGRectEqualToRect(panelLocalRect, desired)
+                        : !CGRectContainsRect(panelLocalRect, desired));
+    if (needResize) {
+        panelLocalRect = desired;
+        view.contentOrigin = desired.origin;
+        if (!NSEqualRects(panel.frame, targetScreenRect)) {
+            [panel setFrame:targetScreenRect display:NO];
+        }
+        needsFullRedraw = YES;
+    }
+    return YES;
+}
+
 - (void)invalidateRect:(CGRect)dirty {
-    if (view == nil) {
+    if (view == nil || scene->cards.count == 0) {
         return;
     }
     if (panel == nil || !panel.isVisible) {
@@ -1897,12 +2033,16 @@ static NSInteger g_wo_pointing = -1;
         return;
     }
     if (!CGRectIsNull(dirty) && dirty.size.width > 0.0 && dirty.size.height > 0.0) {
-        [view setNeedsDisplayInRect:NSRectFromCGRect(CGRectIntegral(dirty))];
+        CGRect local = CGRectOffset(dirty, -panelLocalRect.origin.x, -panelLocalRect.origin.y);
+        CGRect clipped = CGRectIntersection(CGRectIntegral(local), NSRectToCGRect(view.bounds));
+        if (!CGRectIsNull(clipped) && clipped.size.width > 0.0 && clipped.size.height > 0.0) {
+            [view setNeedsDisplayInRect:NSRectFromCGRect(clipped)];
+        }
     }
 }
 
 - (void)kickRect:(CGRect)dirty {
-    if (scene->cards.count == 0 && (panel == nil || !panel.isVisible)) {
+    if (scene->cards.count == 0 || panel == nil) {
         return;
     }
     [self invalidateRect:dirty];
@@ -1954,7 +2094,7 @@ static NSInteger g_wo_pointing = -1;
 }
 
 - (void)syncHitRect {
-    CGRect card = scene->display != nil && !leaving ? [scene cardRect] : CGRectNull;
+    CGRect card = scene->display != nil && !leaving && panel != nil ? [scene cardRect] : CGRectNull;
     if (!pendingHitClear && CGRectEqualToRect(card, lastHit)) {
         return;
     }
@@ -1962,7 +2102,7 @@ static NSInteger g_wo_pointing = -1;
     lastHit = card;
     NSArray<NSValue *> *rects = @[];
     if (!CGRectIsNull(card) && panel != nil) {
-        rects = @[ [NSValue valueWithRect:sm_overlay_screen_rect_from_view(panel.frame, card)] ];
+        rects = @[ [NSValue valueWithRect:sm_overlay_screen_rect_from_view(screenFrame, card)] ];
     }
     [tracker setHitRects:rects];
 }
@@ -1970,12 +2110,22 @@ static NSInteger g_wo_pointing = -1;
 - (BOOL)tick:(CFTimeInterval)dt {
     CGRect dirty = CGRectNull;
     BOOL moving = [scene step:dt dirtyRect:&dirty];
+    if (scene->cards.count == 0) {
+        if (leaving) {
+            [self releaseNowNotifyPeers:YES];
+        } else if (panel != nil) {
+            [self orderOutEmpty];
+        }
+        return NO;
+    }
+    if (panel != nil && ![self syncPanelFrameAllowShrink:(!moving && !leaving)]) {
+        if (leaving) {
+            [self releaseNowNotifyPeers:YES];
+        }
+        return NO;
+    }
     [self syncHitRect];
     [self invalidateRect:dirty];
-    if (!moving && !leaving && activeIndex < 0 && scene->cards.count == 0
-        && panel != nil && panel.isVisible) {
-        [self orderOutEmpty];
-    }
     return moving;
 }
 
@@ -2026,21 +2176,36 @@ static NSInteger g_wo_pointing = -1;
     if (index < 0) {
         [self setPointingCursor:NO];
     }
+    if (scene->cards.count == 0) {
+        [self syncHitRect];
+        if (!leaving && panel != nil) {
+            [self orderOutEmpty];
+        }
+        return;
+    }
+    if (!leaving && ![self syncPanelFrameAllowShrink:instant]) {
+        [self syncHitRect];
+        return;
+    }
     [self syncHitRect];
-    if (!leaving && scene->cards.count > 0 && panel != nil && !panel.isVisible) {
+    if (!leaving && panel != nil && !panel.isVisible) {
         [self revealPanel];
+    }
+    if (!leaving && panel != nil) {
+        [tracker setActive:YES];
     }
     CGRect after = [scene visualBounds];
     [self kickRect:CGRectUnion(before, after)];
 }
 
-/* Reads the pointer at 120 Hz (through the hit tracker) and follows it across windows. */
+/* Reads the pointer at 120 Hz (through the hit tracker or shared idle timer) and follows it
+ * across windows, including on displays that do not currently have a panel allocated. */
 - (void)notePointer:(NSPoint)screenPoint inside:(BOOL)inside notifyPeers:(BOOL)notifyPeers {
     SmWoDisplay *display = scene->display;
-    if (display == nil || panel == nil) {
+    if (display == nil || !(screenFrame.size.width > 0.0) || !(screenFrame.size.height > 0.0)) {
         return;
     }
-    BOOL onDisplay = sm_overlay_screen_contains_point(panel.frame, screenPoint);
+    BOOL onDisplay = sm_overlay_screen_contains_point(screenFrame, screenPoint);
     double px = screenPoint.x;
     double py = sm_primary_screen_height() - screenPoint.y;
     hasPointer = NO;
@@ -2069,10 +2234,15 @@ static NSInteger g_wo_pointing = -1;
 }
 
 - (void)sample:(NSPoint)screenPoint inside:(BOOL)inside {
-    if (leaving || scene->display == nil || panel == nil) {
+    if (sampling) {
+        return;
+    }
+    if (leaving || scene->display == nil
+        || !(screenFrame.size.width > 0.0) || !(screenFrame.size.height > 0.0)) {
         [self setPointingCursor:NO];
         return;
     }
+    sampling = YES;
     if (hasDown) {
         if ((NSEvent.pressedMouseButtons & 1u) == 0u) {
             /* Wait several 120 Hz run-loop turns (~50 ms) before treating a release as swallowed,
@@ -2090,15 +2260,16 @@ static NSInteger g_wo_pointing = -1;
     if (index != activeIndex) {
         [self refresh:NO];
     }
-    /* Recompute containment against `lastHit` because `refresh:` may have moved the card
-     * (and `SmHitRegionTracker` suppresses re-entrant `_onSample` callbacks). */
-    NSPoint viewPt = sm_overlay_view_point_from_screen(panel.frame, screenPoint);
+    /* Recompute containment against `lastHit` because `refresh:` may have created or moved the
+     * card (and re-entrant `sample:` calls are suppressed while `sampling` is YES). */
+    NSPoint viewPt = sm_overlay_view_point_from_screen(screenFrame, screenPoint);
     BOOL nowInside = !CGRectIsNull(lastHit) && CGRectContainsPoint(lastHit, viewPt);
     WoControl hot = nowInside ? [scene controlAt:viewPt] : kWoNoControl;
     if ([scene setHot:hot instant:NO]) {
         [self kickCard];
     }
     [self setPointingCursor:(nowInside && !leaving && hot.kind != WO_CONTROL_NONE)];
+    sampling = NO;
 }
 
 - (void)pressAt:(CGPoint)p {
@@ -2137,9 +2308,10 @@ static NSInteger g_wo_pointing = -1;
             wo_emit(control, card->window);
         }
     }
-    if (!leaving && scene->display != nil && panel != nil) {
+    if (!leaving && scene->display != nil
+        && screenFrame.size.width > 0.0 && screenFrame.size.height > 0.0) {
         NSPoint mouse = NSEvent.mouseLocation;
-        NSPoint viewPt = sm_overlay_view_point_from_screen(panel.frame, mouse);
+        NSPoint viewPt = sm_overlay_view_point_from_screen(screenFrame, mouse);
         BOOL inside = !CGRectIsNull(lastHit) && CGRectContainsPoint(lastHit, viewPt);
         [self sample:mouse inside:inside];
     }
@@ -2188,23 +2360,27 @@ static NSInteger g_wo_pointing = -1;
     }
     NSRect frame = NSRectFromCGRect(sm_appkit_from_rect(s, sm_primary_screen_height()));
     BOOL displayChanged = displayId == nil || ![displayId isEqualToData:display->displayId];
-    BOOL fresh = panel == nil || leaving || displayChanged;
-    if (panel == nil) {
-        [self createPanel:frame];
-    }
+    BOOL fresh = scene->display == nil || leaving || displayChanged;
     generation++;
     leaving = NO;
     displayId = display->displayId;
-    if (!NSEqualRects(panel.frame, frame)) {
+    attachedScreen = screen;
+    if (!NSEqualRects(screenFrame, frame)) {
         /* Clear mouse capture transiently without triggering synchronous tracker sampling
-         * against the old `scene->display`; `finishShow:` publishes the new hit rect. */
-        panel.ignoresMouseEvents = YES;
-        [panel setFrame:frame display:NO];
+         * against the old `scene->display`; `finishShow:` sizes the panel and publishes the
+         * new hit rect. */
+        screenFrame = frame;
+        panelLocalRect = CGRectNull;
+        if (panel != nil) {
+            panel.ignoresMouseEvents = YES;
+        }
         lastHit = CGRectNull;
         pendingHitClear = YES;
         needsFullRedraw = YES;
     }
-    [driver attachToScreen:screen];
+    if (driver != nil) {
+        [driver attachToScreen:screen];
+    }
     scene->display = display;
     scene->reduced = reduced;
     if (fresh) {
@@ -2212,6 +2388,7 @@ static NSInteger g_wo_pointing = -1;
         hasPointer = NO;
         cardHover = NO;
         activeIndex = -1;
+        panelLocalRect = CGRectNull;
         needsFullRedraw = YES;
         pendingHitClear = YES;
         [scene->cards removeAllObjects];
@@ -2226,17 +2403,17 @@ static NSInteger g_wo_pointing = -1;
 }
 
 - (void)finishShow:(BOOL)fresh mouseLocation:(NSPoint)mouseLocation {
-    if (panel == nil || scene->display == nil) {
+    if (scene->display == nil) {
         return;
     }
     if (fresh) {
         [scene setHot:kWoNoControl instant:YES];
         [self setPointingCursor:NO];
     }
-    BOOL wasVisible = panel.isVisible;
+    BOOL wasVisible = panel != nil && panel.isVisible;
     [self refresh:NO];
     if (!fresh) {
-        NSPoint viewPt = sm_overlay_view_point_from_screen(panel.frame, mouseLocation);
+        NSPoint viewPt = sm_overlay_view_point_from_screen(screenFrame, mouseLocation);
         BOOL inside = !CGRectIsNull(lastHit) && CGRectContainsPoint(lastHit, viewPt);
         WoControl hot = inside ? [scene controlAt:viewPt] : kWoNoControl;
         if ([scene setHot:hot instant:NO]) {
@@ -2245,23 +2422,22 @@ static NSInteger g_wo_pointing = -1;
         [self setPointingCursor:(inside && !leaving && hot.kind != WO_CONTROL_NONE)];
     }
     if (fresh) {
-        if (scene->cards.count > 0 && wasVisible) {
+        if (scene->cards.count > 0 && wasVisible && panel != nil) {
             [self revealPanel];
-        } else if (scene->cards.count == 0 && panel.isVisible) {
+        } else if (scene->cards.count == 0 && panel != nil) {
             [self orderOutEmpty];
         }
-        [tracker setActive:YES];
     }
 }
 
-/* Fades out over `WO_LEAVE_FADE`, then releases the screen-sized panel. Releases immediately
- * if the panel is unordered or its display already disconnected so a relocated panel never
- * fades over another. */
+/* Fades out over `WO_LEAVE_FADE`, then releases the panel. Releases immediately if no panel is
+ * allocated, it is unordered/empty, or its display already disconnected so a relocated panel
+ * never fades over another. */
 - (void)hideNotifyPeers:(BOOL)notifyPeers {
-    if (panel == nil || leaving) {
+    if (leaving || (panel == nil && scene->display == nil && displayId == nil)) {
         return;
     }
-    if (!panel.isVisible
+    if (panel == nil || !panel.isVisible || scene->cards.count == 0
         || (displayId.length > 0
             && sm_screen_for_uuid((const uint8_t *)displayId.bytes, displayId.length) == nil)) {
         [self releaseNowNotifyPeers:notifyPeers];
@@ -2305,19 +2481,13 @@ static NSInteger g_wo_pointing = -1;
     [self clearPress];
     [self setPointingCursor:NO];
     wo_share_pointer(slot, NO, notifyPeers);
-    [tracker invalidate];
-    tracker = nil;
-    [driver invalidate];
-    driver = nil;
-    view.scene = nil;
-    view = nil;
-    sm_overlay_panel_release(&panel);
+    [self releasePanelSurface];
     [scene->cards removeAllObjects];
     scene->display = nil;
     displayId = nil;
-    lastHit = CGRectNull;
-    pendingHitClear = NO;
-    needsFullRedraw = YES;
+    attachedScreen = nil;
+    screenFrame = NSZeroRect;
+    wo_pointer_watch_update();
     wo_display_watch_update();
 }
 
@@ -2325,6 +2495,8 @@ static NSInteger g_wo_pointing = -1;
 
 static SmWoPanel *g_wo_panels[SM_OVERLAY_POOL];
 static NSTimer *g_wo_display_timer;
+static NSTimer *g_wo_pointer_timer;
+static const NSTimeInterval kWoPointerSampleInterval = 1.0 / 120.0;
 
 static void wo_share_pointer(uint8_t slot, BOOL here, BOOL notifyPeers) {
     NSInteger was = g_wo_pointing;
@@ -2338,7 +2510,7 @@ static void wo_share_pointer(uint8_t slot, BOOL here, BOOL notifyPeers) {
     }
     for (uint8_t i = 0; i < SM_OVERLAY_POOL; i++) {
         SmWoPanel *peer = g_wo_panels[i];
-        if (i != slot && peer != nil && peer->panel != nil && !peer->leaving && peer->scene->display != nil) {
+        if (i != slot && peer != nil && !peer->leaving && peer->scene->display != nil) {
             [peer refresh:NO];
         }
     }
@@ -2354,11 +2526,51 @@ static SmWoPanel *wo_panel(uint8_t slot) {
     return g_wo_panels[slot];
 }
 
-/* Drops a panel whose display went away so it is never stranded on another one. */
+/* Single shared 120 Hz sampler for active displays that currently have no panel allocated
+ * (so moving the pointer onto a window on an inactive display lazily creates and reveals it). */
+static void wo_pointer_sample(void) {
+    NSPoint mouse = NSEvent.mouseLocation;
+    for (uint8_t i = 0; i < SM_OVERLAY_POOL; i++) {
+        SmWoPanel *p = g_wo_panels[i];
+        if (p != nil && p->panel == nil && !p->leaving
+            && p->scene->display != nil && p->scene->display->windows.count > 0) {
+            [p sample:mouse inside:NO];
+        }
+    }
+    wo_pointer_watch_update();
+}
+
+static void wo_pointer_watch_update(void) {
+    BOOL need = NO;
+    for (uint8_t i = 0; i < SM_OVERLAY_POOL; i++) {
+        SmWoPanel *p = g_wo_panels[i];
+        if (p != nil && p->panel == nil && !p->leaving
+            && p->scene->display != nil && p->scene->display->windows.count > 0) {
+            need = YES;
+            break;
+        }
+    }
+    if (need && g_wo_pointer_timer == nil) {
+        g_wo_pointer_timer = [NSTimer timerWithTimeInterval:kWoPointerSampleInterval
+                                                    repeats:YES
+                                                      block:^(NSTimer *timer) {
+            (void)timer;
+            @autoreleasepool {
+                wo_pointer_sample();
+            }
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:g_wo_pointer_timer forMode:NSRunLoopCommonModes];
+    } else if (!need && g_wo_pointer_timer != nil) {
+        [g_wo_pointer_timer invalidate];
+        g_wo_pointer_timer = nil;
+    }
+}
+
+/* Drops a slot whose display went away so it is never stranded on another one. */
 static void wo_display_check(void) {
     for (uint8_t i = 0; i < SM_OVERLAY_POOL; i++) {
         SmWoPanel *p = g_wo_panels[i];
-        if (p == nil || p->panel == nil || p->displayId.length == 0) {
+        if (p == nil || (p->panel == nil && p->scene->display == nil) || p->displayId.length == 0) {
             continue;
         }
         if (sm_screen_for_uuid((const uint8_t *)p->displayId.bytes, p->displayId.length) == nil) {
@@ -2370,7 +2582,8 @@ static void wo_display_check(void) {
 static void wo_display_watch_update(void) {
     BOOL any = NO;
     for (uint8_t i = 0; i < SM_OVERLAY_POOL; i++) {
-        if (g_wo_panels[i] != nil && g_wo_panels[i]->panel != nil) {
+        SmWoPanel *p = g_wo_panels[i];
+        if (p != nil && (p->panel != nil || p->scene->display != nil)) {
             any = YES;
             break;
         }
@@ -2405,7 +2618,7 @@ int32_t spaceman_mac_window_overlay_apply(const uint8_t *payload, uint64_t paylo
                 SmWoDisplay *d = c->displays[i];
                 for (uint8_t s = 0; s < SM_OVERLAY_POOL; s++) {
                     SmWoPanel *p = g_wo_panels[s];
-                    if (assigned[s] == nil && p != nil && p->panel != nil && !p->leaving
+                    if (assigned[s] == nil && p != nil && p->scene->display != nil && !p->leaving
                         && p->displayId != nil && [p->displayId isEqualToData:d->displayId]) {
                         assigned[s] = d;
                         used[i] = YES;
@@ -2438,7 +2651,7 @@ int32_t spaceman_mac_window_overlay_apply(const uint8_t *payload, uint64_t paylo
                 NSInteger pick = -1;
                 for (uint8_t s = 0; s < SM_OVERLAY_POOL; s++) {
                     SmWoPanel *p = g_wo_panels[s];
-                    if (assigned[s] == nil && (p == nil || p->panel == nil || p->leaving)) {
+                    if (assigned[s] == nil && (p == nil || p->scene->display == nil || p->leaving)) {
                         pick = (NSInteger)s;
                         break;
                     }
@@ -2478,6 +2691,7 @@ int32_t spaceman_mac_window_overlay_apply(const uint8_t *payload, uint64_t paylo
                 [g_wo_panels[s] finishShow:fresh[s] mouseLocation:mouse];
             }
         }
+        wo_pointer_watch_update();
         wo_display_watch_update();
     }
     return SM_OK;

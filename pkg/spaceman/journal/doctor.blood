@@ -165,8 +165,10 @@ pub fn Doctor.Summary.new(lines: [JournalLine], since_ms: u64, now_ms: u64) -> D
     open.for_each { key, began =>
         let (kind, _) = key
         let totals = summary.anomalies.remove(kind) ?? Doctor.KindSummary.default()
+        let elapsed = std.u64.saturating_sub(now_ms, began)
         totals.open += 1
-        totals.longest_ms = std.num.max(totals.longest_ms, std.u64.saturating_sub(now_ms, began))
+        totals.total_ms = std.u64.saturating_add(totals.total_ms, elapsed)
+        totals.longest_ms = std.num.max(totals.longest_ms, elapsed)
         summary.anomalies.insert(kind, move totals)
     }
     if secure_input_since is .Some(began) {

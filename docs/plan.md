@@ -195,6 +195,9 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   UTF-8 and increments `skipped` on malformed bytes (matching `read_journal_from` and the oracle's
   own doc comment on skipping crash-truncated lines), rather than aborting the entire `doctor` or
   Activity read via `BufReader::lines()`.
+- **Open-anomaly `total_ms` in `spaceman doctor`:** `Doctor.Summary.new` adds each still-open
+  anomaly's saturating elapsed duration (`now_ms - began`) to `total_ms` (saturating) as well as
+  `longest_ms`, so `doctor` never reports `total` shorter than `longest` for open anomalies.
 - **Bounded `window-memory.json` writes:** `spaceman.store.encode_window_memory` (used by both
   `save_window_memory_at` and `Backend.Live.persist_window_memory`) leaves payloads at or under
   4 MiB byte-identical and deterministically evicts the oldest apps (by `updated_at`, then

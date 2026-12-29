@@ -12,7 +12,8 @@
 
 static const NSInteger kSmIconSmallPx = 64;
 static const NSInteger kSmIconLargePx = 256;
-static const NSUInteger kSmIconCacheMax = 512u;
+static const NSUInteger kSmIconCacheMax = 256u;
+static const NSUInteger kSmIconBearingMax = 128u;
 static const uint64_t kSmIconMissTtlNs = 30ULL * 1000000000ULL;
 
 static uint64_t sm_icon_retry_deadline(uint64_t now_ns) {
@@ -29,6 +30,7 @@ static uint64_t sm_icon_retry_deadline(uint64_t now_ns) {
 @property(nonatomic, assign) uint64_t nameRetryAtNs;
 @property(nonatomic, assign) uint64_t smallRetryAtNs;
 @property(nonatomic, assign) uint64_t largeRetryAtNs;
+@property(nonatomic, assign) uint64_t lastUsedNs;
 @end
 
 @implementation SmCachedAppEntry
@@ -37,17 +39,107 @@ static uint64_t sm_icon_retry_deadline(uint64_t now_ns) {
 static pthread_mutex_t g_icon_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, SmCachedAppEntry *> *g_icon_cache = nil;
 
-static SmCachedAppEntry *sm_icon_entry_locked(NSString *bundle_id) {
+static inline void sm_icon_touch_locked(SmCachedAppEntry *entry, uint64_t now_ns) {
+    if (now_ns > entry.lastUsedNs) {
+        entry.lastUsedNs = now_ns;
+    }
+}
+
+static inline BOOL sm_icon_entry_has_icon(SmCachedAppEntry *entry) {
+    return entry.smallIcon != nil || entry.largeIcon != nil;
+}
+
+static inline BOOL sm_icon_entry_is_expired_negative(SmCachedAppEntry *entry, uint64_t now_ns) {
+    if (entry.hasName || entry.hasSmallIcon || entry.hasLargeIcon) {
+        return NO;
+    }
+    return entry.nameRetryAtNs <= now_ns
+        && entry.smallRetryAtNs <= now_ns
+        && entry.largeRetryAtNs <= now_ns;
+}
+
+static void sm_icon_prune_expired_negatives_locked(uint64_t now_ns, NSString *protected_key) {
+    NSMutableArray<NSString *> *expired = nil;
+    for (NSString *key in g_icon_cache) {
+        if (protected_key != nil && [key isEqualToString:protected_key]) {
+            continue;
+        }
+        if (sm_icon_entry_is_expired_negative(g_icon_cache[key], now_ns)) {
+            if (expired == nil) {
+                expired = [[NSMutableArray alloc] init];
+            }
+            [expired addObject:key];
+        }
+    }
+    if (expired != nil) {
+        [g_icon_cache removeObjectsForKeys:expired];
+    }
+}
+
+static BOOL sm_icon_evict_lru_locked(BOOL icons_only, NSString *protected_key) {
+    NSString *oldestKey = nil;
+    uint64_t oldestNs = UINT64_MAX;
+    for (NSString *key in g_icon_cache) {
+        if (protected_key != nil && [key isEqualToString:protected_key]) {
+            continue;
+        }
+        SmCachedAppEntry *candidate = g_icon_cache[key];
+        if (icons_only && !sm_icon_entry_has_icon(candidate)) {
+            continue;
+        }
+        if (oldestKey == nil || candidate.lastUsedNs < oldestNs) {
+            oldestKey = key;
+            oldestNs = candidate.lastUsedNs;
+        }
+    }
+    if (oldestKey == nil) {
+        return NO;
+    }
+    [g_icon_cache removeObjectForKey:oldestKey];
+    return YES;
+}
+
+static void sm_icon_trim_icons_locked(uint64_t now_ns, NSString *protected_key) {
+    if (g_icon_cache == nil || g_icon_cache.count <= kSmIconBearingMax) {
+        return;
+    }
+    NSUInteger iconCount = 0u;
+    for (SmCachedAppEntry *candidate in g_icon_cache.objectEnumerator) {
+        if (sm_icon_entry_has_icon(candidate)) {
+            iconCount++;
+        }
+    }
+    if (iconCount <= kSmIconBearingMax) {
+        return;
+    }
+    sm_icon_prune_expired_negatives_locked(now_ns, protected_key);
+    while (iconCount > kSmIconBearingMax) {
+        if (!sm_icon_evict_lru_locked(YES, protected_key)) {
+            break;
+        }
+        iconCount--;
+    }
+}
+
+static SmCachedAppEntry *sm_icon_entry_locked(NSString *bundle_id, uint64_t now_ns) {
     if (g_icon_cache == nil) {
         g_icon_cache = [[NSMutableDictionary alloc] init];
     }
     SmCachedAppEntry *entry = g_icon_cache[bundle_id];
     if (entry == nil) {
         if (g_icon_cache.count >= kSmIconCacheMax) {
-            [g_icon_cache removeAllObjects];
+            sm_icon_prune_expired_negatives_locked(now_ns, nil);
+            while (g_icon_cache.count >= kSmIconCacheMax) {
+                if (!sm_icon_evict_lru_locked(NO, nil)) {
+                    break;
+                }
+            }
         }
         entry = [[SmCachedAppEntry alloc] init];
+        entry.lastUsedNs = now_ns;
         g_icon_cache[bundle_id] = entry;
+    } else {
+        sm_icon_touch_locked(entry, now_ns);
     }
     return entry;
 }
@@ -192,6 +284,7 @@ NSString *sm_icon_app_name(NSString *bundle_id) {
     pthread_mutex_lock(&g_icon_lock);
     SmCachedAppEntry *cached = g_icon_cache != nil ? g_icon_cache[key] : nil;
     if (cached != nil && (cached.hasName || (cached.name != nil && now < cached.nameRetryAtNs))) {
+        sm_icon_touch_locked(cached, now);
         NSString *name = cached.name;
         pthread_mutex_unlock(&g_icon_lock);
         return name;
@@ -206,9 +299,10 @@ NSString *sm_icon_app_name(NSString *bundle_id) {
         resolved = sm_display_name_for_path(path, key);
     }
 
-    uint64_t retryAt = foundPath ? 0u : sm_icon_retry_deadline(spaceman_mac_now_ns());
+    uint64_t doneNow = spaceman_mac_now_ns();
+    uint64_t retryAt = foundPath ? 0u : sm_icon_retry_deadline(doneNow);
     pthread_mutex_lock(&g_icon_lock);
-    SmCachedAppEntry *entry = sm_icon_entry_locked(key);
+    SmCachedAppEntry *entry = sm_icon_entry_locked(key, doneNow);
     if (!entry.hasName) {
         entry.name = resolved;
         if (foundPath) {
@@ -240,21 +334,25 @@ NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size) {
         needName = !(cached.hasName || (cached.name != nil && now < cached.nameRetryAtNs));
         if (wantLarge) {
             if (cached.hasLargeIcon) {
+                sm_icon_touch_locked(cached, now);
                 NSImage *icon = cached.largeIcon;
                 pthread_mutex_unlock(&g_icon_lock);
                 return icon;
             }
             if (now < cached.largeRetryAtNs) {
+                sm_icon_touch_locked(cached, now);
                 pthread_mutex_unlock(&g_icon_lock);
                 return nil;
             }
         } else {
             if (cached.hasSmallIcon) {
+                sm_icon_touch_locked(cached, now);
                 NSImage *icon = cached.smallIcon;
                 pthread_mutex_unlock(&g_icon_lock);
                 return icon;
             }
             if (now < cached.smallRetryAtNs) {
+                sm_icon_touch_locked(cached, now);
                 pthread_mutex_unlock(&g_icon_lock);
                 return nil;
             }
@@ -306,7 +404,8 @@ NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size) {
 
     uint64_t doneNow = spaceman_mac_now_ns();
     pthread_mutex_lock(&g_icon_lock);
-    SmCachedAppEntry *entry = sm_icon_entry_locked(key);
+    SmCachedAppEntry *entry = sm_icon_entry_locked(key, doneNow);
+    BOOL storedIcon = NO;
     if (needName && !entry.hasName && resolvedName != nil) {
         entry.name = resolvedName;
         if (foundPath) {
@@ -323,6 +422,7 @@ NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size) {
                 entry.largeIcon = resolvedIcon;
                 entry.hasLargeIcon = YES;
                 entry.largeRetryAtNs = 0u;
+                storedIcon = YES;
             } else {
                 entry.largeIcon = nil;
                 entry.hasLargeIcon = NO;
@@ -336,6 +436,7 @@ NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size) {
                 entry.smallIcon = resolvedIcon;
                 entry.hasSmallIcon = YES;
                 entry.smallRetryAtNs = 0u;
+                storedIcon = YES;
             } else {
                 entry.smallIcon = nil;
                 entry.hasSmallIcon = NO;
@@ -343,6 +444,9 @@ NSImage *sm_icon_for_bundle(NSString *bundle_id, CGFloat pixel_size) {
             }
         }
         resolvedIcon = entry.smallIcon;
+    }
+    if (storedIcon) {
+        sm_icon_trim_icons_locked(doneNow, key);
     }
     pthread_mutex_unlock(&g_icon_lock);
     return resolvedIcon;

@@ -178,6 +178,15 @@ bool sm_managed_window_is_fullscreen(SmWindowId id);
 bool sm_managed_app_has_fullscreen(SmAppId app);
 
 /* ------------------------------------------------------------------------- */
+/* `input.m`: passive key-tap modifier tracking (thread-safe, atomic)        */
+/* ------------------------------------------------------------------------- */
+
+/* Returns true while the passive key tap is running and tracking modifier flags,
+ * writing the latest Carbon modifier mask to `*out_modifiers` and a monotonic
+ * change counter to `*out_seq`. Clears on tap disable, timeout, or teardown. */
+bool sm_input_tap_held_modifiers(uint32_t *out_modifiers, uint64_t *out_seq);
+
+/* ------------------------------------------------------------------------- */
 /* `icons.m` & preview render hooks (Obj-C only, main thread)                */
 /* ------------------------------------------------------------------------- */
 

@@ -144,8 +144,10 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
         _panel.alphaValue = 0.0;
 
         NSView *host = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height)];
+        /* Layer-hosting view with a pure CALayer outline: never allocate a bitmap backing store. */
         host.layer = [CALayer layer];
         host.wantsLayer = YES;
+        host.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         host.layer.backgroundColor = NSColor.clearColor.CGColor;
         host.layer.contentsScale = _scale;
         host.accessibilityElement = NO;

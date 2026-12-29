@@ -144,10 +144,11 @@ test "still open anomaly keeps the time before it was journaled" {
     let open = Doctor.Summary.new(lines, 0, now)
     let open_stats = open.anomalies.get_cloned(.Misplaced).get()?
     assert (open_stats.count, open_stats.open) == (1u64, 1u64)
+    assert open_stats.total_ms == 4_000
     assert open_stats.longest_ms == 4_000
-    assert Doctor.summarize(lines, 0, now, 0).contains("longest      4s")
+    assert Doctor.summarize(lines, 0, now, 0).contains("total      4s  longest      4s, 1 still open")
 
-    // Ending it at that same instant gives the identical longest duration.
+    // Ending it at that same instant gives the identical total and longest duration.
     let end_events = tracker.update(sample_journal_instant(4), [])
     for event in move end_events {
         lines.push(JournalLine { t: now, event: move event })
@@ -155,6 +156,7 @@ test "still open anomaly keeps the time before it was journaled" {
     let closed = Doctor.Summary.new(lines, 0, now)
     let closed_stats = closed.anomalies.get_cloned(.Misplaced).get()?
     assert (closed_stats.count, closed_stats.open) == (1u64, 0u64)
+    assert closed_stats.total_ms == 4_000
     assert closed_stats.longest_ms == 4_000
 }
 

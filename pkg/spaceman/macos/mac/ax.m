@@ -1417,29 +1417,24 @@ int32_t spaceman_mac_hover_window_at(
     }
 }
 
-int32_t spaceman_mac_pointer_location(SmPoint *out_point) {
-    if (out_point == NULL) {
-        return SM_ERR_INVALID;
-    }
-    CGEventRef event = CGEventCreate(NULL);
-    if (event == NULL) {
-        return SM_ERR_UNAVAILABLE;
-    }
-    CGPoint location = CGEventGetLocation(event);
-    CFRelease(event);
-    out_point->x = sm_round_i32(location.x);
-    out_point->y = sm_round_i32(location.y);
-    return SM_OK;
-}
+/* Short main-thread caches so repeated reads inside one 25 ms foreground tick
+ * share a single WindowServer/AppKit sample while the next tick reads fresh.
+ * Worker threads bypass these caches and query CoreGraphics directly. */
+#define SM_INPUT_TICK_CACHE_NS     (8ull * 1000000ull)
+#define SM_MOUSE_BUTTONS_MASK      (SM_MOUSE_LEFT | SM_MOUSE_RIGHT | SM_MOUSE_CENTER)
 
-uint8_t spaceman_mac_left_mouse_down(void) {
-    return CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
-        ? 1u
-        : 0u;
-}
+static uint64_t g_main_pointer_at_ns = 0ull;
+static SmPoint g_main_pointer = { 0, 0 };
 
-uint32_t spaceman_mac_mouse_buttons(void) {
-    uint32_t mask = 0;
+static uint64_t g_main_buttons_at_ns = 0ull;
+static uint32_t g_main_buttons_mask = 0u;
+
+static uint64_t g_main_mods_at_ns = 0ull;
+static uint32_t g_main_mods_bits = 0u;
+static uint64_t g_main_mods_tap_seq = 0ull;
+
+static uint32_t sm_query_mouse_buttons_cg(void) {
+    uint32_t mask = 0u;
     if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) {
         mask |= SM_MOUSE_LEFT;
     }
@@ -1452,11 +1447,28 @@ uint32_t spaceman_mac_mouse_buttons(void) {
     return mask;
 }
 
-uint32_t spaceman_mac_held_modifiers(void) {
+static uint32_t sm_main_mouse_buttons(void) {
+    uint64_t now = spaceman_mac_now_ns();
+    if (g_main_buttons_at_ns != 0ull && now >= g_main_buttons_at_ns
+        && (now - g_main_buttons_at_ns) < SM_INPUT_TICK_CACHE_NS) {
+        return g_main_buttons_mask;
+    }
+    /* `NSEvent.pressedMouseButtons` returns bits 0/1/2 for left/right/middle in one
+     * call (combined session state, including synthetic drags); fall back to CG when
+     * `NSApp` is not initialized (CLI or headless callers). */
+    uint32_t mask = (NSApp != nil)
+        ? (uint32_t)(NSEvent.pressedMouseButtons & (NSUInteger)SM_MOUSE_BUTTONS_MASK)
+        : sm_query_mouse_buttons_cg();
+    g_main_buttons_mask = mask;
+    g_main_buttons_at_ns = now;
+    return mask;
+}
+
+static uint32_t sm_query_held_modifiers_cg(void) {
     CGEventFlags hid = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
     CGEventFlags session = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
     CGEventFlags flags = hid | session;
-    uint32_t bits = 0;
+    uint32_t bits = 0u;
     if ((flags & kCGEventFlagMaskCommand) != 0) {
         bits |= SM_CARBON_COMMAND_KEY;
     }
@@ -1469,6 +1481,80 @@ uint32_t spaceman_mac_held_modifiers(void) {
     if ((flags & kCGEventFlagMaskShift) != 0) {
         bits |= SM_CARBON_SHIFT_KEY;
     }
+    return bits;
+}
+
+int32_t spaceman_mac_pointer_location(SmPoint *out_point) {
+    if (out_point == NULL) {
+        return SM_ERR_INVALID;
+    }
+    bool on_main = sm_is_main_thread();
+    uint64_t now = 0ull;
+    if (on_main) {
+        now = spaceman_mac_now_ns();
+        if (g_main_pointer_at_ns != 0ull && now >= g_main_pointer_at_ns
+            && (now - g_main_pointer_at_ns) < SM_INPUT_TICK_CACHE_NS) {
+            *out_point = g_main_pointer;
+            return SM_OK;
+        }
+    }
+    CGEventRef event = CGEventCreate(NULL);
+    if (event == NULL) {
+        return SM_ERR_UNAVAILABLE;
+    }
+    CGPoint location = CGEventGetLocation(event);
+    CFRelease(event);
+    SmPoint point = {
+        .x = sm_round_i32(location.x),
+        .y = sm_round_i32(location.y),
+    };
+    if (on_main) {
+        g_main_pointer = point;
+        g_main_pointer_at_ns = now;
+    }
+    *out_point = point;
+    return SM_OK;
+}
+
+uint8_t spaceman_mac_left_mouse_down(void) {
+    if (sm_is_main_thread()) {
+        return (sm_main_mouse_buttons() & SM_MOUSE_LEFT) != 0u ? 1u : 0u;
+    }
+    return CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
+        ? 1u
+        : 0u;
+}
+
+uint32_t spaceman_mac_mouse_buttons(void) {
+    if (sm_is_main_thread()) {
+        return sm_main_mouse_buttons();
+    }
+    return sm_query_mouse_buttons_cg();
+}
+
+uint32_t spaceman_mac_held_modifiers(void) {
+    if (!sm_is_main_thread()) {
+        return sm_query_held_modifiers_cg();
+    }
+    uint64_t now = spaceman_mac_now_ns();
+    uint64_t tap_seq = 0ull;
+    (void)sm_input_tap_held_modifiers(NULL, &tap_seq);
+
+    /* Reuse only within the same 8 ms tick window (and invalidate immediately on
+     * any passive-tap flagsChanged) so every 25 ms tick samples CG and a chord
+     * starting right as Secure Input engages can never be missed. */
+    if (g_main_mods_at_ns != 0ull && now >= g_main_mods_at_ns
+        && tap_seq == g_main_mods_tap_seq
+        && (now - g_main_mods_at_ns) < SM_INPUT_TICK_CACHE_NS) {
+        return g_main_mods_bits;
+    }
+
+    /* Record `tap_seq` captured before the CG query so a concurrent flagsChanged
+     * event invalidates this entry on the next call. */
+    uint32_t bits = sm_query_held_modifiers_cg();
+    g_main_mods_bits = bits;
+    g_main_mods_at_ns = now;
+    g_main_mods_tap_seq = tap_seq;
     return bits;
 }
 

@@ -1861,11 +1861,38 @@ static bool sm_obs_dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out)
     return CFNumberGetValue((CFNumberRef)raw, kCFNumberSInt64Type, out) != 0;
 }
 
-static bool sm_obs_copy_onscreen(SmObsOnscreen **out_items, size_t *out_len) {
-    *out_items = NULL;
-    *out_len = 0;
+static bool sm_obs_dict_is_onscreen(CFDictionaryRef dict) {
+    const void *raw = CFDictionaryGetValue(dict, kCGWindowIsOnscreen);
+    return raw != NULL
+        && CFGetTypeID((CFTypeRef)raw) == CFBooleanGetTypeID()
+        && CFBooleanGetValue((CFBooleanRef)raw) != 0;
+}
+
+static int sm_cmp_u32(const void *a, const void *b) {
+    uint32_t lhs = *(const uint32_t *)a;
+    uint32_t rhs = *(const uint32_t *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+
+/* Single WindowServer pass producing both the on-screen normal/floating window
+ * list (in list order, filtered by `kCGWindowIsOnscreen`) and, when at least one
+ * on-screen window exists, the ascending-sorted server window ID list. Both
+ * lists exclude desktop elements. */
+static bool sm_obs_copy_window_lists(
+    SmObsOnscreen **out_onscreen,
+    size_t *out_onscreen_len,
+    uint32_t **out_server_ids,
+    size_t *out_server_ids_len,
+    bool *out_server_known
+) {
+    *out_onscreen = NULL;
+    *out_onscreen_len = 0;
+    *out_server_ids = NULL;
+    *out_server_ids_len = 0;
+    *out_server_known = false;
+
     CFArrayRef list = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
     );
     if (list == NULL) {
@@ -1873,25 +1900,37 @@ static bool sm_obs_copy_onscreen(SmObsOnscreen **out_items, size_t *out_len) {
     }
     CFIndex count = CFArrayGetCount(list);
     SmObsOnscreen *items = NULL;
+    uint32_t *ids = NULL;
     if (count > 0) {
         items = (SmObsOnscreen *)malloc((size_t)count * sizeof(*items));
         if (items == NULL) {
             CFRelease(list);
             return false;
         }
+        /* Keep `onscreen` usable with `server_known = false` if `ids` allocation fails. */
+        ids = (uint32_t *)malloc((size_t)count * sizeof(*ids));
     }
-    size_t len = 0;
+    size_t onscreen_len = 0;
+    size_t ids_len = 0;
     for (CFIndex i = 0; i < count; i++) {
         const void *raw = CFArrayGetValueAtIndex(list, i);
         if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFDictionaryGetTypeID()) {
             continue;
         }
         CFDictionaryRef dict = (CFDictionaryRef)raw;
-        int64_t layer = 0;
         int64_t wid = 0;
+        if (!sm_obs_dict_i64(dict, kCGWindowNumber, &wid)) {
+            continue;
+        }
+        if (ids != NULL && wid > 0 && wid <= (int64_t)UINT32_MAX) {
+            ids[ids_len++] = (uint32_t)wid;
+        }
+        if (!sm_obs_dict_is_onscreen(dict)) {
+            continue;
+        }
+        int64_t layer = 0;
         int64_t pid = 0;
         if (!sm_obs_dict_i64(dict, kCGWindowLayer, &layer)
-            || !sm_obs_dict_i64(dict, kCGWindowNumber, &wid)
             || !sm_obs_dict_i64(dict, kCGWindowOwnerPID, &pid)) {
             continue;
         }
@@ -1902,67 +1941,26 @@ static bool sm_obs_copy_onscreen(SmObsOnscreen **out_items, size_t *out_len) {
             || pid < (int64_t)INT32_MIN || pid > (int64_t)INT32_MAX) {
             continue;
         }
-        items[len++] = (SmObsOnscreen){
+        items[onscreen_len++] = (SmObsOnscreen){
             .pid = (int32_t)pid,
             .window_id = (uint32_t)wid,
             .layer = layer,
         };
     }
     CFRelease(list);
-    *out_items = items;
-    *out_len = len;
-    return true;
-}
 
-static int sm_cmp_u32(const void *a, const void *b) {
-    uint32_t lhs = *(const uint32_t *)a;
-    uint32_t rhs = *(const uint32_t *)b;
-    return (lhs > rhs) - (lhs < rhs);
-}
-
-static bool sm_obs_copy_server_window_ids(uint32_t **out_ids, size_t *out_len) {
-    *out_ids = NULL;
-    *out_len = 0;
-    CFArrayRef list = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID
-    );
-    if (list == NULL) {
-        return false;
-    }
-    CFIndex count = CFArrayGetCount(list);
-    uint32_t *ids = NULL;
-    if (count > 0) {
-        ids = (uint32_t *)malloc((size_t)count * sizeof(*ids));
-        if (ids == NULL) {
-            CFRelease(list);
-            return false;
+    *out_onscreen = items;
+    *out_onscreen_len = onscreen_len;
+    if (onscreen_len > 0u && ids_len > 0u) {
+        if (ids_len > 1u) {
+            qsort(ids, ids_len, sizeof(*ids), sm_cmp_u32);
         }
-    }
-    size_t len = 0;
-    for (CFIndex i = 0; i < count; i++) {
-        const void *raw = CFArrayGetValueAtIndex(list, i);
-        if (raw == NULL || CFGetTypeID((CFTypeRef)raw) != CFDictionaryGetTypeID()) {
-            continue;
-        }
-        int64_t wid = 0;
-        if (!sm_obs_dict_i64((CFDictionaryRef)raw, kCGWindowNumber, &wid)) {
-            continue;
-        }
-        if (wid > 0 && wid <= (int64_t)UINT32_MAX) {
-            ids[len++] = (uint32_t)wid;
-        }
-    }
-    CFRelease(list);
-    if (len == 0u) {
+        *out_server_ids = ids;
+        *out_server_ids_len = ids_len;
+        *out_server_known = true;
+    } else {
         free(ids);
-        return false;
     }
-    if (len > 1u) {
-        qsort(ids, len, sizeof(*ids), sm_cmp_u32);
-    }
-    *out_ids = ids;
-    *out_len = len;
     return true;
 }
 
@@ -2354,20 +2352,20 @@ int32_t spaceman_mac_observe_snapshot(
         }
         SmObsOnscreen *onscreen = NULL;
         size_t onscreen_len = 0;
-        if (!sm_obs_copy_onscreen(&onscreen, &onscreen_len)) {
+        uint32_t *server_ids = NULL;
+        size_t server_ids_len = 0;
+        bool server_known = false;
+        if (!sm_obs_copy_window_lists(
+                &onscreen, &onscreen_len,
+                &server_ids, &server_ids_len, &server_known)) {
             return SM_ERR_UNAVAILABLE;
         }
 
         SmBuf *buf = sm_pending_begin(true);
         if (buf == NULL) {
+            free(server_ids);
             free(onscreen);
             return SM_ERR_FAILED;
-        }
-        uint32_t *server_ids = NULL;
-        size_t server_ids_len = 0;
-        bool server_known = false;
-        if (onscreen_len > 0) {
-            server_known = sm_obs_copy_server_window_ids(&server_ids, &server_ids_len);
         }
         sm_buf_put_header(buf, SM_WIRE_OBSERVATION);
         sm_buf_put_u64(buf, cycle);

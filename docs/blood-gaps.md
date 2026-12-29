@@ -114,6 +114,14 @@ their original `v0.0.22`/`v0.0.23` verification notes where not re-probed (inclu
 - **Unaudited `pkg/tls` / `pkg/http/tls` / `std.crypto`:** marked early pre-alpha and unaudited, with
   no `NSURLSession` binding. The vendored `vendor/release` auto-updater therefore uses system TLS
   roots via `/usr/bin/curl --proto =https` (zero `.Net` cap, zero FFI) instead of `pkg/tls`.
+- **Transitive `Dep.caps` grant for pure-only `vendor/release` callers (`v0.0.26`):** `package.blood`
+  requires a consumer to grant all of a dependency's declared `caps` even when calling only pure
+  functions, and to declare those caps on the consumer itself. `apps/spaceman-cli/package.blood` and
+  `apps/spaceman-dev/package.blood` call only pure `release.is_version`, yet must grant
+  `caps: [.Clock, .Fs, .Process, .Random]` on `Dep { name: "release", ... }` and therefore include
+  `.Random` in their own `caps` (neither app binds `std.sys.Random.Live` or uses randomness).
+  Candidate for upstream `anomalyco/blood`: call-graph-scoped capability grants on `Dep` (or
+  splitting pure version helpers out of `vendor/release`).
 
 ## 4. macOS Framework Bindings Absent from `anomalyco/blood`
 

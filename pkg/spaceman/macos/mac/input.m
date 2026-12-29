@@ -633,6 +633,28 @@ typedef struct SmKeyTapState {
 } SmKeyTapState;
 
 static SmKeyTapState *g_key_tap = NULL;
+static _Atomic bool g_tap_flags_active = false;
+static _Atomic uint32_t g_tap_held_modifiers = 0u;
+static _Atomic uint64_t g_tap_flags_seq = 0ull;
+
+static void sm_tap_flags_publish(bool active, uint32_t modifiers) {
+    atomic_store_explicit(&g_tap_held_modifiers, active ? modifiers : 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_tap_flags_active, active, memory_order_release);
+    (void)atomic_fetch_add_explicit(&g_tap_flags_seq, 1ull, memory_order_release);
+}
+
+bool sm_input_tap_held_modifiers(uint32_t *out_modifiers, uint64_t *out_seq) {
+    uint64_t seq = atomic_load_explicit(&g_tap_flags_seq, memory_order_acquire);
+    bool active = atomic_load_explicit(&g_tap_flags_active, memory_order_acquire);
+    uint32_t modifiers = atomic_load_explicit(&g_tap_held_modifiers, memory_order_acquire);
+    if (out_modifiers != NULL) {
+        *out_modifiers = active ? modifiers : 0u;
+    }
+    if (out_seq != NULL) {
+        *out_seq = seq;
+    }
+    return active;
+}
 
 static uint32_t sm_carbon_modifiers(CGEventFlags flags) {
     uint32_t out = 0;
@@ -681,6 +703,7 @@ static CGEventRef sm_key_tap_callback(
         return event;
     }
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        sm_tap_flags_publish(false, 0u);
         if (state->tap != NULL && !atomic_load_explicit(&state->stopping, memory_order_acquire)) {
             CGEventTapEnable(state->tap, true);
         }
@@ -696,6 +719,7 @@ static CGEventRef sm_key_tap_callback(
     }
     uint32_t modifiers = sm_carbon_modifiers(CGEventGetFlags(event));
     if (type == kCGEventFlagsChanged) {
+        sm_tap_flags_publish(true, modifiers);
         uint32_t was = state->held;
         state->held = modifiers;
         bool option_down = false;
@@ -730,6 +754,11 @@ static void *sm_key_tap_thread(void *arg) {
 
         /* Signal readiness from inside CFRunLoopRun so CFRunLoopStop can never race entry. */
         CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{
+            if (!atomic_load_explicit(&state->stopping, memory_order_acquire)) {
+                CGEventFlags initial = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)
+                    | CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+                sm_tap_flags_publish(true, sm_carbon_modifiers(initial));
+            }
             pthread_mutex_lock(&state->lock);
             state->run_loop = rl;
             state->ready = true;
@@ -739,6 +768,8 @@ static void *sm_key_tap_thread(void *arg) {
         CFRunLoopWakeUp(rl);
 
         CFRunLoopRun();
+
+        sm_tap_flags_publish(false, 0u);
 
         /* Guarantee the spawner never hangs if CFRunLoopRun exited unexpectedly early. */
         pthread_mutex_lock(&state->lock);
@@ -765,6 +796,7 @@ static void sm_key_tap_stop(void) {
     g_key_tap = NULL;
 
     atomic_store_explicit(&state->stopping, true, memory_order_release);
+    sm_tap_flags_publish(false, 0u);
     if (state->tap != NULL) {
         CGEventTapEnable(state->tap, false);
     }
@@ -781,6 +813,7 @@ static void sm_key_tap_stop(void) {
     }
 
     (void)pthread_join(state->thread, NULL);
+    sm_tap_flags_publish(false, 0u);
     if (state->source != NULL) {
         CFRelease(state->source);
     }
